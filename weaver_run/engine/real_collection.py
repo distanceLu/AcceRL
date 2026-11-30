@@ -101,7 +101,8 @@ class RealCollectionCoordinator:
                 state_count=pool['count'], seed=self.pipeline_config.initial_state_seed,
                 max_env_steps=self.pipeline_config.real_env_step_budget,
                 checkpoint_path=checkpoint, state_asset_sha256=pool['sha256'],
-                action_horizons_by_state=state_horizons)
+                action_horizons_by_state=state_horizons,
+                wal_compact_interval_seconds=15.0)
             self.initial_state_pool = copied_pool
         return self.initial_state_scheduler
 
@@ -263,6 +264,8 @@ class RealCollectionCoordinator:
         return self.pipeline_status()
 
     def initial_state_checkpoint(self):
+        if self.initial_state_scheduler is not None:
+            self.initial_state_scheduler.flush()
         return dict(enabled=self.pipeline_config.initial_state_enabled,
                     pool=deepcopy(self.initial_state_pool),
                     scheduler=self.initial_state_scheduler.snapshot() if self.initial_state_scheduler else None)
@@ -325,6 +328,8 @@ class RealCollectionCoordinator:
         # remaining reservation conservatively before discarding its local lease.
         for token in list(self._leases):
             self.cancel_real(token)
+        if self.initial_state_scheduler is not None:
+            self.initial_state_scheduler.flush()
         self.pipeline_stopped = True
         return self.pipeline_status()
 

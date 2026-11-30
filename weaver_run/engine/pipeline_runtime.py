@@ -54,13 +54,16 @@ class EpisodeReplayMixin:
             self.initial_state_scheduler = InitialStateScheduler(
                 state_count=pool['count'], seed=self.pipeline_config.initial_state_seed,
                 max_env_steps=self.pipeline_config.real_env_step_budget,
-                checkpoint_path=checkpoint, state_asset_sha256=pool['sha256'])
+                checkpoint_path=checkpoint, state_asset_sha256=pool['sha256'],
+                wal_compact_interval_seconds=15.0)
             self.initial_state_pool = dict(pool)
             self._pipeline_event('initial_state_queue_ready', pool=pool,
                                  status=self.initial_state_scheduler.status())
         return self.initial_state_scheduler
 
     def initial_state_checkpoint(self):
+        if self.initial_state_scheduler is not None:
+            self.initial_state_scheduler.flush()
         return {'enabled': self.pipeline_config.initial_state_enabled,
                 'pool': self.initial_state_pool,
                 'scheduler': self.initial_state_scheduler.snapshot() if self.initial_state_scheduler else None}
@@ -371,6 +374,8 @@ class EpisodeReplayMixin:
     def stop_pipeline(self):
         self.pipeline_stopped = True
         self.pipeline.stop()
+        if self.initial_state_scheduler is not None:
+            self.initial_state_scheduler.flush()
         self._prune_imagination_records()
         return self.pipeline_status()
 

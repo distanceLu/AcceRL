@@ -222,6 +222,93 @@ class InitialStateSchedulerTests(unittest.TestCase):
             self.assertIn(lease["token"], json.loads(path.read_text())["terminal"])
             self.assertFalse(list(Path(tmp).glob("*.tmp")))
 
+    def test_wal_mode_crash_recovery_idempotent_replay_and_compaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.json"
+            wal_path = Path(f"{path}.wal")
+            control = InitialStateScheduler(state_count=5, max_env_steps=10000)
+            queue = InitialStateScheduler(
+                state_count=5, max_env_steps=10000, checkpoint_path=path,
+                wal_compact_interval_seconds=3600.0,
+            )
+            # Cross multiple permutation cycles with finishes and cancellations.
+            for idx in range(13):
+                a, b = control.acquire("w0"), queue.acquire("w0")
+                self.assertEqual((a["initial_state_id"], a["env_seed"], a["cycle"], a["index"]),
+                                 (b["initial_state_id"], b["env_seed"], b["cycle"], b["index"]))
+                if idx == 4:
+                    control.cancel(a["token"], reason="lost")
+                    queue.cancel(b["token"], reason="lost")
+                elif idx == 9:
+                    control.cancel(a["token"], action_steps=0, reset_steps=0, reason="unused")
+                    queue.cancel(b["token"], action_steps=0, reset_steps=0, reason="unused")
+                else:
+                    self.finish(control, a, action_steps=12 + idx, success=(idx % 2 == 0))
+                    self.finish(queue, b, action_steps=12 + idx, success=(idx % 2 == 0))
+            abandoned_ctrl = control.acquire("crashed")
+            abandoned_wal = queue.acquire("crashed")
+            self.assertEqual(abandoned_ctrl["token"], abandoned_wal["token"])
+            self.assertTrue(wal_path.is_file())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["allocations"], [])
+
+            # Simulate an uncommitted partial trailing line before power loss.
+            wal_backup = wal_path.read_text(encoding="utf-8")
+            with open(wal_path, "a", encoding="utf-8") as handle:
+                handle.write('{"op":"allocate","partial":true')
+
+            restored = InitialStateScheduler(
+                state_count=5, max_env_steps=10000, checkpoint_path=path,
+                wal_compact_interval_seconds=3600.0,
+            )
+            self.assertFalse(wal_path.exists())
+            self.assertEqual(restored.status()["recovery_required_tokens"], [abandoned_wal["token"]])
+            self.assertEqual(restored.status()["consumed_env_steps"], control.status()["consumed_env_steps"])
+            self.assertEqual(restored.status()["reserved_env_steps"], control.status()["reserved_env_steps"])
+
+            # Simulate crash between os.replace() and unlink(.wal): stale WAL still on disk.
+            wal_path.write_text(wal_backup, encoding="utf-8")
+            idempotent = InitialStateScheduler(
+                state_count=5, max_env_steps=10000, checkpoint_path=path,
+                wal_compact_interval_seconds=3600.0,
+            )
+            self.assertFalse(wal_path.exists())
+            self.assertEqual(idempotent.status(), restored.status())
+
+            # Recover abandoned lease and confirm exact RNG & permutation parity going forward.
+            control.recover(abandoned_ctrl["token"])
+            idempotent.recover(abandoned_wal["token"])
+            for _ in range(15):
+                a, b = control.acquire("w1"), idempotent.acquire("w1")
+                self.assertEqual((a["initial_state_id"], a["env_seed"], a["cycle"], a["index"]),
+                                 (b["initial_state_id"], b["env_seed"], b["cycle"], b["index"]))
+                self.finish(control, a, action_steps=5)
+                self.finish(idempotent, b, action_steps=5)
+            self.assertTrue(wal_path.is_file())
+            idempotent.flush()
+            self.assertFalse(wal_path.exists())
+            disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(disk["allocations"]), len(control.snapshot()["allocations"]))
+            self.assertEqual(len(disk["events"]), 2 * len(disk["allocations"]))
+
+            # Corrupt non-last WAL line must fail loudly.
+            wal_path.write_text("not-json\n{\"op\":\"finalize\"}\n", encoding="utf-8")
+            with self.assertRaises(CheckpointMismatchError):
+                InitialStateScheduler(state_count=5, max_env_steps=10000, checkpoint_path=path)
+
+    def test_o1_status_matches_rebuilt_counters_across_cycles(self):
+        queue = InitialStateScheduler(state_count=7, max_env_steps=50000)
+        for idx in range(60):
+            lease = queue.acquire(f"w-{idx % 4}")
+            if idx % 7 == 0:
+                queue.cancel(lease["token"], reason="unknown")
+            elif idx % 7 == 1:
+                queue.cancel(lease["token"], action_steps=3, reset_steps=10, reason="partial")
+            else:
+                queue.finish(lease["token"], action_steps=10 + (idx % 20), reset_steps=10, success=(idx % 3 == 0))
+        live_status = queue.status()
+        queue._rebuild_counters()
+        self.assertEqual(live_status, queue.status())
+
 
 if __name__ == "__main__":
     unittest.main()

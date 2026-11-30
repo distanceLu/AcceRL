@@ -89,10 +89,13 @@ class Telemetry:
         self.trace_every = int(trace_every if trace_every is not None else os.environ.get("ACCE_CAPTURE_TRACE_EVERY", "100"))
         self.pid = os.getpid()
         self._lock = threading.RLock()
+        self._io_lock = threading.RLock()
         self._pending = []
         self._gpu_pending = []
         self._span_counts = {}
         self._gpu_span_depth = 0
+        self._resolving_gpu = False
+        self._max_pending_records = max(self.flush_records * 16, 4096)
         self._closed = False
         self._last_error = None
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -107,12 +110,17 @@ class Telemetry:
         )
         self.connection.commit()
         self._stop = threading.Event()
+        self._flush_wake = threading.Event()
         self._thread = threading.Thread(target=self._periodic_flush, name="capture-sqlite", daemon=True)
         self._thread.start()
         atexit.register(self.close)
 
     def _periodic_flush(self):
-        while not self._stop.wait(self.flush_seconds):
+        while not self._stop.is_set():
+            self._flush_wake.wait(self.flush_seconds)
+            self._flush_wake.clear()
+            if self._stop.is_set():
+                break
             try:
                 self.flush()
                 self._last_error = None
@@ -122,12 +130,18 @@ class Telemetry:
                 self._last_error = exc
 
     def _queue(self, sql, parameters):
+        need_sync_flush = False
         with self._lock:
             if self._closed:
                 raise RuntimeError("Telemetry writer is closed")
             self._pending.append((sql, parameters))
-            if len(self._pending) >= self.flush_records:
-                self.flush()
+            pending_count = len(self._pending)
+            if pending_count >= self.flush_records:
+                self._flush_wake.set()
+                if pending_count >= self._max_pending_records and not self._resolving_gpu:
+                    need_sync_flush = True
+        if need_sync_flush and threading.current_thread() is not self._thread:
+            self.flush()
 
     def _queue_many(self, sql, rows):
         # One operation represents a whole batch, so 1024 samples do not incur
@@ -206,17 +220,25 @@ class Telemetry:
             else:
                 waiting.append((start, end, span_fields))
         self._gpu_pending = waiting
-        for fields in ready:
-            self.event("service", **fields)
+        if ready:
+            prev = self._resolving_gpu
+            self._resolving_gpu = True
+            try:
+                for fields in ready:
+                    self.event("service", **fields)
+            finally:
+                self._resolving_gpu = prev
 
     def flush(self, force_gpu=False):
-        with self._lock:
-            if self._closed:
-                return
-            self._resolve_gpu(force_gpu)
-            if not self._pending:
-                return
-            pending = self._pending
+        with self._io_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._resolve_gpu(force_gpu)
+                if not self._pending:
+                    return
+                pending = self._pending
+                self._pending = []
             try:
                 self.connection.execute("BEGIN IMMEDIATE")
                 for sql, parameters in pending:
@@ -225,19 +247,30 @@ class Telemetry:
                     else:
                         self.connection.execute(sql, parameters)
                 self.connection.commit()
-                del self._pending[:len(pending)]
             except Exception:
-                self.connection.rollback()
+                try:
+                    self.connection.rollback()
+                except Exception:
+                    pass
+                with self._lock:
+                    self._pending[:0] = pending
                 raise
 
     def close(self):
-        with self._lock:
-            if self._closed:
-                return
-            self._stop.set()
+        self._stop.set()
+        self._flush_wake.set()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=5.0)
+        with self._io_lock:
+            with self._lock:
+                if self._closed:
+                    return
             self.flush(force_gpu=True)
-            self.connection.close()
-            self._closed = True
+            with self._lock:
+                if self._closed:
+                    return
+                self.connection.close()
+                self._closed = True
 
 
 class _Span:
@@ -384,8 +417,9 @@ class ReplayLedger:
         self.writer._queue("INSERT INTO replay_snapshots(run_id,ts_ns,replay,actor_id,reason,resident_count,capacity,details_json) VALUES(?,?,?,?,?,?,?,?)",
                            (self.writer.run_id, now_ns(), self.replay, self.writer.actor_id, reason,
                             len(self.resident), self.capacity, "{}"))
-        self.writer.flush()
-        return replay_summary(self.writer.connection, self.writer.run_id, self.replay)
+        with self.writer._io_lock:
+            self.writer.flush()
+            return replay_summary(self.writer.connection, self.writer.run_id, self.replay)
 
     def shutdown(self):
         self.snapshot("before_shutdown")
