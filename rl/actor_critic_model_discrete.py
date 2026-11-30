@@ -622,7 +622,7 @@ class ActorCritic(nn.Module):
             local_files_only=True,
             device_map="cpu",
         )
-        self.vla.vision_backbone.set_num_images_in_input(2)
+        self.vla.vision_backbone.set_num_images_in_input(self.cfg.num_images_in_input)
         print("[load] 主干加载完成", flush=True)
 
         # 3) 解绑 tie

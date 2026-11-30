@@ -472,8 +472,10 @@ def parse_args():
 
     if args.num_cams != 2:
         raise ValueError("This AcceRL integration requires agentview + wrist (num_cams=2)")
-    if args.num_images_in_input != 2:
+    if not model_free and args.num_images_in_input != 2:
         raise ValueError("VLA must receive both generated views (num_images_in_input=2)")
+    if model_free and args.num_images_in_input not in (1, 2):
+        raise ValueError("Model-free VLA requires num_images_in_input in (1, 2)")
     if args.use_proprio and not model_free:
         raise ValueError("Imagined proprio is not modeled; run this integration with --use-proprio disabled")
     if world_config.backend == "ctrl" and args.num_frames_pred != 5:
@@ -3092,12 +3094,21 @@ class TrainerActor(TrainerActorCom):
             # ============ 1. 初始化 Actor Engine (bf16) ============
             print(f"Trainer {self.rank}: 正在加载 OpenVLA ActorCritic...")
             model = ActorCritic(self.cfg, torch_dtype=self.torch_dtype)
+            restored_initial = False
             if os.environ.get('ACCERL_JIT_BENCH_PLAN'):
                 from jit_bench_checkpoint import restore
                 restore(model,self.rank)
+                restored_initial = True
             elif os.environ.get('ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT'):
                 from trajectory_jit_initial import restore
                 restore(model,self.rank)
+                restored_initial = True
+            if not restored_initial and self.world_size > 1 and dist.is_initialized():
+                # Ensure freshly initialized LoRA/value/attn_pool heads are bitwise-identical across ranks at P0.
+                for tensor in list(model.parameters()) + list(model.buffers()):
+                    if tensor.requires_grad or not isinstance(tensor, nn.Parameter):
+                        if tensor.is_cuda:
+                            dist.broadcast(tensor.data, src=0)
             self.base_model = model
 
             param_groups = self.base_model.get_parameter_groups()
@@ -4462,7 +4473,7 @@ def build_openvla_cfg(args):
         load_in_4bit=False,
         center_crop=True,
         num_open_loop_steps=NUM_ACTIONS_CHUNK,
-        unnorm_key=args.benchmark + "_no_noops",
+        unnorm_key=os.environ.get("ACCERL_UNNORM_KEY") or (args.benchmark + "_no_noops"),
         checkpoint2=args.checkpoint2,
     )
     return cfg
@@ -4591,11 +4602,12 @@ def main(args):
     online_weaver = isolated_online_weaver(world_config)
     validate_online_runtime_arguments(world_config, args)
     pipeline_config = pipeline_configuration(args)
+    from libero_benchmark import SUPPORTED_BENCHMARKS
     all_spatial = os.environ.get('ACCERL_ALL_SPATIAL_TASKS') == '1'
     if model_free and (pipeline_config.initial_state_count == 500) != all_spatial:
         raise ValueError('Ten-task Spatial training requires its 500-state allocation pool')
-    if all_spatial and (not model_free or args.benchmark != 'libero_spatial' or not pipeline_config.initial_state_enabled):
-        raise ValueError('All Spatial tasks require model-free LIBERO-Spatial with explicit initial-state allocation')
+    if all_spatial and (not model_free or args.benchmark not in SUPPORTED_BENCHMARKS or not pipeline_config.initial_state_enabled):
+        raise ValueError('Ten-task training requires model-free LIBERO with explicit initial-state allocation')
     rollout_inventory_gate = os.environ.get('ACCERL_ROLLOUT_INVENTORY_GATE') == '1'
     from real_collection import configured_episode_rate
     real_episode_rate = configured_episode_rate(os.environ.get('ACCERL_REAL_EPISODES_PER_MINUTE', '0'),
@@ -5748,8 +5760,10 @@ def main(args):
             if model_free:
                 rollout_window = model_free_runtime.rollout_success()
                 writer.add_scalar('Rollout/_Global/Success_Rate', rollout_window['success_rate'], global_step)
+                from libero_benchmark import benchmark_spec
+                task_prefix_base = benchmark_spec(args.benchmark)['tensorboard_task_prefix']
                 for task_id, row in rollout_window.get('window_by_task', {}).items():
-                    prefix = f'Rollout/Spatial_Task_{task_id}/'
+                    prefix = f'{task_prefix_base}{task_id}/'
                     writer.add_scalar(prefix + 'Window_Episodes', row['episodes'], global_step)
                     if row['episodes']:
                         writer.add_scalar(prefix + 'Success_Rate', row['successes']/row['episodes'], global_step)
@@ -5867,7 +5881,7 @@ class CaptureSummaryWriter:
             'Train/Learning_Rate/Value', 'System/Total_Env_Steps', 'System/Total_Episodes_Processed')
         if self.tensorboard is not None and (tag in self.TENSORBOARD_TAGS or tag in (world_tag, reward_tag)
                 or (getattr(self, 'model_free', False) and
-                    (tag in model_free_tags or tag.startswith('Rollout/Spatial_Task_')))):
+                    (tag in model_free_tags or tag.startswith(('Rollout/Spatial_Task_', 'Rollout/Libero10_Task_'))))):
             self.tensorboard.add_scalar(tag, value, step, walltime=walltime,
                                         new_style=double_precision, double_precision=double_precision)
     def flush(self):

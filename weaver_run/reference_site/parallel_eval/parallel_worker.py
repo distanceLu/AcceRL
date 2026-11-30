@@ -294,6 +294,10 @@ class Runtime:
         if source_path in sys.path:
             sys.path.remove(source_path)
         sys.path.insert(0, source_path)
+        from plan_contract import SUPPORTED_SUITE_HORIZONS
+        self.task_suite = plan.get("task_suite", "libero_spatial")
+        if self.task_suite not in SUPPORTED_SUITE_HORIZONS:
+            raise ValueError(f"Unsupported evaluation benchmark suite: {self.task_suite!r}")
         for checkpoint in plan["checkpoints"]:
             payload, actual = self.base.load_snapshot(Path(checkpoint["path"]), deadline)
             if any(actual.get(key) != checkpoint.get(key) for key in ("path", "sha256", "metadata")):
@@ -305,11 +309,11 @@ class Runtime:
             if saved_pool is not None or checkpoint["name"] != "baseline":
                 if "task_ids" in plan:
                     if (not isinstance(saved_pool, dict) or saved_pool.get("count") != 500
-                            or saved_pool.get("task_suite") != "libero_spatial"
+                            or saved_pool.get("task_suite") != self.task_suite
                             or not isinstance(saved_pool.get("task_names"), list)
                             or len(saved_pool["task_names"]) != 10 or len(set(saved_pool["task_names"])) != 10
                             or set(saved_pool.get("task_pools", {})) != {str(i) for i in plan["task_ids"]}):
-                        raise ValueError("Training checkpoint does not cover all ten Spatial initial-state pools")
+                        raise ValueError("Training checkpoint does not cover all ten initial-state pools")
                     pools = saved_pool["task_pools"].values()
                 else:
                     pools = [saved_pool]
@@ -319,7 +323,7 @@ class Runtime:
                         raise ValueError("Initial-state pool must be evidenced by the final checkpoint and any populated baseline")
             self.payloads[checkpoint["name"]] = payload
         recipes = [checkpoint["metadata"]["args"] for checkpoint in plan["checkpoints"]]
-        if recipes[0] != recipes[1] or recipes[0]["benchmark"] != "libero_spatial":
+        if recipes[0] != recipes[1] or recipes[0]["benchmark"] != self.task_suite:
             raise ValueError("Paired checkpoint model or environment recipes differ")
         self.base.check_deadline(deadline, 10)
         # Query only this explicitly admitted UUID, without an all-device inventory.
@@ -349,7 +353,7 @@ class Runtime:
             self.env = None
         from rl.libero_env import LiberoEnvWrapper
         from initial_state_env import initial_state_pool_metadata
-        self.env = LiberoEnvWrapper(benchmark_name="libero_spatial", task_id=task_id,
+        self.env = LiberoEnvWrapper(benchmark_name=self.task_suite, task_id=task_id,
                                    image_size=224, render_mode="rgb_array")
         from environment_rendering import verify_environment_renderer
         verify_environment_renderer()
@@ -425,7 +429,8 @@ def main(argv=None):
     # Reproduce the canonical original plan instead of accepting a rehashed edit.
     canonical = base.make_plan(plan["checkpoints"], initial_state_count=plan["initial_state_count"],
                                seed=plan["seed"], modes=plan["modes"], repeats=plan["repeats"],
-                               all_spatial_tasks="task_ids" in plan)
+                               all_spatial_tasks="task_ids" in plan,
+                               benchmark=plan.get("task_suite", "libero_spatial"))
     if canonical != plan:
         raise ValueError("Global evaluation plan differs from the unchanged reference protocol")
     def interrupted(number, frame):

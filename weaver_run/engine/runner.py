@@ -132,6 +132,10 @@ def collect(data, state):
     result['real_sampling'] = state.get('real_sampling', 'chunks')
     if state.get('model_free'):
         result['all_spatial_tasks'] = state.get('all_spatial_tasks', False)
+        if state.get('benchmark', 'libero_spatial') != 'libero_spatial':
+            result['benchmark'] = state['benchmark']
+        if state.get('real_env_step_budget') is not None:
+            result['real_env_step_budget'] = state['real_env_step_budget']
         result['real_workers'] = state.get('real_workers', 4)
         result['no_micro_cache_trim'] = state.get('no_micro_cache_trim', False)
         result['rollout_inventory_gate'] = state.get('rollout_inventory_gate', False)
@@ -261,11 +265,18 @@ def report(data, state):
         lines[6] = 'Policy100、Value100、World20预热。原生RM以真实LIBERO成功标签训练sigmoid/Brier分数，未经校准；想象仅按horizon终止。真实worker1、想象worker4；真实预算1000000步含reset settling。'
     if state.get('model_free'):
         real_workers = state.get('real_workers', 4)
+        benchmark_name = state.get('benchmark', 'libero_spatial')
+        budget_steps = state.get('pipeline_config', {}).get('real_env_step_budget', 1000000)
+        from libero_benchmark import benchmark_spec
+        spec = benchmark_spec(benchmark_name)
+        eval_h = spec['benchmark_action_horizon']
+        train_h = spec['single_task_training_horizon']
+        img_desc = '单图像' if spec['default_num_images_in_input'] == 1 else '双图像'
         lines[0]='# GPU4–7 Model-free Policy 训练记录'
         lines[3:7]=[f'Real{real_workers} / Imag0，Policy 四卡 ZeRO2 micro8/GAS18/global576；没有 World/Reward 模型。',
                     '每25次Policy更新保存weights；Policy100、Value100预热，使用真实环境奖励和当前Value GAE。',
                     '在线Eval workers='+str(state.get('num_eval_workers',0))+'；固定验证配置='+str(state.get('fixed_validation_config'))+'。',
-                    '真实预算1000000步，训练150动作，评测220动作；双图像、无proprio、GIPO，cost scheduler关闭。']
+                    f'基准{benchmark_name}，真实预算{budget_steps}步，训练{train_h}动作，评测{eval_h}动作；{img_desc}、无proprio、GIPO，cost scheduler关闭。']
         if state.get('batch_autotune'):
             lines[3]=f'Real{real_workers} / Imag0，Policy 四卡 ZeRO2 global576；前期按六更新窗口校准 refresh batch 与训练 micro/GAS，之后冻结。实际配置见 BatchAutotune 遥测。'
         if state.get('trajectory_jit'):
@@ -346,12 +357,16 @@ def formal_environment(state, data, pre):
     if state.get('trainer_compile','auto') != 'auto':
         env['ACCERL_COMPILE_TRAINER'] = str(int(state['trainer_compile'] == 'on'))
     env['ACCERL_ALL_SPATIAL_TASKS'] = str(int(state.get('all_spatial_tasks', False)))
+    if state.get('benchmark', 'libero_spatial') != 'libero_spatial':
+        env['ACCERL_BENCHMARK'] = state['benchmark']
+    if state.get('real_env_step_budget') is not None:
+        env['ACCERL_REAL_ENV_STEP_BUDGET'] = str(state['real_env_step_budget'])
     env['ACCERL_TRAINER_MPS_PERCENT'] = str(state.get('trainer_mps_percent', 100))
     env['ACCERL_REAL_EPISODES_PER_MINUTE'] = str(state.get('real_episodes_per_minute', 0.0))
     env['ACCERL_COMPILE_ACTION_INFERENCE'] = str(int(state.get('compile_action_inference', False)))
     env['ACCERL_FP8_BASE_LINEAR'] = str(int(state.get('fp8_base_linear', False)))
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(state.get('rollout_inventory_gate',False)))
-    if state.get('trajectory_jit'):
+    if state.get('trajectory_jit') and state.get('initial_policy'):
         env['ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT']=state['initial_policy']['checkpoint']
     if state.get('model_free'):
         env['ACCERL_MODEL_FREE']='1'
@@ -388,7 +403,7 @@ def enforce_stop_window(data, state, child, now=None):
         raise SaveGraceExpired('Manual-stop GPU save grace of900seconds expired')
 
 
-def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False):
+def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None):
     if mode != 'manual' or stop_on_target:
         raise RuntimeError('This source only permits a fresh manual-stop formal run')
     if data.resolve() != (safe.MASTER/'formal_v3').resolve():
@@ -396,6 +411,8 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     from world_backends.runtime import load_backend_config, prepare_runtime
     from types import SimpleNamespace
     from candidate_paths import candidate_data, RUN_ID_PREFIX
+    from libero_benchmark import benchmark_spec
+    spec = benchmark_spec(benchmark)
     candidate_data(data, root=safe.MASTER)
     config_path = None if model_free else (world_backend_config or os.environ.get('ACCERL_WORLD_BACKEND_CONFIG'))
     config = load_backend_config(SimpleNamespace(world_backend_config=config_path,model_free=model_free))
@@ -411,13 +428,13 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     from launch import real_sampling_options, real_sampling_arguments, rollout_options, rollout_arguments
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
     selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     selected['trajectory_jit']=trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
     selected['real_sampling'] = real_sampling_options(trajectory_jit, real_sampling)
     validation=fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
-    budget = pipeline_configuration(SimpleNamespace(model_free=model_free,pipeline_config=pipeline_config or os.environ.get('ACCERL_PIPELINE_CONFIG')), real_workers=real_workers, all_spatial_tasks=all_spatial_tasks)
+    budget = pipeline_configuration(SimpleNamespace(model_free=model_free,pipeline_config=pipeline_config or os.environ.get('ACCERL_PIPELINE_CONFIG'), benchmark=benchmark), real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, real_env_step_budget=real_env_step_budget)
     if os.getuid()!=1004:
         raise RuntimeError('Wrong UID')
     cost_configuration = None if model_free else cost_scheduler_launch_configuration(cost_scheduler_config)
@@ -447,8 +464,9 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
         state['policy_batch_schedule'].update(autotune=True,candidates_micro_GAS=[[8,18],[16,9],[24,6]],
             critic_refresh_candidates=[2,4,8],window_updates=6)
     if trajectory_jit:
-        from trajectory_jit_initial import verify_reference_policy
-        state['initial_policy'] = verify_reference_policy(safe.MASTER)
+        if spec['uses_spatial_reference_initial_policy']:
+            from trajectory_jit_initial import verify_reference_policy
+            state['initial_policy'] = verify_reference_policy(safe.MASTER)
         state['policy_batch_schedule'].update(ordinary_micro_GAS=[16,9], candidates_micro_GAS=[[16,9]],
             critic_refresh_candidates=[], context_micro=2, advantage_normalization='ema_zscore')
     state['warmup_steps']={'policy':100,'value':100,'ctrl':20,'reward':20}
@@ -765,4 +783,4 @@ if __name__ == '__main__':
     elif args.mode == 'sample':
         safe.sample(args.data, args.run_id)
     else:
-        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear)
+        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, benchmark=args.benchmark, real_env_step_budget=args.real_env_step_budget)

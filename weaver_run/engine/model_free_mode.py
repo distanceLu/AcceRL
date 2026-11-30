@@ -37,7 +37,7 @@ def configure_training_mode(args):
     return True
 
 
-def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None):
+def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None, benchmark=None, real_env_step_budget=None):
     source = getattr(args, 'pipeline_config', None)
     if not getattr(args, 'model_free', False):
         return PipelineBudgetConfig.from_json(source)
@@ -49,12 +49,25 @@ def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None):
         values = json.loads(Path(source).read_text(encoding='utf8'))
     else:
         values = {}
+    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec
+    if benchmark is None:
+        benchmark = getattr(args, 'benchmark', None) or os.environ.get('ACCERL_BENCHMARK', DEFAULT_BENCHMARK)
+    spec = benchmark_spec(benchmark)
     if all_spatial_tasks is None:
         all_spatial_tasks = os.environ.get('ACCERL_ALL_SPATIAL_TASKS') == '1'
+    if real_env_step_budget is None and os.environ.get('ACCERL_REAL_ENV_STEP_BUDGET'):
+        real_env_step_budget = int(os.environ['ACCERL_REAL_ENV_STEP_BUDGET'])
     if all_spatial_tasks:
         if values.get('initial_state_count') != 500:
-            values['real_training_action_horizons_by_task'] = [150] + [220] * 9
+            values['real_training_action_horizon'] = spec['all_tasks_training_horizons'][0]
+            values['real_training_action_horizons_by_task'] = list(spec['all_tasks_training_horizons'])
+            if benchmark != DEFAULT_BENCHMARK and real_env_step_budget is None:
+                values['real_env_step_budget'] = spec['default_all_tasks_budget']
         values['initial_state_count'] = 500
+    elif benchmark != DEFAULT_BENCHMARK:
+        values['real_training_action_horizon'] = spec['single_task_training_horizon']
+    if real_env_step_budget is not None:
+        values['real_env_step_budget'] = int(real_env_step_budget)
     workers = real_worker_count() if real_workers is None else real_workers
     values.update(model_free=True, real_workers=workers, max_real_in_flight=workers,
                   imagination_workers=0, max_imagine_in_flight=0,

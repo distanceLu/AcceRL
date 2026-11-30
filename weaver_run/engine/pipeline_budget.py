@@ -105,12 +105,13 @@ class PipelineBudgetConfig:
                 raise ValueError("real_training_action_horizon requires initial_state_enabled")
         horizons = self.real_training_action_horizons_by_task
         if horizons is not None:
+            from libero_benchmark import MAX_BENCHMARK_ACTION_HORIZON
             if not (self.model_free and self.initial_state_enabled and self.initial_state_count == 500):
                 raise ValueError('Per-task horizons require ten-task Spatial model-free collection')
             if (not isinstance(horizons, (tuple, list)) or len(horizons) != 10
-                    or any(type(h) is not int or not 1 <= h <= 220 for h in horizons)
+                    or any(type(h) is not int or not 1 <= h <= MAX_BENCHMARK_ACTION_HORIZON for h in horizons)
                     or horizons[0] != self.real_training_action_horizon):
-                raise ValueError('Expected ten Spatial action horizons within 220, starting with the Task 0 horizon')
+                raise ValueError(f'Expected ten action horizons within {MAX_BENCHMARK_ACTION_HORIZON}, starting with the Task 0 horizon')
             if max(horizons) + 1 > self.max_episode_frames:
                 raise ValueError('Episode frame budget is smaller than the longest task horizon')
             object.__setattr__(self, 'real_training_action_horizons_by_task', tuple(horizons))

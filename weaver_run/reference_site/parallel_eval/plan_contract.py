@@ -10,7 +10,8 @@ import random
 import re
 import sys
 
-BASE_EVALUATOR_SHA256='b8aae4ae233a960dfdbe488605ee73965d01903fc45275471c9fc22e0ec4df40'
+BASE_EVALUATOR_SHA256='7962639dd10bb0810e4368013307e94dbb4be8f58fdf615e5becbaec95966685'
+SUPPORTED_SUITE_HORIZONS = {'libero_spatial': 220, 'libero_10': 520}
 APPROVED_GPUS=(
     'GPU-c43d6671-0979-b38d-9eae-4fe0a9d71c8c',
     'GPU-fe0edfe4-b193-1af7-6a98-cbff40214f74',
@@ -38,12 +39,16 @@ def check_plan(plan):
     raw={k:v for k,v in plan.items() if k!='sha256'}
     multi = 'task_ids' in plan
     tasks = plan.get('task_ids') if multi else [0]
+    suite = plan.get('task_suite', 'libero_spatial')
+    if suite not in SUPPORTED_SUITE_HORIZONS:
+        raise ValueError(f'Unsupported evaluation task suite: {suite!r}')
+    expected_horizon = SUPPORTED_SUITE_HORIZONS[suite]
     if multi and (tasks != list(range(10)) or any(type(i) is not int for i in tasks)
-                  or plan.get('task_suite') != 'libero_spatial' or 'task_id' in plan):
-        raise ValueError('Expected all ten LIBERO-Spatial tasks')
+                  or 'task_suite' not in plan or 'task_id' in plan):
+        raise ValueError('Expected all ten LIBERO tasks for multi-task evaluation')
     if (plan.get('sha256')!=digest(raw) or plan.get('protocol')!='accerl_frozen_policy_paired_v1'
             or plan.get('initial_state_count')!=50 or (not multi and plan.get('task_id')!=0)
-            or plan.get('horizon_action_steps')!=220 or plan.get('reset_settling_steps')!=10
+            or plan.get('horizon_action_steps')!=expected_horizon or plan.get('reset_settling_steps')!=10
             or plan.get('inference_batch_size')!=1 or plan.get('policy_updates_during_evaluation') is not False
             or [c.get('name') for c in plan.get('checkpoints',[])]!=['baseline','final']):
         raise ValueError('Unexpected or modified global paired evaluation plan')

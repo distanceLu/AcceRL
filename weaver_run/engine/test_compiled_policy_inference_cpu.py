@@ -349,6 +349,47 @@ class InferenceTests(unittest.TestCase):
         self.assertLess(t_single, 0.15)
         self.assertEqual(seen_batches, [2, 1])
 
+    def test_multi_shape_cache_captures_all_libero10_lengths_and_enforces_bound(self):
+        lengths = (24, 27, 28, 29, 30, 35, 37)
+        batches = [
+            {'input_ids': torch.ones(1, seq_len, dtype=torch.long),
+             'pixel_values': torch.full((1, 2), float(seq_len)),
+             'attention_mask': torch.ones(1, seq_len, dtype=torch.long),
+             'labels': torch.ones(1, seq_len, dtype=torch.long)}
+            for seq_len in lengths
+        ]
+        with patch.object(self.path, '_unsupported', return_value=None), \
+             patch.object(self.path, '_capture', side_effect=lambda b: FakeGraph(self.model)) as capture, \
+             torch.inference_mode():
+            for _round in range(3):
+                for seq_len, batch in zip(lengths, batches):
+                    self.assertEqual(self.path(batch, 0)[1].item(), 4.0 * seq_len)
+        self.assertEqual(capture.call_count, len(lengths))
+        report = self.path.summary()
+        self.assertEqual(report['captured_shapes'], len(lengths))
+        self.assertEqual(report['graph_replays'], 3 * len(lengths))
+        self.assertEqual(report['fallback_counts'], {})
+
+        # Storage change invalidates every cached shape.
+        with patch.object(self.path, '_unsupported', return_value=None), \
+             patch.object(self.path, '_capture', side_effect=lambda b: FakeGraph(self.model)) as capture2, \
+             torch.inference_mode():
+            self.model.weight = torch.nn.Parameter(torch.tensor(3.0))
+            self.assertEqual(self.path(batches[0], 1)[1].item(), 6.0 * lengths[0])
+        self.assertEqual(capture2.call_count, 1)
+        self.assertEqual(self.path.summary()['captured_shapes'], 1)
+
+        # Exceeding max_graphs falls back with different_static_shape.
+        bounded = CompiledPolicyInference(self.model, lambda k, d: self.events.append((k, d)), max_graphs=2)
+        with patch.object(bounded, '_capture', side_effect=lambda b: FakeGraph(self.model)), \
+             torch.inference_mode():
+            for idx, batch in enumerate(batches[:3]):
+                with patch.object(bounded, '_unsupported',
+                                  side_effect=lambda b, o: 'different_static_shape' if len(bounded.graphs) >= 2 and tuple((k, v.shape, v.dtype, v.device) for k, v in sorted(b.items())) not in bounded.graphs else None):
+                    bounded(batch, 0)
+        self.assertEqual(bounded.summary()['captured_shapes'], 2)
+        self.assertEqual(bounded.summary()['fallback_counts'], {'different_static_shape': 1})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -94,7 +94,10 @@ def spatial_task_state(global_id):
     return divmod(global_id, 50)
 
 
-def spatial_pool_digest(names, tasks):
+def spatial_pool_digest(names, tasks, task_suite='libero_spatial'):
+    from libero_benchmark import SUPPORTED_BENCHMARKS
+    if task_suite not in SUPPORTED_BENCHMARKS:
+        raise ValueError(f'Unsupported LIBERO task suite for pool digest: {task_suite!r}')
     if (not isinstance(names, list) or len(names) != 10 or not all(isinstance(n, str) and n for n in names)
             or len(set(names)) != 10 or not isinstance(tasks, dict) or set(tasks) != {str(i) for i in range(10)}):
         raise ValueError('Spatial pool must name all ten registered tasks')
@@ -103,16 +106,18 @@ def spatial_pool_digest(names, tasks):
         pool = tasks[str(task)]
         if pool['count'] != 50 or len(pool['shape']) != 2 or pool['shape'][0] != 50:
             raise ValueError(f'Spatial task {task} must have 50 initial states')
-        identity.append(('libero_spatial', task, name, pool['sha256']))
+        identity.append((task_suite, task, name, pool['sha256']))
     return hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
 
 
 class SpatialTrainingEnvs:
-    """Resolve a globally leased Spatial state, keeping one EGL scene per worker."""
+    """Resolve a globally leased multi-task LIBERO state, keeping one EGL scene per worker."""
 
     def __init__(self, first_env, suite, create_env, horizons_by_task=None):
-        if first_env.benchmark_name != 'libero_spatial' or first_env.task_id != 0 or suite.n_tasks != 10:
-            raise ValueError('Expected all ten LIBERO-Spatial tasks in suite order')
+        from libero_benchmark import SUPPORTED_BENCHMARKS
+        task_suite = first_env.benchmark_name
+        if task_suite not in SUPPORTED_BENCHMARKS or first_env.task_id != 0 or suite.n_tasks != 10:
+            raise ValueError('Expected all ten supported LIBERO tasks in suite order')
         self.env = first_env
         self.create_env = create_env
         self._on_scene_open = None
@@ -131,10 +136,10 @@ class SpatialTrainingEnvs:
             tasks[str(task)]['max_action_steps'] = horizons_by_task[task]
             names.append(suite.get_task(task).name)
         if tasks['0'] != first_pool or first_env.task.name != names[0]:
-            raise ValueError('Simulator task or pool differs from the LIBERO-Spatial registry')
-        digest = spatial_pool_digest(names, tasks)
+            raise ValueError(f'Simulator task or pool differs from the {task_suite} registry')
+        digest = spatial_pool_digest(names, tasks, task_suite=task_suite)
         limits['max_action_steps'] = max(horizons_by_task)
-        self.pool = dict(count=500, sha256=digest, task_suite='libero_spatial', task_names=names,
+        self.pool = dict(count=500, sha256=digest, task_suite=task_suite, task_names=names,
                          task_pools=tasks, hash_semantics='ordered_suite_task_name_and_pool_sha256', **limits)
 
     def on_scene_open(self, callback):
@@ -161,6 +166,9 @@ class SpatialTrainingEnvs:
                 raise
             self.env = env
         obs, info = reset_with_initial_state(self.env, local, assigned['env_seed'], assigned['max_action_steps'])
-        info.update(initial_state_id=global_id, task_suite='libero_spatial', task_id=task,
+        info.update(initial_state_id=global_id, task_suite=self.pool['task_suite'], task_id=task,
                     task_initial_state_id=local)
         return obs, info
+
+
+MultiTaskTrainingEnvs = SpatialTrainingEnvs

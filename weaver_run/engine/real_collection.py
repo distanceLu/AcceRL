@@ -80,15 +80,18 @@ class RealCollectionCoordinator:
             state_horizons = None
             if pool['count'] == 500:
                 from initial_state_env import spatial_pool_digest
-                if (pool.get('task_suite') != 'libero_spatial' or
-                        spatial_pool_digest(pool.get('task_names'), pool.get('task_pools')) != pool['sha256']):
+                from libero_benchmark import SUPPORTED_BENCHMARKS, benchmark_action_horizon
+                task_suite = pool.get('task_suite')
+                if (task_suite not in SUPPORTED_BENCHMARKS or
+                        spatial_pool_digest(pool.get('task_names'), pool.get('task_pools'), task_suite=task_suite) != pool['sha256']):
                     raise ValueError('Spatial collection requires its task-indexed initial-state registry')
+                expected_benchmark_horizon = benchmark_action_horizon(task_suite)
                 if horizons:
                     state_horizons = []
                     for task, deadline in enumerate(horizons):
                         task_pool = pool['task_pools'][str(task)]
                         if (task_pool.get('max_action_steps') != deadline
-                                or task_pool.get('benchmark_action_horizon') != 220
+                                or task_pool.get('benchmark_action_horizon') != expected_benchmark_horizon
                                 or task_pool.get('reset_steps') != pool['reset_steps']):
                             raise ValueError(f'Spatial task {task} horizon or reset differs from configuration')
                         state_horizons.extend([deadline] * task_pool['count'])
@@ -221,15 +224,17 @@ class RealCollectionCoordinator:
                 if type(metadata.get(name)) is not int or metadata[name] != assigned[field]:
                     raise ValueError('Collected %s does not match its global assignment' % name)
             task_metadata = {}
-            if self.initial_state_pool.get('task_suite') == 'libero_spatial':
+            from libero_benchmark import SUPPORTED_BENCHMARKS
+            pool_suite = self.initial_state_pool.get('task_suite')
+            if pool_suite in SUPPORTED_BENCHMARKS:
                 from initial_state_env import spatial_task_state
                 task, local = spatial_task_state(assigned['initial_state_id'])
-                if (metadata.get('task_suite') != 'libero_spatial'
+                if (metadata.get('task_suite') != pool_suite
                         or type(metadata.get('task_id')) is not int or metadata['task_id'] != task
                         or type(metadata.get('task_initial_state_id')) is not int
                         or metadata['task_initial_state_id'] != local):
                     raise ValueError('Collected task or local initial state does not match its global lease')
-                task_metadata = dict(task_suite='libero_spatial', task_id=task, task_initial_state_id=local)
+                task_metadata = dict(task_suite=pool_suite, task_id=task, task_initial_state_id=local)
                 if self.pipeline_config.real_training_action_horizons_by_task is not None:
                     horizon = self.pipeline_config.real_training_action_horizons_by_task[task]
                     limit = assigned['max_action_steps']

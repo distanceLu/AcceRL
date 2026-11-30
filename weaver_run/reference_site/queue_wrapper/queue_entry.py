@@ -54,7 +54,7 @@ def evaluation_command(args, seconds, *, run_id='weaverintegrated_plan_only', de
     return command
 
 
-def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochastic', repeats=1, all_spatial_tasks=False):
+def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochastic', repeats=1, all_spatial_tasks=False, benchmark='libero_spatial'):
     path = root / 'policy_eval/completed.json'
     reasons = []
     if exit_code != 0:
@@ -102,11 +102,13 @@ def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochasti
                 or any(complete.get(key) != reconstructed.get(key) for key in ('groups', 'paired', 'per_task'))):
             reasons.append('parallel_episode_ledger_coverage_or_summary_mismatch')
         workers = shards.get('workers', [])
-        if (plan.get('horizon_action_steps') != 220
+        expected_horizon = plan_contract.SUPPORTED_SUITE_HORIZONS.get(benchmark, 220)
+        if (plan.get('horizon_action_steps') != expected_horizon
+                or plan.get('task_suite', 'libero_spatial') != benchmark
                 or plan.get('task_ids', [plan.get('task_id')]) != (list(range(10)) if all_spatial_tasks else [0])
                 or len(workers) != 4 or [w.get('gpu_uuid') for w in workers] != list(training.GPUS)
                 or complete.get('shards_sha256') != shards.get('sha256')):
-            reasons.append('four_gpu_220_step_protocol_mismatch')
+            reasons.append('four_gpu_eval_protocol_mismatch')
         for index, worker in enumerate(workers):
             result = training.read_json(root / f'policy_eval/workers/worker_{index}/completed.json')
             if (result.get('complete') is not True or result.get('errors') != []
@@ -189,11 +191,13 @@ def run(args):
         deadline = time.monotonic() + seconds
         command = evaluation_command(args, seconds, run_id=receipt['run_id'],
                                      deadline_unix=evaluation_started_ns / 1e9 + seconds)
+        benchmark_name = getattr(args, 'benchmark', 'libero_spatial')
+        eval_horizon = 520 if benchmark_name == 'libero_10' else 220
         receipt.update(state='evaluating', evaluation={'argv': command,
                        'started_ns': evaluation_started_ns, 'budget_seconds': seconds,
                        'cuda_visible_devices': env['CUDA_VISIBLE_DEVICES'],
                        'worker_gpu_uuids': list(training.GPUS), 'worker_count': 4,
-                       'horizon_action_steps': 220,
+                       'horizon_action_steps': eval_horizon,
                        'checkpoint_selection': 'final and explicit baseline or initial snapshot'})
         training.atomic_json(receipt_path, receipt)
         child = subprocess.Popen(command, cwd=args.source, env=env,
@@ -234,7 +238,8 @@ def run(args):
         evaluation = evaluation_acceptance(args.root,
                      child.returncode if child is not None else None, remaining,
                      modes=args.evaluation_modes, repeats=args.evaluation_repeats,
-                     all_spatial_tasks=getattr(args, 'all_spatial_tasks', False))
+                     all_spatial_tasks=getattr(args, 'all_spatial_tasks', False),
+                     benchmark=getattr(args, 'benchmark', 'libero_spatial'))
         if failure:
             evaluation['passed'] = False
             evaluation['wrapper_error'] = failure

@@ -110,7 +110,8 @@ def validate_checkpoint_payload(payload):
 
 
 def make_plan(checkpoints, *, initial_state_count=50, seed=20261026,
-              modes=("greedy", "stochastic"), repeats=1, all_spatial_tasks=False):
+              modes=("greedy", "stochastic"), repeats=1, all_spatial_tasks=False, benchmark=None):
+    from libero_benchmark import DEFAULT_BENCHMARK, SUPPORTED_BENCHMARKS, benchmark_action_horizon
     if initial_state_count != 50:
         raise ValueError("Formal evaluation requires all 50 initial states")
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**31:
@@ -127,6 +128,12 @@ def make_plan(checkpoints, *, initial_state_count=50, seed=20261026,
         if (len(item.get("sha256", "")) != 64 or not item.get("path")
                 or not isinstance(item.get("metadata"), dict)):
             raise ValueError("Snapshot fingerprint/metadata is missing")
+    if benchmark is None:
+        inferred = [item.get("metadata", {}).get("args", {}).get("benchmark") for item in checkpoints]
+        benchmark = inferred[0] if inferred and inferred[0] in SUPPORTED_BENCHMARKS else DEFAULT_BENCHMARK
+    if benchmark not in SUPPORTED_BENCHMARKS:
+        raise ValueError(f"Unsupported evaluation benchmark: {benchmark!r}")
+    horizon = benchmark_action_horizon(benchmark)
     # Both checkpoints receive exactly the same state, environment and action seeds.
     cases = []
     for repeat in range(repeats):
@@ -151,12 +158,14 @@ def make_plan(checkpoints, *, initial_state_count=50, seed=20261026,
     plan = {"protocol": PROTOCOL, "checkpoints": checkpoints, "seed": seed,
             "initial_state_count": initial_state_count, "task_id": 0,
             "modes": modes, "repeats": repeats, "cases": cases,
-            "horizon_action_steps": 220, "reset_settling_steps": 10,
+            "horizon_action_steps": horizon, "reset_settling_steps": 10,
             "policy_updates_during_evaluation": False, "inference_batch_size": 1,
             "expected_episode_records": len(cases) * len(checkpoints)}
     if all_spatial_tasks:
         plan.pop("task_id")
-        plan.update(task_suite="libero_spatial", task_ids=list(range(10)))
+        plan.update(task_suite=benchmark, task_ids=list(range(10)))
+    elif benchmark != DEFAULT_BENCHMARK:
+        plan.update(task_suite=benchmark)
     plan["sha256"] = digest(plan)
     return plan
 
@@ -179,8 +188,9 @@ def validate_row(row, plan):
     for field in ("initial_state_id", "repeat", "env_seed", "action_seed", "mode", "deterministic"):
         if row.get(field) != case[field]:
             raise ValueError("Episode pairing differs: " + field)
+    horizon = plan["horizon_action_steps"]
     if (not isinstance(row.get("success"), bool) or isinstance(row.get("steps"), bool)
-            or not isinstance(row.get("steps"), int) or not 1 <= row["steps"] <= 220
+            or not isinstance(row.get("steps"), int) or not 1 <= row["steps"] <= horizon
             or row.get("termination") not in ("success", "horizon", "terminated_unsuccessful")
             or not isinstance(row.get("initial_state_hash"), str)
             or len(row["initial_state_hash"]) != 64
@@ -282,7 +292,7 @@ def _episode_metrics(plan, rows, expected_per_mode, multi_task_group=False):
                 "mean_steps": sum(row["steps"] for row in selected) / n if n else None,
                 "mean_return": sum(row["episode_return"] for row in selected) / n if n else None,
             }
-            if "task_ids" in plan:
+            if "task_ids" in plan and plan.get("horizon_action_steps") == 220:
                 # The simulator ends at first success. Score the same frozen trajectories
                 # at the shorter cutoff without changing the paired 220-action benchmark.
                 late = [row for row in selected if row["success"] and row["steps"] > 150]
@@ -344,7 +354,8 @@ def restore_policy(payload, deadline):
                          num_images_in_input=args["num_images_in_input"], use_proprio=args["use_proprio"],
                          load_in_8bit=False, load_in_4bit=False, center_crop=True,
                          num_open_loop_steps=NUM_ACTIONS_CHUNK,
-                         unnorm_key=args["benchmark"] + "_no_noops", checkpoint2=args["checkpoint2"])
+                         unnorm_key=args.get("unnorm_key") or os.environ.get("ACCERL_UNNORM_KEY") or (args["benchmark"] + "_no_noops"),
+                         checkpoint2=args["checkpoint2"])
     # Match the training recipe before overwriting every saved trainable tensor.
     torch.manual_seed(0)
     model = ActorCritic(cfg, torch_dtype=dtype)
@@ -402,11 +413,13 @@ def run_episode(model, cfg, dtype, env, case, checkpoint, plan, deadline):
     from initial_state_env import reset_with_initial_state
     from rl.utils import prepare_one_obs
     started_ns = time.time_ns()
-    if "task_id" in case and (env.task_id != case["task_id"] or env.benchmark_name != "libero_spatial"):
+    expected_suite = plan.get("task_suite", "libero_spatial")
+    expected_horizon = plan["horizon_action_steps"]
+    if "task_id" in case and (env.task_id != case["task_id"] or env.benchmark_name != expected_suite):
         raise ValueError("Case and simulator task differ")
     observation, initial_info = reset_with_initial_state(env, case["initial_state_id"], case["env_seed"])
-    if env.max_episode_steps != 220 or env.num_steps_wait != 10:
-        raise ValueError("Formal Spatial evaluation horizon/reset protocol differs")
+    if env.benchmark_name != expected_suite or env.max_episode_steps != expected_horizon or env.num_steps_wait != 10:
+        raise ValueError("Formal evaluation benchmark/horizon/reset protocol differs")
     # Action sampling only uses torch. Do not overwrite the simulator's NumPy
     # state with the action seed after its explicitly seeded reset.
     torch.manual_seed(case["action_seed"])
@@ -483,10 +496,12 @@ def main(argv=None):
         checkpoints.append(dict(item, name=name))
     if checkpoints[0]["metadata"]["args"] != checkpoints[1]["metadata"]["args"]:
         raise ValueError("Baseline/final Policy recipes differ; do not mix model or environment definitions")
-    if checkpoints[0]["metadata"]["args"]["benchmark"] != "libero_spatial":
-        raise ValueError("This formal paired plan is fixed to libero_spatial task0")
+    from libero_benchmark import SUPPORTED_BENCHMARKS
+    benchmark_name = checkpoints[0]["metadata"]["args"]["benchmark"]
+    if benchmark_name not in SUPPORTED_BENCHMARKS:
+        raise ValueError(f"Unsupported formal paired evaluation benchmark: {benchmark_name!r}")
     plan = make_plan(checkpoints, initial_state_count=args.initial_state_count, seed=args.seed,
-                     modes=args.modes.split(","), repeats=args.repeats)
+                     modes=args.modes.split(","), repeats=args.repeats, benchmark=benchmark_name)
     plan_path = args.output_root / "plan.json"
     if plan_path.exists():
         if json.loads(plan_path.read_text(encoding="utf-8")) != plan:
@@ -521,7 +536,7 @@ def main(argv=None):
         from rl.libero_env import LiberoEnvWrapper
         from initial_state_env import initial_state_pool_metadata
         import torch
-        env = LiberoEnvWrapper(benchmark_name="libero_spatial", task_id=0, image_size=224, render_mode="rgb_array")
+        env = LiberoEnvWrapper(benchmark_name=benchmark_name, task_id=0, image_size=224, render_mode="rgb_array")
         verify_environment_renderer()
         pool = initial_state_pool_metadata(env)
         if pool["count"] != 50:

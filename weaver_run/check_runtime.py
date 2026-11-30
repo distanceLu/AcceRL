@@ -31,8 +31,12 @@ def main():
         assert Path(ctrl_world.config.__file__).resolve()==ROOT/"weaver_run/vendor/ctrl/ctrl_world/config.py"
     os.environ["CUDA_VISIBLE_DEVICES"]=before
     work=Path(os.environ["ACCERL_EXPERIMENT_ROOT"])
+    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec
+    benchmark_name = args.benchmark
+    spec = benchmark_spec(benchmark_name)
+    host = settings()
     expected=expand(json.loads((RECIPE/"parsed-args.json").read_bytes()),
-                    dict(settings(),ids=os.environ["ACCERL_ALLOCATED_GPU_IDS"],checkpoints=str(work/"checkpoints"),
+                    dict(host,ids=os.environ["ACCERL_ALLOCATED_GPU_IDS"],checkpoints=str(work/"checkpoints"),
                          world=str(work/"world.json"),pipeline=os.environ["ACCERL_PIPELINE_CONFIG"],
                          agent=str(ROOT/"envs/config/agent.yaml"),trainer=str(ROOT/"envs/config/trainer.yaml")))
     expected['model_free']=args.model_free
@@ -61,8 +65,19 @@ def main():
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:
-        expected['exp_name']=f'OpenVLA_ModelFree_Real{workers}_Imag0_Eval{count}_Budget1M_Manual_gpu47_fresh'
+        if benchmark_name == DEFAULT_BENCHMARK:
+            expected['exp_name']=f'OpenVLA_ModelFree_Real{workers}_Imag0_Eval{count}_Budget1M_Manual_gpu47_fresh'
+        else:
+            expected.update(
+                benchmark=benchmark_name,
+                num_images_in_input=spec['default_num_images_in_input'],
+                pretrained_checkpoint=host['policy_libero_10'],
+                checkpoint2=None,
+                replay_capacity=spec['default_replay_capacity'],
+                exp_name=f'OpenVLA_ModelFree_{benchmark_name}_Real{workers}_Imag0_Eval{count}_Manual_gpu47_fresh',
+            )
         validation = fixed_validation_options(True, count, fixed_validation_overrides(args),
+                                              all_spatial_tasks=(os.environ.get('ACCERL_ALL_SPATIAL_TASKS','0')=='1'),
                                               real_sampling=os.environ.get('ACCERL_REAL_SAMPLING','chunks'))
         expected.update({'fixed_validation_' + key: value for key, value in validation.items()})
     diff={k:[expected.get(k),vars(args).get(k)] for k in expected.keys()|vars(args).keys() if expected.get(k)!=vars(args).get(k)}
@@ -76,25 +91,26 @@ def main():
         assert load_settings()["training_gangs"]==1
     all_spatial_tasks = os.environ.get('ACCERL_ALL_SPATIAL_TASKS','0')
     if all_spatial_tasks not in ('0','1') or (all_spatial_tasks=='1' and not args.model_free):
-        raise ValueError('Unexpected LIBERO-Spatial task scope')
+        raise ValueError('Unexpected LIBERO task scope')
     task_ids = list(range(10)) if all_spatial_tasks=='1' else [0]
+    expected_horizon = spec['benchmark_action_horizon']
     if all_spatial_tasks=='1':
-        assert benchmark.get_benchmark_dict()['libero_spatial']().n_tasks == len(task_ids)
+        assert benchmark.get_benchmark_dict()[benchmark_name]().n_tasks == len(task_ids)
         horizons = json.loads(Path(os.environ['ACCERL_PIPELINE_CONFIG']).read_bytes())['real_training_action_horizons_by_task']
-        assert horizons == [150] + [220] * 9
+        assert horizons == list(spec['all_tasks_training_horizons'])
     for task_id in task_ids:
-        env=LiberoEnvWrapper(benchmark_name="libero_spatial",task_id=task_id,image_size=224,render_mode="rgb_array")
+        env=LiberoEnvWrapper(benchmark_name=benchmark_name,task_id=task_id,image_size=224,render_mode="rgb_array")
         try:
             assert len(env.initial_states)==50
-            limit = 220
+            limit = expected_horizon
             if all_spatial_tasks=='1':
                 limit = horizons[task_id]
                 set_real_training_action_horizon(env, limit)
             obs,info=reset_with_initial_state(env,41,1997714015,limit)
             if all_spatial_tasks=='1':
                 assert info['task_action_horizon'] == info['budget_action_limit'] == limit
-                assert info['benchmark_action_horizon'] == 220
-            if task_id == 0:
+                assert info['benchmark_action_horizon'] == expected_horizon
+            if benchmark_name == 'libero_spatial' and task_id == 0:
                 assert info["initial_state_hash"]=="059790d8e9594cc2ca835e58010a4eb0ce4130ae459511df4162e5dcbc52f7f3"
             assert obs["full_image"].shape==obs["wrist_image"].shape==(224,224,3)
         finally:
