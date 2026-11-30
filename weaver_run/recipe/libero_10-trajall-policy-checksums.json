@@ -10,7 +10,7 @@
   "model-00004-of-00004.safetensors": "6c91a873c00e1532264993d319f166aa5eab573f06f2e816ff8cb7ea949a1f6e",
   "model.safetensors.index.json": "ca8b53fed8133ee2afcd2fc483de8febf7f5bb0f6bcb09f91189772e59e8f659",
   "modeling_prismatic.py": "538c9ab87b470aa0c4266a28c387c3803c3f358fa189e905c3ee41ed6e8726a6",
-  "preprocessor_config.json": "bd024783fb785cbdfe35b710b621c5e678d4c157a9ba625675e67d40d1757da",
+  "preprocessor_config.json": "bd024783fb785cbdfe35b710b621c5e8678d4c157a9ba625675e67d40d1757da",
   "processing_prismatic.py": "06563586bbc73d36501a14a231a3174904ede830d33174d0c625ece8e931ef1e",
   "processor_config.json": "167e026d8121f6cb0bf5c18310b97ba8139152f970822bb3824213bd37dc7a76",
   "special_tokens_map.json": "cb90ee5cf5793aa444039af9795b00db59d3fef8942e7eca9cf1990bab370d61",
