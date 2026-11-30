@@ -3099,7 +3099,7 @@ class TrainerActor(TrainerActorCom):
                 from jit_bench_checkpoint import restore
                 restore(model,self.rank)
                 restored_initial = True
-            elif os.environ.get('ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT'):
+            elif os.environ.get('ACCERL_INITIAL_WEIGHTS') or os.environ.get('ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT'):
                 from trajectory_jit_initial import restore
                 restore(model,self.rank)
                 restored_initial = True
@@ -5232,7 +5232,9 @@ def main(args):
             cfg=cfg, benchmark=benchmark, dtype=torch_dtype, render_bindings=render_bindings,
             environment=os.environ, config=fixed_validation_config, writer=writer, experiment=experiment,
             requested_stop=lambda: stop_requested() or run_policy.deadline_reached(),
-            global_batch_size=args.train_batch_size * args.accumulation_steps * args.num_trainer_gpus)
+            global_batch_size=args.train_batch_size * args.accumulation_steps * args.num_trainer_gpus,
+            max_policy_updates=(int(os.environ['ACCERL_MAX_POLICY_UPDATES'])
+                                if os.environ.get('ACCERL_MAX_POLICY_UPDATES') else None))
         try:
             model_free_runtime.validate(0)
         except ValidationInterrupted:

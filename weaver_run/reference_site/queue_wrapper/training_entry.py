@@ -259,23 +259,28 @@ def measurement_stop_due(receipt, now_monotonic, synchronized_epochs, seconds):
     return start is not None and now_monotonic - start >= seconds
 
 
-def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None):
+def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     if not source.is_absolute() or not root.is_absolute():
         raise ValueError('Source and experiment root must be absolute paths')
     if source.resolve() != source or root.resolve() != root:
         raise ValueError('Source/root paths must be canonical and not symlinks')
     evidence = verify_git(source, git_commit)
     sys.path.insert(0,str(source.parent))
-    from engine.libero_benchmark import benchmark_spec
-    from launch import batch_autotune_options, trajectory_jit_options, real_sampling_options, rollout_options
+    from engine.libero_benchmark import benchmark_spec, policy_asset_config
+    from launch import batch_autotune_options, trajectory_jit_options, real_sampling_options, rollout_options, settings
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
     real_sampling_options(trajectory_jit, real_sampling)
-    if trajectory_jit and benchmark_spec(benchmark)['uses_spatial_reference_initial_policy']:
-        from engine.trajectory_jit_initial import verify_reference_policy
-        verify_reference_policy(root)
+    if trajectory_jit:
+        if initial_weights is not None:
+            from engine.trajectory_jit_initial import verify_initial_weights
+            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
+            verify_initial_weights(root, benchmark=benchmark, pretrained_checkpoint=settings()[asset_key])
+        elif benchmark_spec(benchmark)['uses_spatial_reference_initial_policy']:
+            from engine.trajectory_jit_initial import verify_reference_policy
+            verify_reference_policy(root)
     scheduler = None if model_free else validate_cost_scheduler_admission(source)
     # This module is CPU-only, and its bytes have just been verified.
     paths = runpy.run_path(str(source / 'candidate_paths.py'))
@@ -321,7 +326,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             'gpu_access_performed': False,'real_sampling':real_sampling,'trajectory_jit':trajectory_jit,'batch_autotune':batch_autotune,'model_free':model_free,'num_eval_workers':num_eval_workers}
 
 
-def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None):
+def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     env = {k: v for k, v in environ.items()
            if not k.startswith(('ACCERL_', 'ACCE_', 'WEAVER_', 'NSYS_',
                                 'CUDA_INJECTION', 'NVTX_INJECTION'))}
@@ -342,6 +347,14 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
     env['ACCERL_ALL_SPATIAL_TASKS'] = str(int(all_spatial_tasks))
     if benchmark != 'libero_spatial':
         env['ACCERL_BENCHMARK'] = benchmark
+    if pretrained_policy != 'default':
+        env['ACCERL_PRETRAINED_POLICY'] = pretrained_policy
+    if policy_train_start_step > 0:
+        env['ACCERL_POLICY_TRAIN_START_STEP'] = str(policy_train_start_step)
+    if max_policy_updates is not None:
+        env['ACCERL_MAX_POLICY_UPDATES'] = str(max_policy_updates)
+    if initial_weights is not None:
+        env['ACCERL_INITIAL_WEIGHTS'] = initial_weights
     if real_env_step_budget is not None:
         env['ACCERL_REAL_ENV_STEP_BUDGET'] = str(real_env_step_budget)
     env['ACCERL_REAL_SAMPLING'] = real_sampling
@@ -363,12 +376,20 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
     return env
 
 
-def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None):
+def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     if model_free is not None:
         if state.get('all_spatial_tasks', False) != all_spatial_tasks:
             raise ValueError('Runner LIBERO task scope differs from queue request')
         if state.get('benchmark', 'libero_spatial') != benchmark:
             raise ValueError('Runner LIBERO benchmark differs from queue request')
+        if state.get('pretrained_policy', 'default') != pretrained_policy:
+            raise ValueError('Runner pretrained policy differs from queue request')
+        if state.get('policy_train_start_step', 0) != policy_train_start_step:
+            raise ValueError('Runner policy train start step differs from queue request')
+        if state.get('max_policy_updates') != max_policy_updates:
+            raise ValueError('Runner max policy updates differs from queue request')
+        if state.get('initial_weights') != initial_weights:
+            raise ValueError('Runner initial weights differs from queue request')
         if state.get('real_env_step_budget') != real_env_step_budget:
             raise ValueError('Runner environment step budget differs from queue request')
         if state.get('trainer_compile','auto') != trainer_compile:
@@ -958,7 +979,11 @@ def runner_command(args):
                                 all_spatial_tasks=getattr(args,'all_spatial_tasks',False), trainer_compile=getattr(args,'trainer_compile','auto'),
                                 fp8_base_linear=getattr(args,'fp8_base_linear',False),
                                 benchmark=getattr(args,'benchmark','libero_spatial'),
-                                real_env_step_budget=getattr(args,'real_env_step_budget',None))
+                                real_env_step_budget=getattr(args,'real_env_step_budget',None),
+                                pretrained_policy=getattr(args,'pretrained_policy','default'),
+                                policy_train_start_step=getattr(args,'policy_train_start_step',0),
+                                max_policy_updates=getattr(args,'max_policy_updates',None),
+                                initial_weights=getattr(args,'initial_weights',None))
     return command
 
 
@@ -982,6 +1007,10 @@ def mode_kwargs(args):
                              fp8_base_linear=getattr(args,'fp8_base_linear',False),
                              benchmark=getattr(args,'benchmark','libero_spatial'),
                              real_env_step_budget=getattr(args,'real_env_step_budget',None),
+                             pretrained_policy=getattr(args,'pretrained_policy','default'),
+                             policy_train_start_step=getattr(args,'policy_train_start_step',0),
+                             max_policy_updates=getattr(args,'max_policy_updates',None),
+                             initial_weights=getattr(args,'initial_weights',None),
                              trajectory_jit=getattr(args,'trajectory_jit',False), real_sampling=real_sampling)
     if selected['model_free']:
         selected.update(rollout)

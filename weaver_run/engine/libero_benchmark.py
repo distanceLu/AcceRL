@@ -5,7 +5,9 @@ from pathlib import Path
 
 DEFAULT_BENCHMARK = 'libero_spatial'
 SUPPORTED_BENCHMARKS = ('libero_spatial', 'libero_10')
+SUPPORTED_PRETRAINED_POLICIES = ('default', 'trajall')
 SITE_LIBERO10_POLICY = Path('/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero10-traj1')
+SITE_LIBERO10_TRAJALL_POLICY = Path('/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero10-trajall')
 
 BENCHMARK_SPECS = {
     'libero_spatial': {
@@ -49,3 +51,19 @@ def benchmark_spec(name: str = DEFAULT_BENCHMARK) -> dict:
 
 def benchmark_action_horizon(name: str = DEFAULT_BENCHMARK) -> int:
     return int(benchmark_spec(name)['benchmark_action_horizon'])
+
+
+def policy_asset_config(benchmark: str = DEFAULT_BENCHMARK, pretrained_policy: str = 'default') -> tuple[str, str]:
+    """Return (settings key, checksum filename) for the requested LIBERO base policy."""
+    benchmark_spec(benchmark)
+    if not isinstance(pretrained_policy, str) or pretrained_policy not in SUPPORTED_PRETRAINED_POLICIES:
+        raise ValueError(
+            f'Unsupported pretrained policy: {pretrained_policy!r} (expected one of {SUPPORTED_PRETRAINED_POLICIES})'
+        )
+    if pretrained_policy == 'trajall':
+        if benchmark != 'libero_10':
+            raise ValueError('Pretrained policy trajall requires --benchmark libero_10')
+        return 'policy_libero_10_trajall', 'libero_10-trajall-policy-checksums.json'
+    if benchmark == DEFAULT_BENCHMARK:
+        return 'policy', 'policy-checksums.json'
+    return 'policy_libero_10', f'{benchmark}-policy-checksums.json'

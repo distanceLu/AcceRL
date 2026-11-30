@@ -13,7 +13,9 @@ class ValidationInterrupted(Exception):
 class ModelFreeRuntime:
     def __init__(self, *, ray, collector, replay, stats_actor, inference_pool, worker_refs, cfg,
                  benchmark, dtype, render_bindings, environment, config, writer,
-                 experiment, requested_stop, global_batch_size):
+                 experiment, requested_stop, global_batch_size, max_policy_updates=None):
+        if max_policy_updates is not None and (type(max_policy_updates) is not int or max_policy_updates <= 0):
+            raise ValueError('max_policy_updates must be a positive integer')
         self.ray, self.collector, self.replay = ray, collector, replay
         self.stats_actor = stats_actor
         self.reported_thresholds = set()
@@ -23,6 +25,7 @@ class ModelFreeRuntime:
         self.control = ModelFreeControl(config)
         self.writer, self.experiment = writer, experiment
         self.requested_stop, self.global_batch_size = requested_stop, global_batch_size
+        self.max_policy_updates = max_policy_updates
         self.sleep = time.sleep
         self.last_budget, self.last_result = None, None
 
@@ -54,7 +57,7 @@ class ModelFreeRuntime:
         return dict(model_free=True, budget_status=self.last_budget,
                     fixed_validation=self.control.summary(), model_free_success=self.rollout_success())
 
-    def boundary_reason(self):
+    def boundary_reason(self, policy_step=None):
         self.check_workers()
         self.status()
         success = self.rollout_success()
@@ -62,6 +65,8 @@ class ModelFreeRuntime:
             return 'requested_stop'
         if '99' in success['crossings']:
             return 'rollout_success_target_reached'
+        if self.max_policy_updates is not None and policy_step is not None and policy_step >= self.max_policy_updates:
+            return 'policy_update_cap_reached'
         if self.last_budget['budget_exhausted']:
             return 'real_budget_exhausted'
         return None
@@ -72,7 +77,7 @@ class ModelFreeRuntime:
         shortage_started = None
         not_ready_polls = 0
         while True:
-            reason = self.boundary_reason()
+            reason = self.boundary_reason(policy_step)
             if reason is not None:
                 return reason
             if self.control.should_validate(self.last_budget['consumed_env_steps'], policy_step):
@@ -86,7 +91,7 @@ class ModelFreeRuntime:
                 started += validation_seconds
                 if shortage_started is not None:
                     shortage_started += validation_seconds
-                reason = self.boundary_reason()
+                reason = self.boundary_reason(policy_step)
                 if reason is not None:
                     return reason
             admission = self.ray.get(
@@ -99,7 +104,7 @@ class ModelFreeRuntime:
                     if prepare_update is not None:
                         prepare_update(policy_step + 1)
                 # 校准期间采集还在继续。若刚达标，归还已预留的这一批。
-                    reason = self.boundary_reason()
+                    reason = self.boundary_reason(policy_step)
                     if reason is None:
                         self.experiment.event('model_free_update_admitted', details={
                             'policy_step': policy_step + 1, **admission,

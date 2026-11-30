@@ -31,7 +31,7 @@ def main():
         assert Path(ctrl_world.config.__file__).resolve()==ROOT/"weaver_run/vendor/ctrl/ctrl_world/config.py"
     os.environ["CUDA_VISIBLE_DEVICES"]=before
     work=Path(os.environ["ACCERL_EXPERIMENT_ROOT"])
-    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec
+    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec, policy_asset_config
     benchmark_name = args.benchmark
     spec = benchmark_spec(benchmark_name)
     host = settings()
@@ -68,14 +68,17 @@ def main():
         if benchmark_name == DEFAULT_BENCHMARK:
             expected['exp_name']=f'OpenVLA_ModelFree_Real{workers}_Imag0_Eval{count}_Budget1M_Manual_gpu47_fresh'
         else:
+            asset_key, _ = policy_asset_config(benchmark_name, os.environ.get('ACCERL_PRETRAINED_POLICY', 'default'))
             expected.update(
                 benchmark=benchmark_name,
                 num_images_in_input=spec['default_num_images_in_input'],
-                pretrained_checkpoint=host['policy_libero_10'],
+                pretrained_checkpoint=host[asset_key],
                 checkpoint2=None,
                 replay_capacity=spec['default_replay_capacity'],
                 exp_name=f'OpenVLA_ModelFree_{benchmark_name}_Real{workers}_Imag0_Eval{count}_Manual_gpu47_fresh',
             )
+        if os.environ.get('ACCERL_POLICY_TRAIN_START_STEP'):
+            expected['policy_train_start_step'] = int(os.environ['ACCERL_POLICY_TRAIN_START_STEP'])
         validation = fixed_validation_options(True, count, fixed_validation_overrides(args),
                                               all_spatial_tasks=(os.environ.get('ACCERL_ALL_SPATIAL_TASKS','0')=='1'),
                                               real_sampling=os.environ.get('ACCERL_REAL_SAMPLING','chunks'))

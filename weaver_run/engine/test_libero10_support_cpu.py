@@ -216,6 +216,316 @@ class Libero10SupportTests(unittest.TestCase):
             self.assertNotIn('--checkpoint2', drv_argv)
             self.assertEqual(drv_env['ACCERL_BENCHMARK'], 'libero_10')
 
+    def test_trajall_warmstart_options_and_driver_forwarding(self):
+        from libero_benchmark import policy_asset_config
+
+        self.assertEqual(
+            policy_asset_config('libero_10', 'trajall'),
+            ('policy_libero_10_trajall', 'libero_10-trajall-policy-checksums.json'),
+        )
+        with self.assertRaises(ValueError):
+            launch.rollout_options(
+                True, 12, benchmark='libero_spatial', pretrained_policy='trajall'
+            )
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, 12, policy_train_start_step=-1)
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, 12, max_policy_updates=0)
+        with self.assertRaises(ValueError):
+            launch.rollout_options(
+                True, 12, trajectory_jit=True, initial_weights='relative/weights.pt'
+            )
+
+        rollout = launch.rollout_options(
+            True,
+            12,
+            no_micro_cache_trim=True,
+            rollout_inventory_gate=True,
+            trainer_mps_percent=95,
+            all_spatial_tasks=True,
+            fp8_base_linear=True,
+            benchmark='libero_10',
+            pretrained_policy='trajall',
+            policy_train_start_step=50,
+            max_policy_updates=50,
+            trajectory_jit=True,
+            real_sampling='uniform_blocks',
+        )
+        self.assertEqual(rollout['pretrained_policy'], 'trajall')
+        self.assertEqual(rollout['policy_train_start_step'], 50)
+        self.assertEqual(rollout['max_policy_updates'], 50)
+
+        options = dict(
+            model_free=True,
+            num_eval_workers=0,
+            batch_autotune=True,
+            trajectory_jit=True,
+            real_sampling='uniform_blocks',
+            evaluation_modes='greedy',
+            **rollout,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'mps.json').write_bytes(b'{}')
+            with patch.object(site, 'PARENT', root), patch.object(site, 'revision', return_value='d' * 40), \
+                    patch.object(site, 'PROFILES', {'restore': {'mps_receipt': site.digest(b'{}')}}):
+                record = site.make_spec('restore', 'l10-c50', root, root, checkout=WEAVER_RUN.parent, **options)
+            self.assertEqual(record['pretrained_policy'], 'trajall')
+            self.assertEqual(record['policy_train_start_step'], 50)
+            self.assertEqual(record['max_policy_updates'], 50)
+            self.assertEqual(record['evaluation_modes'], 'greedy')
+            self.assertEqual(
+                record['job']['argv'][record['job']['argv'].index('--evaluation-modes') + 1],
+                'greedy',
+            )
+            self.assertNotIn('initial_policy', record)
+
+            args = types.SimpleNamespace(source=ENGINE, root=root, **options)
+            kwargs = training.mode_kwargs(args)
+            self.assertEqual(kwargs['pretrained_policy'], 'trajall')
+            self.assertEqual(kwargs['policy_train_start_step'], 50)
+            self.assertEqual(kwargs['max_policy_updates'], 50)
+            q_env = training.launch_environment(root, ENGINE, {}, **kwargs)
+            self.assertEqual(q_env['ACCERL_PRETRAINED_POLICY'], 'trajall')
+            self.assertEqual(q_env['ACCERL_POLICY_TRAIN_START_STEP'], '50')
+            self.assertEqual(q_env['ACCERL_MAX_POLICY_UPDATES'], '50')
+
+            from test_manual_controller_cpu import env as formal_env
+            runner_state = {
+                'run_id': 'weaverintegrated_test',
+                'started_ns': 1,
+                'experiment_root': str(root),
+                'benchmark': 'libero_10',
+                'pretrained_policy': 'trajall',
+                'policy_train_start_step': 50,
+                'max_policy_updates': 50,
+                'trajectory_jit': True,
+                'model_free': True,
+                'real_workers': 12,
+                'no_micro_cache_trim': True,
+            }
+            r_env = formal_env(state=runner_state)
+            self.assertEqual(r_env['ACCERL_PRETRAINED_POLICY'], 'trajall')
+            self.assertEqual(r_env['ACCERL_POLICY_TRAIN_START_STEP'], '50')
+            self.assertEqual(r_env['ACCERL_MAX_POLICY_UPDATES'], '50')
+
+            cmd = training.runner_command(args)
+            expected_ckpt = str(launch.settings()['policy_libero_10_trajall'])
+            with patch.dict(os.environ, {'ACCERL_PIPELINE_CONFIG': 'p', 'ACCERL_FINAL_CHECKPOINT': 'w'}, clear=True), \
+                    patch.object(os, 'chdir'), patch.object(os, 'execve') as execute:
+                launch.exec_managed_driver(cmd[cmd.index('--model-free'):])
+            _, drv_argv, drv_env = execute.call_args.args
+            self.assertEqual(drv_argv[drv_argv.index('--pretrained-checkpoint') + 1], expected_ckpt)
+            self.assertEqual(drv_argv[drv_argv.index('--policy-train-start-step') + 1], '50')
+            self.assertEqual(drv_env['ACCERL_PRETRAINED_POLICY'], 'trajall')
+            self.assertEqual(drv_env['ACCERL_POLICY_TRAIN_START_STEP'], '50')
+            self.assertEqual(drv_env['ACCERL_MAX_POLICY_UPDATES'], '50')
+
+    def test_max_policy_updates_runtime_and_completion_validation(self):
+        from model_free_completion import (
+            POLICY_UPDATE_CAP_REASON,
+            rollout_target_config,
+            validate_automatic_completion,
+        )
+        from model_free_control import ModelFreeControlConfig
+        from model_free_runtime import ModelFreeRuntime
+        from test_model_free_runtime_cpu import Method, rollout_snapshot
+
+        run_started_ns = 1_000_000_000
+        scheduler = dict(
+            max_env_steps=5_000_000,
+            consumed_env_steps=10_000,
+            available_env_steps=4_990_000,
+            reserved_env_steps=0,
+            episodes_inflight=0,
+            conservative_unknown_env_steps=0,
+            episodes_cancelled=0,
+        )
+        status = dict(
+            budget=dict(active_real=0, failure=None, paused=False, stopped=False, reset_steps=10, budget_exhausted=False),
+            initial_states=scheduler,
+            initial_state_pool=dict(reset_steps=10),
+            collection_budget=dict(
+                initialized=True,
+                **scheduler,
+                active_real=0,
+                reset_steps=10,
+                budget_exhausted=False,
+                paused=False,
+                failure=None,
+                stopped=False,
+            ),
+        )
+        snap = rollout_snapshot(0, run_started_ns=run_started_ns)
+        collector = types.SimpleNamespace(
+            pipeline_status=Method(lambda: status),
+            set_paused=Method(lambda paused: None),
+            stop_pipeline=Method(lambda: None),
+        )
+        replay = types.SimpleNamespace(
+            admit_model_free_batch=Method(lambda count: {'ready': True}),
+            cancel_model_free_admission=Method(lambda count: None),
+        )
+        stats_actor = types.SimpleNamespace(get_model_free_success=Method(lambda: snap))
+        ray = types.SimpleNamespace(get=lambda value, **kw: value, wait=lambda refs, **kw: ([], refs))
+        runtime = ModelFreeRuntime(
+            ray=ray,
+            collector=collector,
+            replay=replay,
+            stats_actor=stats_actor,
+            inference_pool=[],
+            worker_refs=[],
+            cfg=None,
+            benchmark='libero_10',
+            dtype=None,
+            render_bindings=[],
+            environment={},
+            config=ModelFreeControlConfig(interval_env_steps=0),
+            writer=types.SimpleNamespace(add_scalar=lambda *a: None, flush=lambda: None),
+            experiment=types.SimpleNamespace(event=lambda *a, **k: None, flush=lambda: None),
+            requested_stop=lambda: False,
+            global_batch_size=576,
+            max_policy_updates=50,
+        )
+        self.assertIsNone(runtime.boundary_reason(policy_step=49))
+        self.assertEqual(runtime.before_update(policy_step=50), POLICY_UPDATE_CAP_REASON)
+        self.assertEqual(runtime.boundary_reason(policy_step=50), POLICY_UPDATE_CAP_REASON)
+
+        details = {
+            'model_free': True,
+            'stop_reason': POLICY_UPDATE_CAP_REASON,
+            'global_step': 50,
+            'run_started_ns': run_started_ns,
+            'budget_status': status['collection_budget'],
+            'model_free_success': snap,
+            'target_met': False,
+            'budget_exhausted': False,
+        }
+        state = {
+            'model_free': True,
+            'started_ns': run_started_ns,
+            'pipeline_config': {'real_env_step_budget': 5_000_000},
+            'model_free_success_target': rollout_target_config(),
+            'max_policy_updates': 50,
+        }
+        verified = validate_automatic_completion(details, state)
+        self.assertEqual(verified['stop_reason'], POLICY_UPDATE_CAP_REASON)
+        with self.assertRaises(RuntimeError):
+            validate_automatic_completion(details, {k: v for k, v in state.items() if k != 'max_policy_updates'})
+        with self.assertRaises(RuntimeError):
+            validate_automatic_completion({**details, 'global_step': 49}, state)
+
+    def test_initial_weights_manifest_validation_and_restore(self):
+        import json
+        from test_manual_controller_cpu import env as formal_env
+        import trajectory_jit_initial as tji
+
+        trajall_ckpt = str(launch.settings()['policy_libero_10_trajall'])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            weights_path = (tmp_dir / 'latest_weights.pt').resolve()
+            weights_bytes = b'synthetic-warmstart-weights'
+            weights_path.write_bytes(weights_bytes)
+            manifest_path = weights_path.with_name('manifest.json')
+            manifest = {
+                'format': 'accerl_parallel_weights_v1',
+                'weights_only': True,
+                'weights_bytes': len(weights_bytes),
+                'steps': {'policy': 50},
+                'tensor_counts': {'policy': 12},
+                'metadata': {
+                    'run_id': 'weaverintegrated_critic50',
+                    'args': {
+                        'benchmark': 'libero_10',
+                        'pretrained_checkpoint': trajall_ckpt,
+                    },
+                },
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+
+            info = tji.describe_initial_weights(
+                weights_path, benchmark='libero_10', pretrained_checkpoint=trajall_ckpt
+            )
+            self.assertTrue(info['warm_start'])
+            self.assertEqual(info['policy_step'], 50)
+            self.assertEqual(info['tensors'], 12)
+            self.assertEqual(info['run_id'], 'weaverintegrated_critic50')
+
+            rollout = launch.rollout_options(
+                True,
+                12,
+                no_micro_cache_trim=True,
+                rollout_inventory_gate=True,
+                trainer_mps_percent=95,
+                all_spatial_tasks=True,
+                fp8_base_linear=True,
+                benchmark='libero_10',
+                pretrained_policy='trajall',
+                real_env_step_budget=400_000,
+                trajectory_jit=True,
+                real_sampling='uniform_blocks',
+                initial_weights=str(weights_path),
+            )
+            root = tmp_dir / 'exp'
+            root.mkdir()
+            (root / 'mps.json').write_bytes(b'{}')
+            with patch.object(site, 'PARENT', root), patch.object(site, 'revision', return_value='e' * 40), \
+                    patch.object(site, 'PROFILES', {'restore': {'mps_receipt': site.digest(b'{}')}}):
+                record = site.make_spec(
+                    'restore', 'l10-ws', root, root, checkout=WEAVER_RUN.parent,
+                    model_free=True, num_eval_workers=0, batch_autotune=True,
+                    trajectory_jit=True, real_sampling='uniform_blocks', **rollout,
+                )
+            self.assertEqual(record['initial_policy'], info)
+            verified = tji.verify_initial_weights(
+                root, benchmark='libero_10', pretrained_checkpoint=trajall_ckpt
+            )
+            self.assertEqual(verified, info)
+
+            r_env_ws = formal_env(
+                state={
+                    'run_id': 'weaverintegrated_ws',
+                    'started_ns': 1,
+                    'experiment_root': str(root),
+                    'trajectory_jit': True,
+                    'initial_policy': info,
+                    'model_free': True,
+                }
+            )
+            self.assertEqual(r_env_ws['ACCERL_INITIAL_WEIGHTS'], str(weights_path))
+            self.assertNotIn('ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT', r_env_ws)
+
+            r_env_ref = formal_env(
+                state={
+                    'run_id': 'weaverintegrated_ref',
+                    'started_ns': 1,
+                    'experiment_root': str(root),
+                    'trajectory_jit': True,
+                    'initial_policy': {'checkpoint': 'p0'},
+                    'model_free': True,
+                }
+            )
+            self.assertEqual(r_env_ref['ACCERL_TRAJECTORY_JIT_INITIAL_CHECKPOINT'], 'p0')
+            self.assertNotIn('ACCERL_INITIAL_WEIGHTS', r_env_ref)
+
+            with patch.dict(
+                os.environ,
+                {
+                    'ACCERL_EXPERIMENT_ROOT': str(root),
+                    'ACCERL_INITIAL_WEIGHTS': str(weights_path),
+                    'ACCERL_TRAJECTORY_JIT': '1',
+                },
+                clear=True,
+            ), patch('parallel_checkpoint.apply_parallel_weights', return_value=manifest) as apply_mock:
+                tji.restore(object(), 0)
+            apply_mock.assert_called_once()
+            self.assertEqual(apply_mock.call_args.kwargs['active_kinds'], ('policy',))
+            self.assertTrue((root / 'initial_policy_rank_0.json').is_file())
+
+            weights_path.write_bytes(weights_bytes + b'!')
+            with self.assertRaises(ValueError):
+                tji.verify_initial_weights(root, benchmark='libero_10', pretrained_checkpoint=trajall_ckpt)
+
 
 if __name__ == '__main__':
     unittest.main()

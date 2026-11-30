@@ -20,7 +20,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ENGINE = HERE / "engine"
 RECIPE = HERE / "recipe"
-from engine.libero_benchmark import DEFAULT_BENCHMARK, SITE_LIBERO10_POLICY, SUPPORTED_BENCHMARKS, benchmark_spec
+from engine.libero_benchmark import (
+    DEFAULT_BENCHMARK,
+    SITE_LIBERO10_POLICY,
+    SITE_LIBERO10_TRAJALL_POLICY,
+    SUPPORTED_BENCHMARKS,
+    SUPPORTED_PRETRAINED_POLICIES,
+    benchmark_spec,
+    policy_asset_config,
+)
 from engine.real_episode_sampling import REAL_BLOCK_SAMPLING, REAL_SAMPLING
 from git_version import BRANCH, published
 REFERENCE_SERVER = "h20-xyff52ab-0001"
@@ -61,12 +69,13 @@ def settings():
     assets=Path(os.getenv("WEAVER_ASSETS",ROOT/"assets")).expanduser().absolute()
     defaults={"policy":SITE_POLICY if host else assets/"openvla",
               "policy_libero_10":SITE_LIBERO10_POLICY if host else assets/"openvla_libero_10",
+              "policy_libero_10_trajall":SITE_LIBERO10_TRAJALL_POLICY if host else assets/"openvla_libero_10_trajall",
               "distilled":SITE_POLICY.parent/"20251225_113851_distill_checkpoint_latest.pt" if host else assets/"policy_distilled.pt",
               "bundle":SITE_ASSETS if host else assets/"native3200",
               "image":SITE_ENCODERS/"image" if host else assets/"image_encoder",
               "task":SITE_ENCODERS/"task" if host else assets/"task_encoder",
               "native":NATIVE_DIR/"bin/python" if socket.gethostname()==REFERENCE_SERVER else ROOT/".venv-native/bin/python"}
-    variables={"policy":"WEAVER_POLICY","policy_libero_10":"WEAVER_LIBERO10_POLICY","distilled":"WEAVER_DISTILLED","bundle":"WEAVER_BUNDLE",
+    variables={"policy":"WEAVER_POLICY","policy_libero_10":"WEAVER_LIBERO10_POLICY","policy_libero_10_trajall":"WEAVER_LIBERO10_TRAJALL_POLICY","distilled":"WEAVER_DISTILLED","bundle":"WEAVER_BUNDLE",
                "image":"WEAVER_IMAGE_ENCODER","task":"WEAVER_TASK_ENCODER","native":"WEAVER_NATIVE_PYTHON"}
     # Keep the venv interpreter entry rather than resolving its symlink to the base Python.
     return {k:str(Path(os.getenv(variables[k],v)).expanduser().absolute()) for k,v in defaults.items()}
@@ -188,7 +197,7 @@ def fixed_validation_arguments(config):
             for part in ('--fixed-validation-'+key.replace('_','-'),str(value))]
 
 
-def training_arguments(values, *, model_free=False, num_eval_workers=None, template=None, fixed_validation=None, batch_autotune=False, real_sampling='chunks', real_workers=4, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None):
+def training_arguments(values, *, model_free=False, num_eval_workers=None, template=None, fixed_validation=None, batch_autotune=False, real_sampling='chunks', real_workers=4, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0):
     options = mode_options(model_free, num_eval_workers)
     batch_autotune_options(model_free, num_eval_workers, batch_autotune)
     validation = fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
@@ -207,12 +216,15 @@ def training_arguments(values, *, model_free=False, num_eval_workers=None, templ
                         '--num-reward-inference-actors':'0', '--ctrl-eval-interval':'0',
                         '--exp-name':exp_name})
         if benchmark != DEFAULT_BENCHMARK:
+            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
             changes.update({
                 '--benchmark': benchmark,
                 '--num-images-in-input': str(spec['default_num_images_in_input']),
-                '--pretrained-checkpoint': values['policy_libero_10'],
+                '--pretrained-checkpoint': values[asset_key],
                 '--replay-capacity': str(spec['default_replay_capacity']),
             })
+        if policy_train_start_step > 0:
+            changes['--policy-train-start-step'] = str(policy_train_start_step)
     remove = (set(changes)
               | ({'--world-backend-config'} if model_free else set())
               | ({'--checkpoint2'} if (model_free and not spec['uses_distilled_checkpoint2']) else set()))
@@ -263,6 +275,14 @@ def add_rollout_arguments(parser):
                         help='Train one model-free Policy on all ten tasks of the selected LIBERO suite.')
     parser.add_argument('--benchmark', choices=SUPPORTED_BENCHMARKS, default=DEFAULT_BENCHMARK,
                         help='LIBERO benchmark suite for model-free training (default: libero_spatial).')
+    parser.add_argument('--pretrained-policy', choices=SUPPORTED_PRETRAINED_POLICIES, default='default',
+                        help='Base SFT policy variant for the selected LIBERO benchmark (trajall requires libero_10).')
+    parser.add_argument('--policy-train-start-step', type=int, default=0,
+                        help='Warm up value/critic heads before updating the actor for N optimizer steps.')
+    parser.add_argument('--max-policy-updates', type=int, default=None,
+                        help='Stop model-free training cleanly after completing N synchronized policy updates.')
+    parser.add_argument('--initial-weights', type=str, default=None,
+                        help='Warm-start trajectory JIT from an explicit weights-only snapshot path.')
     parser.add_argument('--real-env-step-budget', type=int, default=None,
                         help='Override the real simulator environment step budget for model-free training.')
     parser.add_argument('--trainer-mps-percent', type=int, default=100,
@@ -282,9 +302,22 @@ def add_rollout_arguments(parser):
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None):
+                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
+    require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
+    require(pretrained_policy == 'default' or (model_free and benchmark == 'libero_10'),
+            '--pretrained-policy trajall requires --model-free and --benchmark libero_10')
+    require(type(policy_train_start_step) is int and policy_train_start_step >= 0
+            and (policy_train_start_step == 0 or model_free),
+            '--policy-train-start-step requires a nonnegative integer and --model-free')
+    require(max_policy_updates is None
+            or (type(max_policy_updates) is int and max_policy_updates > 0 and model_free),
+            '--max-policy-updates must be a positive integer and requires --model-free')
+    require(initial_weights is None
+            or (type(initial_weights) is str and bool(initial_weights)
+                and Path(initial_weights).is_absolute() and model_free and trajectory_jit),
+            '--initial-weights must be an absolute path and requires --model-free and --trajectory-jit')
     require(real_env_step_budget is None or (type(real_env_step_budget) is int and real_env_step_budget > 0 and model_free),
             '--real-env-step-budget must be a positive integer and requires --model-free')
     require(type(all_spatial_tasks) is bool and (not all_spatial_tasks or model_free),
@@ -320,6 +353,14 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['all_spatial_tasks'] = True
     if benchmark != DEFAULT_BENCHMARK:
         explicit['benchmark'] = benchmark
+    if pretrained_policy != 'default':
+        explicit['pretrained_policy'] = pretrained_policy
+    if policy_train_start_step > 0:
+        explicit['policy_train_start_step'] = policy_train_start_step
+    if max_policy_updates is not None:
+        explicit['max_policy_updates'] = max_policy_updates
+    if initial_weights is not None:
+        explicit['initial_weights'] = initial_weights
     if real_env_step_budget is not None:
         explicit['real_env_step_budget'] = real_env_step_budget
     if fp8_base_linear:
@@ -328,12 +369,20 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
     if benchmark != DEFAULT_BENCHMARK:
         args.extend(['--benchmark', benchmark])
+    if pretrained_policy != 'default':
+        args.extend(['--pretrained-policy', pretrained_policy])
+    if policy_train_start_step > 0:
+        args.extend(['--policy-train-start-step', str(policy_train_start_step)])
+    if max_policy_updates is not None:
+        args.extend(['--max-policy-updates', str(max_policy_updates)])
+    if initial_weights is not None:
+        args.extend(['--initial-weights', initial_weights])
     if real_env_step_budget is not None:
         args.extend(['--real-env-step-budget', str(real_env_step_budget)])
     if trainer_compile != 'auto':
@@ -390,6 +439,8 @@ def exec_managed_driver(overrides=()):
     rollout_options(selected.model_free, selected.real_workers, selected.no_micro_cache_trim,
                     selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear,
                     benchmark=selected.benchmark, real_env_step_budget=selected.real_env_step_budget,
+                    pretrained_policy=selected.pretrained_policy, policy_train_start_step=selected.policy_train_start_step,
+                    max_policy_updates=selected.max_policy_updates, initial_weights=selected.initial_weights,
                     trajectory_jit=selected.trajectory_jit,
                     real_sampling=selected.real_sampling)
     workers = selected.real_workers
@@ -403,7 +454,8 @@ def exec_managed_driver(overrides=()):
                 pipeline=os.environ["ACCERL_PIPELINE_CONFIG"], checkpoints=os.environ["ACCERL_FINAL_CHECKPOINT"],
                 agent=str(ROOT/"envs/config/agent.yaml"),trainer=str(ROOT/"envs/config/trainer.yaml"))
     argv=training_arguments(values,model_free=selected.model_free,num_eval_workers=selected.num_eval_workers,
-                            fixed_validation=fixed_validation_overrides(selected),batch_autotune=selected.batch_autotune,real_sampling=selected.real_sampling,real_workers=workers,all_spatial_tasks=selected.all_spatial_tasks,benchmark=selected.benchmark,real_env_step_budget=selected.real_env_step_budget) + other
+                            fixed_validation=fixed_validation_overrides(selected),batch_autotune=selected.batch_autotune,real_sampling=selected.real_sampling,real_workers=workers,all_spatial_tasks=selected.all_spatial_tasks,benchmark=selected.benchmark,real_env_step_budget=selected.real_env_step_budget,
+                            pretrained_policy=selected.pretrained_policy,policy_train_start_step=selected.policy_train_start_step) + other
     env=dict(os.environ)
     env.update(read(RECIPE/"env.json"))
     env.update(ACCERL_BATCH_AUTOTUNE=str(int(selected.batch_autotune)),ACCERL_MODEL_FREE=str(int(selected.model_free)),
@@ -412,6 +464,22 @@ def exec_managed_driver(overrides=()):
     env['ACCERL_ALL_SPATIAL_TASKS'] = str(int(selected.all_spatial_tasks))
     if selected.benchmark != DEFAULT_BENCHMARK:
         env['ACCERL_BENCHMARK'] = selected.benchmark
+    if selected.pretrained_policy != 'default':
+        env['ACCERL_PRETRAINED_POLICY'] = selected.pretrained_policy
+    else:
+        env.pop('ACCERL_PRETRAINED_POLICY', None)
+    if selected.policy_train_start_step > 0:
+        env['ACCERL_POLICY_TRAIN_START_STEP'] = str(selected.policy_train_start_step)
+    else:
+        env.pop('ACCERL_POLICY_TRAIN_START_STEP', None)
+    if selected.max_policy_updates is not None:
+        env['ACCERL_MAX_POLICY_UPDATES'] = str(selected.max_policy_updates)
+    else:
+        env.pop('ACCERL_MAX_POLICY_UPDATES', None)
+    if selected.initial_weights is not None:
+        env['ACCERL_INITIAL_WEIGHTS'] = selected.initial_weights
+    else:
+        env.pop('ACCERL_INITIAL_WEIGHTS', None)
     if selected.real_env_step_budget is not None:
         env['ACCERL_REAL_ENV_STEP_BUDGET'] = str(selected.real_env_step_budget)
     env['ACCERL_REAL_SAMPLING'] = real_sampling_options(selected.trajectory_jit, selected.real_sampling)
@@ -436,14 +504,15 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget)
+                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
     spec = benchmark_spec(benchmark)
-    required=('policy_libero_10',) if (model_free and benchmark != DEFAULT_BENCHMARK) else (('policy','distilled') if model_free else tuple(k for k in host.keys() if k != 'policy_libero_10'))
+    asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
+    required=(asset_key,) if (model_free and benchmark != DEFAULT_BENCHMARK) else (('policy','distilled') if model_free else tuple(k for k in host.keys() if k not in ('policy_libero_10', 'policy_libero_10_trajall')))
     missing=[k+"="+host[k] for k in required if not Path(host[k]).exists()]
     require(not missing,"Missing local resources: "+", ".join(missing)+". See .weaver.env.example.")
     if not model_free:
@@ -456,7 +525,7 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, real_env_step_budget=real_env_step_budget))
     else:
         put(work/"world.json", expand(read(RECIPE/"world_backend_config.json"),values))
-    argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget)
+    argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget,pretrained_policy=pretrained_policy,policy_train_start_step=policy_train_start_step)
     env={k:v for k,v in os.environ.items() if not k.startswith(("ACCERL_","ACCE_CAPTURE_","NSYS_","CUDA_INJECTION","NVTX_INJECTION","EXPERIMENT_QUEUE_"))}
     for key in ("RAY_ADDRESS","SOFT_STOP_AT","MEASURE_STOP_AFTER_EPOCHS","SHORT_TEST_DEADLINE",
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE","CUDA_MPS_PINNED_DEVICE_MEM_LIMIT","CUDA_MPS_CLIENT_PRIORITY"):
@@ -488,6 +557,14 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
     env['ACCERL_ALL_SPATIAL_TASKS'] = str(int(all_spatial_tasks))
     if benchmark != DEFAULT_BENCHMARK:
         env['ACCERL_BENCHMARK'] = benchmark
+    if pretrained_policy != 'default':
+        env['ACCERL_PRETRAINED_POLICY'] = pretrained_policy
+    if policy_train_start_step > 0:
+        env['ACCERL_POLICY_TRAIN_START_STEP'] = str(policy_train_start_step)
+    if max_policy_updates is not None:
+        env['ACCERL_MAX_POLICY_UPDATES'] = str(max_policy_updates)
+    if initial_weights is not None:
+        env['ACCERL_INITIAL_WEIGHTS'] = initial_weights
     if real_env_step_budget is not None:
         env['ACCERL_REAL_ENV_STEP_BUDGET'] = str(real_env_step_budget)
     env['ACCERL_REAL_SAMPLING'] = real_sampling_options(trajectory_jit, real_sampling)
@@ -522,8 +599,9 @@ def check(work, cmd, env, host):
             p=Path(host["distilled"]) if name=="@distilled" else Path(host["policy"])/name
             require(checksum(p)==h,"Initial policy asset mismatch: "+name)
     else:
-        policy_root = Path(host["policy_libero_10"])
-        checksums_path = RECIPE / f"{benchmark}-policy-checksums.json"
+        asset_key, checksum_name = policy_asset_config(benchmark, safe.get("ACCERL_PRETRAINED_POLICY", "default"))
+        policy_root = Path(host[asset_key])
+        checksums_path = RECIPE / checksum_name
         if checksums_path.is_file():
             for name, h in read(checksums_path).items():
                 require(checksum(policy_root / name) == h, f"Initial {benchmark} policy asset mismatch: " + name)
@@ -646,11 +724,14 @@ def main():
     add_rollout_arguments(parser)
     add_real_sampling_argument(parser)
     add_fixed_validation_arguments(parser)
+    parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
     args=parser.parse_args()
     selected=mode_options(args.model_free,args.num_eval_workers)
     rollout = rollout_options(args.model_free, args.real_workers, args.no_micro_cache_trim,
                               args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear,
                               benchmark=args.benchmark, real_env_step_budget=args.real_env_step_budget,
+                              pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step,
+                              max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights,
                               trajectory_jit=args.trajectory_jit,
                               real_sampling=args.real_sampling)
     selected.update(rollout)
@@ -676,7 +757,8 @@ def main():
     if host and args.action!="check":
         op="original" if args.action in ("original","restore","start") else args.action
         cli=HERE/"reference_site/cli.py"
-        os.execv(sys.executable,[sys.executable,"-I","-B",str(cli),op,*(["--id",args.id] if args.id else []),*(["--model-free"] if args.model_free else []),*(["--num-eval-workers",str(args.num_eval_workers)] if args.num_eval_workers is not None else []),*fixed_validation_arguments(validation),*(['--batch-autotune'] if args.batch_autotune else []),*(['--trajectory-jit'] if args.trajectory_jit else []),*real_sampling_arguments(args.real_sampling),*rollout_arguments(**rollout)])
+        eval_mode_args = ['--evaluation-modes', args.evaluation_modes] if args.evaluation_modes != 'greedy,stochastic' else []
+        os.execv(sys.executable,[sys.executable,"-I","-B",str(cli),op,*(["--id",args.id] if args.id else []),*(["--model-free"] if args.model_free else []),*(["--num-eval-workers",str(args.num_eval_workers)] if args.num_eval_workers is not None else []),*fixed_validation_arguments(validation),*(['--batch-autotune'] if args.batch_autotune else []),*(['--trajectory-jit'] if args.trajectory_jit else []),*real_sampling_arguments(args.real_sampling),*rollout_arguments(**rollout),*eval_mode_args])
     require(not args.action.startswith(('diagnose','bench-')),'This saved-checkpoint diagnostic uses the reference site queue and assets')
     if args.action=="check":
         with tempfile.TemporaryDirectory(prefix="weaver-check-") as d:

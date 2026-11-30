@@ -1,8 +1,9 @@
 """CPU-only evidence checks shared by the training and queue supervisors."""
 
 ROLLOUT_TARGET_REASON = 'rollout_success_target_reached'
+POLICY_UPDATE_CAP_REASON = 'policy_update_cap_reached'
 LEGACY_VALIDATION_REASONS = ('fixed_validation_plateau', 'fixed_validation_target_reached')
-AUTOMATIC_REASONS = ('real_budget_exhausted', ROLLOUT_TARGET_REASON, *LEGACY_VALIDATION_REASONS)
+AUTOMATIC_REASONS = ('real_budget_exhausted', ROLLOUT_TARGET_REASON, POLICY_UPDATE_CAP_REASON, *LEGACY_VALIDATION_REASONS)
 
 
 def rollout_target_config():
@@ -56,6 +57,10 @@ def validate_automatic_completion(details, state, stop_flag=None):
     if reason == 'real_budget_exhausted':
         require(budget.get('budget_exhausted') is True
                 and budget['available_env_steps'] <= budget['reset_steps'], 'budget is not exhausted')
+    elif reason == POLICY_UPDATE_CAP_REASON:
+        cap = state.get('max_policy_updates')
+        require(natural(cap) and cap > 0 and details.get('global_step') == cap,
+                'policy update cap not reached')
     elif reason in LEGACY_VALIDATION_REASONS:
         target = reason == 'fixed_validation_target_reached'
         summary=details.get('fixed_validation') or {}
