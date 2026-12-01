@@ -222,7 +222,7 @@ class Libero10SupportTests(unittest.TestCase):
         options = dict(model_free=True, num_eval_workers=0, batch_autotune=True,
                        trajectory_jit=True, real_sampling='uniform_blocks', all_spatial_tasks=True,
                        benchmark='libero_10', pretrained_policy='trajall', policy_train_start_step=50,
-                       max_policy_updates=50, evaluation_modes='greedy')
+                       max_policy_updates=50, evaluation_modes='greedy', eval_workers_per_gpu=2)
         commit = 'd' * 40
         with tempfile.TemporaryDirectory() as tmp:
             experiments = Path(tmp)
@@ -242,6 +242,11 @@ class Libero10SupportTests(unittest.TestCase):
                 result = site.start('restore', label, **options)
                 create.assert_called_once_with(prepared['job'], site.QUEUE)
                 self.assertEqual(result['evaluation_modes'], 'greedy')
+                self.assertEqual(result['eval_workers_per_gpu'], 2)
+                argv = prepared['job']['argv']
+                self.assertEqual(argv[argv.index('--eval-workers-per-gpu') + 1], '2')
+                with self.assertRaisesRegex(ValueError, '另一配置'):
+                    site.start('restore', label, **dict(options, eval_workers_per_gpu=1))
 
     def test_trajall_warmstart_options_and_driver_forwarding(self):
         from libero_benchmark import policy_asset_config

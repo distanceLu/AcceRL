@@ -96,8 +96,10 @@ def handoff_verified():
                 "前序训练或 P0 回放队列记录不匹配")
 
 
-def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic'):
+def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
     require(profile=="restore", "This branch manages the original training profile")
+    require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4),
+            "Expected 1, 2 or 4 evaluation workers per GPU")
     commit=revision(checkout)
     source=checkout/"weaver_run/engine"
     wrapper=checkout/"weaver_run/reference_site/queue_wrapper/queue_entry.py"
@@ -130,6 +132,8 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
           *fixed_validation_arguments(validation),*(['--batch-autotune'] if batch_autotune else []),*(['--trajectory-jit'] if trajectory_jit else []),*real_sampling_arguments(real_sampling),
           *rollout_arguments(**rollout),
           *(["--evaluation-modes", evaluation_modes] if evaluation_modes != 'greedy,stochastic' else [])]
+    if eval_workers_per_gpu != 1:
+        argv += ['--eval-workers-per-gpu', str(eval_workers_per_gpu)]
     job=dict(name="WEAVER "+profile+" "+label,submission_id="weaver-run-"+label,
              cwd=str(source),argv=argv,manual=True,timeout_seconds=0)
     record=dict(schema=2,profile=profile,label=label,root=str(root),source=str(source),
@@ -145,6 +149,8 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
                 training_horizon_failure_bootstrap=False,
                 stop_policy="explicit_user_stop_or_existing_budget_or_fault_guard",
                 git_branch=BRANCH,git_commit=commit,job=job)
+    if eval_workers_per_gpu != 1:
+        record['eval_workers_per_gpu'] = eval_workers_per_gpu
     if evaluation_modes != 'greedy,stochastic':
         record['evaluation_modes'] = evaluation_modes
     if all_spatial_tasks:
@@ -177,6 +183,8 @@ def check_record(record):
     validation=result["validation"]
     require(result.get("valid") and validation["gpu_access_performed"] is False
             and validation["git_commit"]==record["git_commit"], "Queue CPU admission failed")
+    require(validation.get('eval_workers_per_gpu', 1) == record.get('eval_workers_per_gpu', 1),
+            'Validated evaluation worker count differs from the job')
     if record.get("model_free"):
         require(validation.get('all_spatial_tasks', False) == record.get('all_spatial_tasks', False),
                 'Validated LIBERO task scope differs from the job')
@@ -238,6 +246,8 @@ def summary(record, job):
                 job=job["id"] if job else None,state=job["state"] if job else "prepared")
     if record.get("git_commit"):
         result["git_commit"]=record["git_commit"]
+    if record.get('eval_workers_per_gpu', 1) != 1:
+        result['eval_workers_per_gpu'] = record['eval_workers_per_gpu']
     result['real_sampling'] = record.get('real_sampling', 'chunks')
     result.update(trajectory_jit=record.get('trajectory_jit',False),batch_autotune=record.get("batch_autotune",False),model_free=record.get("model_free",False),num_eval_workers=record.get("num_eval_workers",3))
     if record.get('model_free'):
@@ -281,7 +291,7 @@ def save_submission(root, item):
         json_write(path,receipt)
 
 
-def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic'):
+def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
     from launch import rollout_options, real_sampling_options, mode_options, fixed_validation_options, batch_autotune_options, trajectory_jit_options
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
@@ -309,6 +319,8 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         if record.get('max_policy_updates') != max_policy_updates:
             return False
         if record.get('initial_weights') != initial_weights:
+            return False
+        if record.get('eval_workers_per_gpu', 1) != eval_workers_per_gpu:
             return False
         if record.get('evaluation_modes', 'greedy,stochastic') != evaluation_modes:
             return False
@@ -346,7 +358,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".staging-") as staging:
             staged=Path(staging)/"output"
             staged.mkdir(mode=0o700)
-            r=make_spec(profile,label,root,staged,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,**rollout)
+            r=make_spec(profile,label,root,staged,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,**rollout)
             staged.rename(root)
     if not r.get("git_commit"):
         raise ValueError("Use a new label for a Git-backed experiment")
@@ -354,7 +366,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     require(source_revision(CHECKOUT, revision(CHECKOUT), source_commit)==revision(RUNTIME,r["git_commit"]),
             "Prepared experiment belongs to another commit; use a fresh label")
     with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".verify-") as temp:
-        expected=make_spec(profile,label,root,Path(temp),model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,**rollout)
+        expected=make_spec(profile,label,root,Path(temp),model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,**rollout)
         if model_free:
             # 旧的已准备实验未记录此开关，默认关闭。
             r.setdefault('rollout_inventory_gate', False)
@@ -379,13 +391,13 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     return summary(r,item)
 
 
-def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic'):
+def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
     with tempfile.TemporaryDirectory(prefix=".cpu-check-",dir=EXPERIMENTS) as d:
         temp=Path(d)
         root=temp/"output"
         root.mkdir()
         r=make_spec(profile,"validation-"+profile,root,root,checkout=CHECKOUT,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes)
+                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu)
         check_record(r)
         # Production agent.py is pinned to its live root. Exercise the same
         # QueueStore.create used by the create API in a private workerless DB.
@@ -498,6 +510,8 @@ def main():
     add_real_sampling_argument(p)
     p.add_argument("--source-commit", help="Replay a published ancestor of the maintained branch (start only)")
     p.add_argument("--evaluation-modes", choices=("greedy", "greedy,stochastic"), default="greedy,stochastic")
+    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1,
+                   help='每张卡的冻结终评进程数，每个进程保持独立 EGL 环境和单样本推理')
     add_fixed_validation_arguments(p)
     opts=p.parse_args()
     rollout = rollout_options(opts.model_free, opts.real_workers, opts.no_micro_cache_trim,
@@ -513,6 +527,8 @@ def main():
     validation=fixed_validation_options(opts.model_free,opts.num_eval_workers,fixed_validation_overrides(opts),all_spatial_tasks=opts.all_spatial_tasks,real_sampling=opts.real_sampling)
     args=opts.args.copy()
     action=args.pop(0) if args and args[0] in ("list","check","start","status","stop") else "start"
+    if opts.eval_workers_per_gpu != 1 and action not in ('start', 'check'):
+        p.error("--eval-workers-per-gpu applies to start/check")
     if opts.source_commit and action != "start":
         p.error("--source-commit applies to start only")
     profile=args.pop(0) if args else "restore"
@@ -536,12 +552,12 @@ def main():
     require(EXPERIMENTS.resolve()==EXPERIMENTS and EXPERIMENTS.stat().st_uid==1004,"实验目录身份不符")
     if action=="check":
         for name in (PROFILES if profile=="all" else [profile]):
-            print(json.dumps(offline_check(name,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,**rollout),ensure_ascii=False),flush=True)
+            print(json.dumps(offline_check(name,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,**rollout),ensure_ascii=False),flush=True)
         return
     if action=="start":
         with (EXPERIMENTS/".launch.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            result=start(profile,opts.label,source_commit=opts.source_commit,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,**rollout)
+            result=start(profile,opts.label,source_commit=opts.source_commit,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,**rollout)
     else:
         label=opts.label or latest()
         if not label and action=="status":

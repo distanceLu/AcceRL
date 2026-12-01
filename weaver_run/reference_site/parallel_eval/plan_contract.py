@@ -75,30 +75,37 @@ def check_plan(plan):
         raise ValueError('Case order, seeds or mode differ from the original paired protocol')
 
 
-def make_shards(plan,gpu_uuids=APPROVED_GPUS):
+def make_shards(plan,gpu_uuids=APPROVED_GPUS, *, workers_per_gpu=1):
     check_plan(plan)
+    if type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4):
+        raise ValueError('workers_per_gpu must be 1, 2 or 4')
     gpu_uuids=tuple(gpu_uuids)
-    if len(gpu_uuids)!=4 or len(set(gpu_uuids))!=4 or set(gpu_uuids)!=set(APPROVED_GPUS):
+    if (len(gpu_uuids)!=len(APPROVED_GPUS) or not all(isinstance(gpu,str) for gpu in gpu_uuids)
+            or set(gpu_uuids)!=set(APPROVED_GPUS)):
         raise ValueError('Four distinct explicitly approved GPU4-7 UUIDs are required')
     workers=[dict(worker_index=i,gpu_uuid=gpu,assigned_pair_ids=[],expected_episode_records=0)
-             for i,gpu in enumerate(gpu_uuids)]
+             for i,gpu in enumerate(gpu_uuids * workers_per_gpu)]
     groups={}
     for case in plan['cases']:
         key=(case['repeat'],case.get('task_id',0),case['initial_state_id'])
-        if key not in groups:groups[key]=len(groups)%4
+        if key not in groups:groups[key]=len(groups)%len(workers)
         workers[groups[key]]['assigned_pair_ids'].append(case['pair_id'])
     for worker in workers:worker['expected_episode_records']=2*len(worker['assigned_pair_ids'])
     result=dict(protocol='accerl_parallel_eval_shards_v1',plan_sha256=plan['sha256'],
                 base_evaluator_sha256=BASE_EVALUATOR_SHA256,workers=workers)
+    if workers_per_gpu > 1:
+        result.update(protocol='accerl_parallel_eval_shards_v2', workers_per_gpu=workers_per_gpu,
+                      worker_count=len(workers))
     result['sha256']=digest(result)
     return result
 
 
 def validate_shards(plan,shards):
     if not isinstance(shards,dict):raise ValueError('Missing shard contract')
-    try:uuids=[w['gpu_uuid'] for w in shards['workers']]
+    try:uuids=[w['gpu_uuid'] for w in shards['workers'][:len(APPROVED_GPUS)]]
     except (KeyError,TypeError):raise ValueError('Malformed worker/GPU assignments') from None
-    if shards!=make_shards(plan,uuids):
+    expected=make_shards(plan,uuids,workers_per_gpu=shards.get('workers_per_gpu',1))
+    if shards!=expected or digest({k:v for k,v in shards.items() if k!='sha256'})!=expected['sha256']:
         raise ValueError('Shard assignment differs from the immutable paired plan')
     return shards
 
@@ -109,7 +116,7 @@ def validate_worker_row(row,plan,shards,worker_index,run_token,base=None):
 
 
 def _checked_assignment_row(row,plan,shards,worker_index,run_token,base):
-    if type(worker_index) is not int or not 0<=worker_index<4:
+    if type(worker_index) is not int or not 0<=worker_index<len(shards['workers']):
         raise ValueError('Invalid worker index')
     if base is None:raise ValueError('An explicitly reviewed evaluation module is required')
     if not isinstance(run_token,str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',run_token) is None:
@@ -127,10 +134,11 @@ def _checked_assignment_row(row,plan,shards,worker_index,run_token,base):
 
 def merge_rows(plan,shards,worker_rows,run_token,base=None):
     validate_shards(plan,shards)
-    if any(type(k) is not int for k in worker_rows) or set(worker_rows)!=set(range(4)):
-        raise ValueError('All four worker ledgers are required, including partial ledgers')
+    indices=range(len(shards['workers']))
+    if any(type(k) is not int for k in worker_rows) or set(worker_rows)!=set(indices):
+        raise ValueError('Every assigned worker ledger is required, including partial ledgers')
     merged={}
-    for index in range(4):
+    for index in indices:
         for row in worker_rows[index]:
             _checked_assignment_row(row,plan,shards,index,run_token,base)
             key=(row['checkpoint'],row['pair_id'])

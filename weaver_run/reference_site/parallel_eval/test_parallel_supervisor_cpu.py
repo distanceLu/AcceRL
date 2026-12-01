@@ -147,6 +147,43 @@ class CompletionAdmissionTests(unittest.TestCase):
         self.completions.pop(2)
         self.assert_incomplete()
 
+    def test_collect_requires_reports_and_ledgers_from_every_replica(self):
+        shards = contract.make_shards(self.plan, workers_per_gpu=2)
+        rows = worker_ledgers(self.plan, shards)
+        reports = completion_reports(self.plan, shards)
+        children = {i: SimpleNamespace(returncode=0, poll=lambda: 0) for i in rows}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            for index, ledger in rows.items():
+                folder = output / "workers" / f"worker_{index}"
+                folder.mkdir(parents=True)
+                (folder / "episodes.jsonl").write_text(
+                    "".join(json.dumps(row) + "\n" for row in ledger), encoding="utf-8")
+                BASE.atomic_json(folder / "completed.json", reports[index])
+            result = supervisor.collect(BASE, output, self.plan, shards, TOKEN, children, self.cleanup, [])
+            self.assertTrue(result["complete"], result["errors"])
+            self.assertEqual(result["completed_episode_records"], self.plan["expected_episode_records"])
+            (output / "workers/worker_7/completed.json").unlink()
+            result = supervisor.collect(BASE, output, self.plan, shards, TOKEN, children, self.cleanup, [])
+            self.assertFalse(result["complete"])
+
+    def test_cli_infers_existing_layout_on_resume_and_rejects_different_width(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = ["--source", tmp, "--queue-wrapper", tmp, "--master", tmp, "--output-root", tmp,
+                    "--run-id", "cpu-test", "--git-commit", "a"*40, "--validate-only"]
+            with mock.patch.object(supervisor, "load_base", return_value=BASE), \
+                    mock.patch.object(supervisor, "prepare_plan", return_value=self.plan), \
+                    mock.patch.object(supervisor, "load_adapter"), mock.patch.object(sys, "path", list(sys.path)):
+                self.assertEqual(supervisor.main(args + ["--workers-per-gpu", "4"]), 0)
+                path = root / "shards.json"
+                original = path.read_bytes()
+                self.assertEqual(len(json.loads(original)["workers"]), 16)
+                self.assertEqual(supervisor.main(args + ["--resume"]), 0)
+                with self.assertRaises(ValueError):
+                    supervisor.main(args + ["--resume", "--workers-per-gpu", "2"])
+                self.assertEqual(path.read_bytes(), original)
+
     def test_one_nonzero_process_exit_fails_even_if_report_claims_success(self):
         self.codes[1] = 1
         self.assert_incomplete()
@@ -256,6 +293,27 @@ class CoordinatorCollectionTests(unittest.TestCase):
         with ledger.open("ab") as handle:
             handle.write(b'{"interrupted_last_row":')
         return ledger
+
+    def test_worker_failure_during_startup_cleans_verified_child_before_more_replicas(self):
+        shards = contract.make_shards(self.plan, workers_per_gpu=2)
+        identity = {"pid": 7123, "uid": 1004, "birth": 99}
+        child = mock.Mock(pid=7123, returncode=1)
+        child.poll.return_value = 1
+        cleanup = {"errors": [], "survivors": []}
+        adapter = SimpleNamespace(proc_identity=mock.Mock(return_value=identity),
+                                  marked_children=mock.Mock(return_value=[identity]),
+                                  scoped_cleanup=mock.Mock(return_value=cleanup))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(supervisor.subprocess, "Popen", return_value=child) as launch, \
+                mock.patch.object(supervisor.Path, "read_bytes",
+                                  return_value=(supervisor.RUN_MARKER + "=" + TOKEN).encode() + b"\0"), \
+                mock.patch.object(supervisor, "collect") as collect:
+            root = Path(tmp)
+            supervisor.run_workers(BASE, adapter, root, root, self.plan, shards, {}, TOKEN, time.time()+120)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], shards["workers"][0]["gpu_uuid"])
+        adapter.scoped_cleanup.assert_called_once_with(TOKEN, [identity], marker_name=supervisor.RUN_MARKER)
+        self.assertIn("failed during startup", collect.call_args.args[-1][0]["error"])
 
     @staticmethod
     def children(*, running=False):

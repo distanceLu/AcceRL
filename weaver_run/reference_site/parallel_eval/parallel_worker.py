@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from itertools import zip_longest
 import json
 import math
 import os
@@ -53,9 +54,32 @@ def atomic_worker_json(base, path, value):
 
 def assignment(plan, shards, worker_index):
     validate_shards(plan, shards)
-    if type(worker_index) is not int or not 0 <= worker_index < 4:
-        raise ValueError("Worker index must be an integer from 0 through 3")
+    if type(worker_index) is not int or not 0 <= worker_index < len(shards["workers"]):
+        raise ValueError("Worker index is outside the validated shard layout")
     return shards["workers"][worker_index]
+
+
+def replica_cpu_set(allowed, worker_index, worker_count, cpu_root=Path("/sys/devices/system/cpu")):
+    """Prefer distinct physical cores, sharing permitted logical CPUs as needed."""
+    if not allowed:
+        raise ValueError("Evaluation workers require a nonempty inherited CPU affinity")
+    physical_cores = {}
+    try:
+        for cpu in sorted(allowed):
+            topology = cpu_root / f"cpu{cpu}" / "topology"
+            socket_id = int((topology / "physical_package_id").read_text())
+            core_id = int((topology / "core_id").read_text())
+            physical_cores.setdefault((socket_id, core_id), []).append(cpu)
+        cores = [physical_cores[key] for key in sorted(physical_cores)]
+    except (OSError, ValueError):
+        cores = [[cpu] for cpu in sorted(allowed)]
+    if len(cores) < worker_count:
+        # Use each available sibling once before assigning any logical CPU twice.
+        siblings = [cpu for group in zip_longest(*cores) for cpu in group if cpu is not None]
+        return {siblings[worker_index % len(siblings)]}
+    first = worker_index * len(cores) // worker_count
+    last = (worker_index + 1) * len(cores) // worker_count
+    return {group[0] for group in cores[first:min(last, first + 4)]}
 
 
 def validate_visibility(worker, run_token, environ=None):
@@ -168,6 +192,8 @@ def execute_assignment(*, base, plan, shards, worker_index, run_token, output_ro
     started_path, rows_path = directory / "started.json", directory / "episodes.jsonl"
     completed_path = directory / "completed.json"
     process = process_identity()
+    if len(shards["workers"]) > len(APPROVED_GPUS) and hasattr(os, "sched_getaffinity"):
+        process["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     if started_path.exists():
         started = json.loads(started_path.read_text(encoding="utf-8"))
         _same_identity(started, fields)
@@ -426,6 +452,9 @@ def main(argv=None):
     shards = json.loads(args.shards.read_text(encoding="utf-8"))
     worker = assignment(plan, shards, args.worker_index)
     validate_visibility(worker, args.run_token)
+    if len(shards["workers"]) > len(APPROVED_GPUS):
+        cpu_set = replica_cpu_set(os.sched_getaffinity(0), args.worker_index, len(shards["workers"]))
+        os.sched_setaffinity(0, cpu_set)
     # Reproduce the canonical original plan instead of accepting a rehashed edit.
     canonical = base.make_plan(plan["checkpoints"], initial_state_count=plan["initial_state_count"],
                                seed=plan["seed"], modes=plan["modes"], repeats=plan["repeats"],

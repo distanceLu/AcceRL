@@ -725,6 +725,8 @@ def main():
     add_real_sampling_argument(parser)
     add_fixed_validation_arguments(parser)
     parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
+    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1,
+                        help='Independent frozen evaluation processes per GPU on the reference site')
     args=parser.parse_args()
     selected=mode_options(args.model_free,args.num_eval_workers)
     rollout = rollout_options(args.model_free, args.real_workers, args.no_micro_cache_trim,
@@ -741,6 +743,9 @@ def main():
     validation=fixed_validation_options(args.model_free,args.num_eval_workers,fixed_validation_overrides(args),all_spatial_tasks=args.all_spatial_tasks,real_sampling=args.real_sampling)
     require(args.action in ("original","restore","start","check") or (not args.model_free and args.num_eval_workers is None and not args.batch_autotune),"Training mode options are only for start/check")
     host=socket.gethostname()==REFERENCE_SERVER
+    if args.eval_workers_per_gpu != 1:
+        require(host and args.action in ('original', 'restore', 'start', 'check'),
+                '--eval-workers-per-gpu requires the managed reference-site evaluation')
     if args.action=='view':
         sys.path.insert(0,str(ENGINE))
         from visualization import serve
@@ -754,10 +759,12 @@ def main():
         serve(work,args.port)
         return 0
     require(args.root is None and args.port==8765,'--root/--port are only for view')
-    if host and args.action!="check":
+    if host and (args.action!="check" or args.eval_workers_per_gpu != 1):
         op="original" if args.action in ("original","restore","start") else args.action
         cli=HERE/"reference_site/cli.py"
         eval_mode_args = ['--evaluation-modes', args.evaluation_modes] if args.evaluation_modes != 'greedy,stochastic' else []
+        if args.eval_workers_per_gpu != 1:
+            eval_mode_args += ['--eval-workers-per-gpu', str(args.eval_workers_per_gpu)]
         os.execv(sys.executable,[sys.executable,"-I","-B",str(cli),op,*(["--id",args.id] if args.id else []),*(["--model-free"] if args.model_free else []),*(["--num-eval-workers",str(args.num_eval_workers)] if args.num_eval_workers is not None else []),*fixed_validation_arguments(validation),*(['--batch-autotune'] if args.batch_autotune else []),*(['--trajectory-jit'] if args.trajectory_jit else []),*real_sampling_arguments(args.real_sampling),*rollout_arguments(**rollout),*eval_mode_args])
     require(not args.action.startswith(('diagnose','bench-')),'This saved-checkpoint diagnostic uses the reference site queue and assets')
     if args.action=="check":

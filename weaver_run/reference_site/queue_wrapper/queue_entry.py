@@ -47,6 +47,9 @@ def evaluation_command(args, seconds, *, run_id='weaverintegrated_plan_only', de
                '--repeats', str(args.evaluation_repeats)]
     if getattr(args, 'all_spatial_tasks', False):
         command += ['--all-spatial-tasks']
+    workers_per_gpu = getattr(args, 'eval_workers_per_gpu', 1)
+    if workers_per_gpu != 1:
+        command += ['--workers-per-gpu', str(workers_per_gpu)]
     if deadline_unix is not None:
         command += ['--deadline-unix', str(deadline_unix)]
     if args.baseline_checkpoint is not None:
@@ -54,7 +57,8 @@ def evaluation_command(args, seconds, *, run_id='weaverintegrated_plan_only', de
     return command
 
 
-def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochastic', repeats=1, all_spatial_tasks=False, benchmark='libero_spatial'):
+def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochastic', repeats=1,
+                          all_spatial_tasks=False, benchmark='libero_spatial', workers_per_gpu=1):
     path = root / 'policy_eval/completed.json'
     reasons = []
     if exit_code != 0:
@@ -93,30 +97,43 @@ def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochasti
         plan = training.read_json(root / 'policy_eval/plan.json')
         shards = training.read_json(root / 'policy_eval/shards.json')
         plan_contract.validate_shards(plan, shards)
+        workers = shards['workers']
+        if (type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4)
+                or shards.get('workers_per_gpu', 1) != workers_per_gpu
+                or [worker['gpu_uuid'] for worker in workers] != list(training.GPUS) * workers_per_gpu):
+            reasons.append('four_gpu_eval_protocol_mismatch')
         base = plan_contract.load_base(Path(__file__).resolve().parents[2] / 'engine')
         rows = base.read_rows(root / 'policy_eval/episodes.jsonl', plan)
-        by_worker = {i: [r for r in rows if r.get('execution_worker_index') == i] for i in range(4)}
+        by_worker = {worker['worker_index']: [] for worker in workers}
+        for row in rows:
+            by_worker[row['execution_worker_index']].append(row)
         checked_rows = plan_contract.merge_rows(plan, shards, by_worker, complete.get('run_token'), base)
         reconstructed = base.summarize(plan, checked_rows)
         if (len(checked_rows) != len(rows) or not reconstructed['complete']
                 or any(complete.get(key) != reconstructed.get(key) for key in ('groups', 'paired', 'per_task'))):
             reasons.append('parallel_episode_ledger_coverage_or_summary_mismatch')
-        workers = shards.get('workers', [])
         expected_horizon = plan_contract.SUPPORTED_SUITE_HORIZONS.get(benchmark, 220)
         if (plan.get('horizon_action_steps') != expected_horizon
                 or plan.get('task_suite', 'libero_spatial') != benchmark
                 or plan.get('task_ids', [plan.get('task_id')]) != (list(range(10)) if all_spatial_tasks else [0])
-                or len(workers) != 4 or [w.get('gpu_uuid') for w in workers] != list(training.GPUS)
+                or complete.get('plan_sha256') != plan.get('sha256')
                 or complete.get('shards_sha256') != shards.get('sha256')):
             reasons.append('four_gpu_eval_protocol_mismatch')
-        for index, worker in enumerate(workers):
-            result = training.read_json(root / f'policy_eval/workers/worker_{index}/completed.json')
+        worker_dir = root / 'policy_eval/workers'
+        receipt_dirs = {path.parent.name for path in worker_dir.glob('worker_*/completed.json')}
+        if receipt_dirs != {f'worker_{worker["worker_index"]}' for worker in workers}:
+            reasons.append('parallel_worker_receipt_set_mismatch')
+        for worker in workers:
+            index = worker['worker_index']
+            result = training.read_json(worker_dir / f'worker_{index}' / 'completed.json')
             if (result.get('complete') is not True or result.get('errors') != []
-                    or result.get('exit_code') != 0 or result.get('worker_index') != index
+                    or type(result.get('exit_code')) is not int or result['exit_code'] != 0
+                    or type(result.get('worker_index')) is not int or result['worker_index'] != index
                     or result.get('run_token') != complete.get('run_token')
                     or result.get('plan_sha256') != plan.get('sha256')
                     or result.get('shards_sha256') != shards.get('sha256')
                     or result.get('gpu_uuid') != worker.get('gpu_uuid')
+                    or result.get('expected_episode_records') != worker.get('expected_episode_records')
                     or result.get('completed_episode_records') != worker.get('expected_episode_records')):
                 reasons.append('parallel_worker_result_mismatch:' + str(index))
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -129,6 +146,7 @@ def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochasti
 
 def run(args):
     budgets = validate_budgets(args)
+    workers_per_gpu = getattr(args, 'eval_workers_per_gpu', 1)
     if not getattr(args,'model_free',False) and getattr(args, 'native_gpu_preflight', False) is not True:
         raise ValueError('Online WEAVER requires one explicit --native-gpu-preflight after queue admission')
     for relative in ('policy_eval', 'training_queue_receipt.json'):
@@ -136,6 +154,8 @@ def run(args):
             raise ValueError('Existing evaluation output cannot be reused: ' + relative)
     if args.validate_only:
         verified = training.validate(args.source, args.root, args.git_commit,**training.mode_kwargs(args))
+        if workers_per_gpu != 1:
+            verified['eval_workers_per_gpu'] = workers_per_gpu
         training.log(validation=verified, budgets=budgets,
                      evaluation_argv=evaluation_command(args, args.evaluation_seconds),
                      **training.preflight_description(args),
@@ -196,7 +216,8 @@ def run(args):
         receipt.update(state='evaluating', evaluation={'argv': command,
                        'started_ns': evaluation_started_ns, 'budget_seconds': seconds,
                        'cuda_visible_devices': env['CUDA_VISIBLE_DEVICES'],
-                       'worker_gpu_uuids': list(training.GPUS), 'worker_count': 4,
+                       'worker_gpu_uuids': list(training.GPUS) * workers_per_gpu,
+                       'worker_count': len(training.GPUS) * workers_per_gpu,
                        'horizon_action_steps': eval_horizon,
                        'checkpoint_selection': 'final and explicit baseline or initial snapshot'})
         training.atomic_json(receipt_path, receipt)
@@ -239,7 +260,8 @@ def run(args):
                      child.returncode if child is not None else None, remaining,
                      modes=args.evaluation_modes, repeats=args.evaluation_repeats,
                      all_spatial_tasks=getattr(args, 'all_spatial_tasks', False),
-                     benchmark=getattr(args, 'benchmark', 'libero_spatial'))
+                     benchmark=getattr(args, 'benchmark', 'libero_spatial'),
+                     workers_per_gpu=workers_per_gpu)
         if failure:
             evaluation['passed'] = False
             evaluation['wrapper_error'] = failure
@@ -265,6 +287,7 @@ def main():
     parser.add_argument('--post-stop-grace-seconds', type=int, default=1800)
     parser.add_argument('--native-gpu-preflight', action='store_true')
     parser.add_argument('--evaluation-seconds', type=int)
+    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1)
     parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
     parser.add_argument('--evaluation-seed', type=int, default=20261026)
     parser.add_argument('--evaluation-repeats', type=int, default=1)

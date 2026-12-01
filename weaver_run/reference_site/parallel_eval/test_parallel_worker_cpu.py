@@ -22,6 +22,53 @@ BASE = load_base(SOURCE)
 TOKEN = "cpu-test-execution-v1"
 
 
+class ReplicaAffinityTests(unittest.TestCase):
+    def test_scarce_cores_share_smt_siblings_before_reusing_logical_cpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpus = {2, 3, 10, 11}
+            for cpu in cpus:
+                folder = root / f"cpu{cpu}" / "topology"
+                folder.mkdir(parents=True)
+                (folder / "physical_package_id").write_text("0")
+                (folder / "core_id").write_text(str(cpu % 8))
+            masks = [worker_module.replica_cpu_set(cpus, i, 8, root) for i in range(8)]
+            self.assertEqual(masks, [{2}, {3}, {10}, {11}] * 2)
+
+    def test_missing_sysfs_topology_uses_only_available_logical_cpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpus = {12, 25}
+            masks = [worker_module.replica_cpu_set(cpus, i, 8, root) for i in range(8)]
+            self.assertEqual(masks, [{12}, {25}] * 4)
+            with self.assertRaises(ValueError):
+                worker_module.replica_cpu_set(set(), 0, 8, root)
+
+    def test_each_replica_uses_separate_physical_cores_within_the_inherited_mask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = set(range(3, 19)) | set(range(35, 51))
+            for cpu in allowed:
+                directory = root / f"cpu{cpu}" / "topology"
+                directory.mkdir(parents=True)
+                (directory / "physical_package_id").write_text("0")
+                (directory / "core_id").write_text(str(cpu % 32))
+            masks = [worker_module.replica_cpu_set(allowed, i, 8, root) for i in range(8)]
+            self.assertEqual([len(mask) for mask in masks], [2] * 8)
+            selected = set.union(*masks)
+            self.assertTrue(selected <= allowed)
+            self.assertEqual(len({cpu % 32 for cpu in selected}), 16)
+
+    def test_assignment_supports_last_replica_but_rejects_indices_outside_its_layout(self):
+        from test_parallel_contract_cpu import make_plan
+        plan = make_plan()
+        shards = make_shards(plan, workers_per_gpu=4)
+        self.assertEqual(assignment(plan, shards, 15), shards["workers"][15])
+        for invalid in (16, -1, True):
+            with self.assertRaises(ValueError):
+                assignment(plan, shards, invalid)
+
+
 def payload():
     names = ["vla.lora_A.weight", "vla.lm_head.weight", "attn_pool.0.weight", "value_head.0.weight",
              "proprio_projector.linear.weight"]

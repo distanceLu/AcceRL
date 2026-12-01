@@ -59,7 +59,7 @@ def episode_row(plan, shards, worker_index, name, case, *, success=True, token=T
 def worker_ledgers(plan, shards, *, token=TOKEN):
     assigned = {pair: worker["worker_index"] for worker in shards["workers"]
                 for pair in worker["assigned_pair_ids"]}
-    result = {index: [] for index in range(4)}
+    result = {worker["worker_index"]: [] for worker in shards["workers"]}
     for checkpoint in plan["checkpoints"]:
         for case in plan["cases"]:
             index = assigned[case["pair_id"]]
@@ -108,6 +108,55 @@ class ShardContractTests(unittest.TestCase):
         self.assertEqual(len(pairs), len(set(pairs)))
         self.assertEqual(set(pairs), {case["pair_id"] for case in self.plan["cases"]})
         self.assertEqual(sum(worker["expected_episode_records"] for worker in self.shards["workers"]), 200)
+
+    def test_one_worker_per_gpu_preserves_the_original_shard_digest(self):
+        self.assertEqual(self.shards["sha256"], "cabf53ad82f03b76c3979f9e8c3f3b33de7c4e43ae7fe3a4d31fa46bcbeaeae4")
+        self.assertEqual(contract.make_shards(self.plan, workers_per_gpu=1), self.shards)
+
+    def test_multiple_workers_split_state_groups_without_moving_any_case_to_another_gpu(self):
+        plan = make_plan(all_spatial_tasks=True, repeats=2)
+        order = tuple(reversed(contract.APPROVED_GPUS))
+        original = contract.make_shards(plan, order)
+        original_gpu = {pair: worker["gpu_uuid"] for worker in original["workers"]
+                        for pair in worker["assigned_pair_ids"]}
+        for count in (2, 4):
+            with self.subTest(workers_per_gpu=count):
+                shards = contract.make_shards(plan, order, workers_per_gpu=count)
+                self.assertEqual(shards["protocol"], "accerl_parallel_eval_shards_v2")
+                self.assertEqual((shards["workers_per_gpu"], shards["worker_count"]), (count, 4 * count))
+                workers = shards["workers"]
+                self.assertEqual([w["gpu_uuid"] for w in workers], list(order) * count)
+                self.assertEqual([w["worker_index"] for w in workers], list(range(4 * count)))
+                assignments = {pair: w["worker_index"] for w in workers for pair in w["assigned_pair_ids"]}
+                for i, case in enumerate(plan["cases"]):
+                    index = assignments[case["pair_id"]]
+                    self.assertEqual(index, (i // len(plan["modes"])) % len(workers))
+                    self.assertEqual(workers[index]["gpu_uuid"], original_gpu[case["pair_id"]])
+                self.assertEqual(sum(w["expected_episode_records"] for w in workers), plan["expected_episode_records"])
+                contract.validate_shards(plan, shards)
+
+    def test_malformed_multiworker_contracts_are_rejected_even_with_recomputed_hash(self):
+        for count in (False, True, 0, 3, 8, 2.0, "2"):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                contract.make_shards(self.plan, workers_per_gpu=count)
+        shards = contract.make_shards(self.plan, workers_per_gpu=2)
+        for mutate in (lambda s: s.update(workers_per_gpu=True),
+                       lambda s: s.update(worker_count=4),
+                       lambda s: s.update(protocol=self.shards["protocol"]),
+                       lambda s: s.pop("workers_per_gpu"),
+                       lambda s: s["workers"].pop(),
+                       lambda s: s["workers"][1].update(worker_index=True),
+                       lambda s: s["workers"][0].update(gpu_uuid=s["workers"][1]["gpu_uuid"]),
+                       lambda s: s["workers"][4].update(gpu_uuid=s["workers"][5]["gpu_uuid"]),
+                       lambda s: s["workers"][4].update(gpu_uuid="GPU-foreign")):
+            bad = copy.deepcopy(shards)
+            mutate(bad)
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError):
+                contract.validate_shards(self.plan, rehash(bad))
+        bad = copy.deepcopy(shards)
+        bad["workers"][1]["worker_index"] = True
+        with self.assertRaises(ValueError):
+            contract.validate_shards(self.plan, bad)
 
     def test_same_initial_state_and_repeat_keeps_both_modes_and_checkpoints_on_one_gpu(self):
         ownership = {pair: worker["worker_index"] for worker in self.shards["workers"]
@@ -205,6 +254,26 @@ class WorkerRowsAndMergeTests(unittest.TestCase):
         self.plan = make_plan()
         self.shards = contract.make_shards(self.plan)
         self.ledgers = worker_ledgers(self.plan, self.shards)
+
+    def test_multiworker_merge_requires_every_ledger_and_exact_execution_owner(self):
+        for count in (2, 4):
+            with self.subTest(workers_per_gpu=count):
+                shards = contract.make_shards(self.plan, workers_per_gpu=count)
+                ledgers = worker_ledgers(self.plan, shards)
+                rows = contract.merge_rows(self.plan, shards, ledgers, TOKEN, BASE)
+                self.assertTrue(BASE.summarize(self.plan, rows)["complete"])
+                self.assertEqual(len(rows), self.plan["expected_episode_records"])
+                last = len(shards["workers"]) - 1
+                owner = last - 4
+                forged = dict(ledgers[last][0], execution_worker_index=owner)
+                with self.assertRaises(ValueError):
+                    contract.validate_worker_row(forged, self.plan, shards, owner, TOKEN, BASE)
+                ledgers[last].pop()
+                partial = contract.merge_rows(self.plan, shards, ledgers, TOKEN, BASE)
+                self.assertFalse(BASE.summarize(self.plan, partial)["complete"])
+                del ledgers[last]
+                with self.assertRaises(ValueError):
+                    contract.merge_rows(self.plan, shards, ledgers, TOKEN, BASE)
 
     def test_all_original_case_fields_and_execution_identity_are_preserved(self):
         row = self.ledgers[0][0]

@@ -1,4 +1,4 @@
-"""Four independent GPU replicas, one immutable paired plan and one deadline.
+"""Independent replicas on four GPUs, one immutable paired plan and one deadline.
 
 The managed Git queue wrapper invokes this entry after final training audit.
 Runtime requires a stopped/audited run AND an existing four-GPU queue reservation.
@@ -47,13 +47,15 @@ def signal_exact(expected,run_token,probe,send,signal_number):
 def completion_acceptance(plan,shards,worker_rows,worker_completions,exit_codes,cleanup,run_token,base):
     errors=[]
     rows=[]
+    workers=[]
     try:
+        workers=validate_shards(plan,shards)['workers']
         rows=merge_rows(plan,shards,worker_rows,run_token,base=base)
     except (ValueError,KeyError,TypeError) as exc:
         errors.append({'type':'merge_rejected','error':str(exc)})
-    for index in range(4):
+    for worker in workers:
+        index=worker['worker_index']
         item=worker_completions.get(index)
-        worker=shards['workers'][index]
         expected=dict(plan_sha256=plan['sha256'],shards_sha256=shards['sha256'],run_token=run_token,
             worker_index=index,gpu_uuid=worker['gpu_uuid'],complete=True,errors=[],exit_code=0,
             expected_episode_records=worker['expected_episode_records'],
@@ -66,8 +68,9 @@ def completion_acceptance(plan,shards,worker_rows,worker_completions,exit_codes,
             errors.append({'type':'worker_completion_rejected','worker_index':index})
         if type(exit_codes.get(index)) is not int or exit_codes[index]!=0:
             errors.append({'type':'worker_exit_not_zero','worker_index':index})
+    indices={worker['worker_index'] for worker in workers}
     for mapping in (worker_completions,exit_codes):
-        if any(type(k) is not int for k in mapping) or set(mapping)!=set(range(4)):
+        if any(type(k) is not int for k in mapping) or set(mapping)!=indices:
             errors.append({'type':'worker_identity_set_differs'})
     if not isinstance(cleanup,dict) or cleanup.get('survivors')!=[] or cleanup.get('errors')!=[]:
         errors.append({'type':'owned_process_exit_unconfirmed'})
@@ -153,9 +156,12 @@ def prepare_plan(base,args,deadline):
 
 def collect(base,output,plan,shards,token,children,cleanup,errors):
     worker_rows={};completions={}
+    workers=validate_shards(plan,shards)['workers']
+    indices={worker['worker_index'] for worker in workers}
     can_repair=(cleanup.get('survivors')==[] and cleanup.get('errors')==[]
-                and len(children)==4 and all(p.poll() is not None for p in children.values()))
-    for i in range(4):
+                and set(children)==indices and all(p.poll() is not None for p in children.values()))
+    for worker in workers:
+        i=worker['worker_index']
         directory=output/'workers'/('worker_'+str(i))
         # Owned workers have exited. Repair only an interrupted final JSONL tail,
         # preserving earlier fsynced records; nonzero exits still fail acceptance.
@@ -182,17 +188,22 @@ def collect(base,output,plan,shards,token,children,cleanup,errors):
 
 
 def run_workers(base,adapter,source,output,plan,shards,env,token,deadline,reference_source=None):
+    workers=validate_shards(plan,shards)['workers']
     children={};owned=[];logs=[];errors=[];cleanup={'survivors':[],'errors':[]}
     received=[]
     def interrupted(number,frame):received.append(number)
     prior_signals={sig:signal.signal(sig,interrupted) for sig in (signal.SIGTERM,signal.SIGINT)}
     try:
-        for worker in shards['workers']:
+        for worker in workers:
             base.check_deadline(deadline,35)
             if received:raise InterruptedError('Coordinator interrupted before launch')
+            if any(p.poll() not in (None,0) for p in children.values()):
+                raise RuntimeError('An evaluation worker failed during startup')
             index=worker['worker_index']
             worker_env=dict(env,CUDA_VISIBLE_DEVICES=worker['gpu_uuid'],OMP_NUM_THREADS='1',MKL_NUM_THREADS='1',
                 PARALLEL_POLICY_EVAL_RUN_TOKEN=token)
+            if len(workers)>len(APPROVED_GPUS):
+                worker_env.update(OPENBLAS_NUM_THREADS='1', TF_NUM_INTRAOP_THREADS='1', TF_NUM_INTEROP_THREADS='1')
             log=(output/('worker_'+str(index)+'.log')).open('ab');logs.append(log)
             command=[sys.executable,str(Path(__file__).with_name('parallel_worker.py')),'--source',str(source),
                 '--plan',str(output/'plan.json'),'--shards',str(output/'shards.json'),'--worker-index',str(index),
@@ -245,6 +256,8 @@ def main(argv=None):
     parser.add_argument('--modes',default='greedy,stochastic')
     parser.add_argument('--validate-only',action='store_true')
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--workers-per-gpu',type=int,choices=(1,2,4),
+                        help='Independent batch-one Policy replicas per reserved GPU')
     args=parser.parse_args(argv)
     output=args.output_root
     # Refuse symlinked artifacts before any writes. Keep separate from policy_eval.
@@ -267,7 +280,16 @@ def main(argv=None):
         env=None if args.validate_only else stopped_admission(
             adapter,args.master,args.source,args.run_id,args.git_commit)
         plan=prepare_plan(base,args,deadline)
-        shards=make_shards(plan)
+        shard_path=output/'shards.json'
+        if args.resume and shard_path.exists():
+            shards=validate_shards(plan,json.loads(shard_path.read_text(encoding='utf-8')))
+            width=len(shards['workers'])//len(APPROVED_GPUS)
+            if args.workers_per_gpu is not None and args.workers_per_gpu!=width:
+                raise ValueError('Requested workers per GPU differs from the saved evaluation shards')
+        else:
+            shards=make_shards(plan,workers_per_gpu=args.workers_per_gpu or 1)
+        if prior and prior.get('shards_sha256')!=shards['sha256']:
+            raise ValueError('Resume shards differ from the admitted execution')
         for name,value in [('plan.json',plan),('shards.json',shards)]:
             path=output/name
             if path.exists() and json.loads(path.read_text(encoding='utf-8'))!=value:
