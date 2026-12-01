@@ -96,8 +96,11 @@ def handoff_verified():
                 "前序训练或 P0 回放队列记录不匹配")
 
 
-def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
+def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
+    from launch import reference_default_eval_workers
     require(profile=="restore", "This branch manages the original training profile")
+    if eval_workers_per_gpu is None:
+        eval_workers_per_gpu = reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_policy)
     require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4, 8),
             "Expected 1, 2, 4 or 8 evaluation workers per GPU")
     commit=revision(checkout)
@@ -291,7 +294,7 @@ def save_submission(root, item):
         json_write(path,receipt)
 
 
-def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
+def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
     from launch import rollout_options, real_sampling_options, mode_options, fixed_validation_options, batch_autotune_options, trajectory_jit_options
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
@@ -320,7 +323,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
             return False
         if record.get('initial_weights') != initial_weights:
             return False
-        if record.get('eval_workers_per_gpu', 1) != eval_workers_per_gpu:
+        if eval_workers_per_gpu is not None and record.get('eval_workers_per_gpu', 1) != eval_workers_per_gpu:
             return False
         if record.get('evaluation_modes', 'greedy,stochastic') != evaluation_modes:
             return False
@@ -342,6 +345,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     if os.path.lexists(root):
         r=recorded(label)
         require(same_mode(r),"实验名已绑定另一配置")
+        eval_workers_per_gpu = r.get('eval_workers_per_gpu', 1)
         prior=lookup(r["job"]["submission_id"])
         if prior:
             require(json.loads(prior["argv_json"])==r["job"]["argv"] and all(prior[k]==r["job"][k]
@@ -350,6 +354,8 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
             save_submission(root,prior)
             return summary(r,prior)
     else:
+        if source_commit is not None and eval_workers_per_gpu is None:
+            eval_workers_per_gpu = 1
         require(lookup("weaver-run-"+label) is None,"该提交编号已有其他记录")
         ready()
         require(CHECKOUT==(HOME/"code").resolve(), "Start new runs from the maintained WEAVER/code checkout.")
@@ -391,7 +397,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     return summary(r,item)
 
 
-def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
+def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
     with tempfile.TemporaryDirectory(prefix=".cpu-check-",dir=EXPERIMENTS) as d:
         temp=Path(d)
         root=temp/"output"
@@ -410,7 +416,8 @@ def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_valid
         b=store.create(**r["job"])
         require(a["id"]==b["id"] and a["state"]=="queued" and all(a[k]==v for k,v in r["job"].items()),
                 "隔离队列提交或去重测试失败")
-        return dict(profile=profile,cpu_admission="passed",isolated_queue="passed",production_submission=False)
+        return dict(profile=profile,cpu_admission="passed",isolated_queue="passed",production_submission=False,
+                    eval_workers_per_gpu=r.get('eval_workers_per_gpu', 1))
 
 
 def stop(record,job):
@@ -510,8 +517,8 @@ def main():
     add_real_sampling_argument(p)
     p.add_argument("--source-commit", help="Replay a published ancestor of the maintained branch (start only)")
     p.add_argument("--evaluation-modes", choices=("greedy", "greedy,stochastic"), default="greedy,stochastic")
-    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8), default=1,
-                   help='每张卡的冻结终评进程数，每个进程保持独立 EGL 环境和单样本推理')
+    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8),
+                   help='每张卡的冻结终评进程数。新建全任务 LIBERO-10 trajall 实验默认 8，历史提交默认 1，重试沿用实验记录')
     add_fixed_validation_arguments(p)
     opts=p.parse_args()
     rollout = rollout_options(opts.model_free, opts.real_workers, opts.no_micro_cache_trim,
@@ -527,7 +534,7 @@ def main():
     validation=fixed_validation_options(opts.model_free,opts.num_eval_workers,fixed_validation_overrides(opts),all_spatial_tasks=opts.all_spatial_tasks,real_sampling=opts.real_sampling)
     args=opts.args.copy()
     action=args.pop(0) if args and args[0] in ("list","check","start","status","stop") else "start"
-    if opts.eval_workers_per_gpu != 1 and action not in ('start', 'check'):
+    if opts.eval_workers_per_gpu not in (None, 1) and action not in ('start', 'check'):
         p.error("--eval-workers-per-gpu applies to start/check")
     if opts.source_commit and action != "start":
         p.error("--source-commit applies to start only")
