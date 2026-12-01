@@ -98,8 +98,8 @@ def handoff_verified():
 
 def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=1):
     require(profile=="restore", "This branch manages the original training profile")
-    require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4),
-            "Expected 1, 2 or 4 evaluation workers per GPU")
+    require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4, 8),
+            "Expected 1, 2, 4 or 8 evaluation workers per GPU")
     commit=revision(checkout)
     source=checkout/"weaver_run/engine"
     wrapper=checkout/"weaver_run/reference_site/queue_wrapper/queue_entry.py"
@@ -510,7 +510,7 @@ def main():
     add_real_sampling_argument(p)
     p.add_argument("--source-commit", help="Replay a published ancestor of the maintained branch (start only)")
     p.add_argument("--evaluation-modes", choices=("greedy", "greedy,stochastic"), default="greedy,stochastic")
-    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1,
+    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8), default=1,
                    help='每张卡的冻结终评进程数，每个进程保持独立 EGL 环境和单样本推理')
     add_fixed_validation_arguments(p)
     opts=p.parse_args()

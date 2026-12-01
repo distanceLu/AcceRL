@@ -256,7 +256,7 @@ def main(argv=None):
     parser.add_argument('--modes',default='greedy,stochastic')
     parser.add_argument('--validate-only',action='store_true')
     parser.add_argument('--resume',action='store_true')
-    parser.add_argument('--workers-per-gpu',type=int,choices=(1,2,4),
+    parser.add_argument('--workers-per-gpu',type=int,choices=(1,2,4,8),
                         help='Independent batch-one Policy replicas per reserved GPU')
     args=parser.parse_args(argv)
     output=args.output_root

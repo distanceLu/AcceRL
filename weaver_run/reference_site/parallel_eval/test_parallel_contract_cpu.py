@@ -109,8 +109,16 @@ class ShardContractTests(unittest.TestCase):
         self.assertEqual(set(pairs), {case["pair_id"] for case in self.plan["cases"]})
         self.assertEqual(sum(worker["expected_episode_records"] for worker in self.shards["workers"]), 200)
 
-    def test_one_worker_per_gpu_preserves_the_original_shard_digest(self):
-        self.assertEqual(self.shards["sha256"], "cabf53ad82f03b76c3979f9e8c3f3b33de7c4e43ae7fe3a4d31fa46bcbeaeae4")
+    def test_existing_worker_widths_preserve_saved_shard_digests(self):
+        digests = {
+            1: "cabf53ad82f03b76c3979f9e8c3f3b33de7c4e43ae7fe3a4d31fa46bcbeaeae4",
+            2: "b900324bf62960b9e82d5b9ef35ab630e0b9b2624358368a8fc99637210963b9",
+            4: "88619a282ae87b48ba724c4ccc5c5f1f50b367f69ce818a33f829c70b0aa760a",
+        }
+        for count, digest in digests.items():
+            saved = contract.make_shards(self.plan, workers_per_gpu=count)
+            self.assertEqual(saved["sha256"], digest)
+            self.assertEqual(contract.validate_shards(self.plan, json.loads(json.dumps(saved))), saved)
         self.assertEqual(contract.make_shards(self.plan, workers_per_gpu=1), self.shards)
 
     def test_multiple_workers_split_state_groups_without_moving_any_case_to_another_gpu(self):
@@ -119,7 +127,7 @@ class ShardContractTests(unittest.TestCase):
         original = contract.make_shards(plan, order)
         original_gpu = {pair: worker["gpu_uuid"] for worker in original["workers"]
                         for pair in worker["assigned_pair_ids"]}
-        for count in (2, 4):
+        for count in (2, 4, 8):
             with self.subTest(workers_per_gpu=count):
                 shards = contract.make_shards(plan, order, workers_per_gpu=count)
                 self.assertEqual(shards["protocol"], "accerl_parallel_eval_shards_v2")
@@ -136,7 +144,7 @@ class ShardContractTests(unittest.TestCase):
                 contract.validate_shards(plan, shards)
 
     def test_malformed_multiworker_contracts_are_rejected_even_with_recomputed_hash(self):
-        for count in (False, True, 0, 3, 8, 2.0, "2"):
+        for count in (False, True, 0, 3, 16, 8.0, 2.0, "2"):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 contract.make_shards(self.plan, workers_per_gpu=count)
         shards = contract.make_shards(self.plan, workers_per_gpu=2)
@@ -256,7 +264,7 @@ class WorkerRowsAndMergeTests(unittest.TestCase):
         self.ledgers = worker_ledgers(self.plan, self.shards)
 
     def test_multiworker_merge_requires_every_ledger_and_exact_execution_owner(self):
-        for count in (2, 4):
+        for count in (2, 4, 8):
             with self.subTest(workers_per_gpu=count):
                 shards = contract.make_shards(self.plan, workers_per_gpu=count)
                 ledgers = worker_ledgers(self.plan, shards)

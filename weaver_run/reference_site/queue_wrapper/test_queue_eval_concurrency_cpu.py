@@ -25,7 +25,7 @@ class QueueEvaluationConcurrencyTests(unittest.TestCase):
             cls.addClassCleanup(platform_import.stop)
 
     def test_queue_parser_forwards_nondefault_and_preserves_legacy_argv(self):
-        for count in (1, 2, 4):
+        for count in (1, 2, 4, 8):
             argv = ['queue_entry.py', '--source', '.', '--root', '.', '--git-commit', 'a' * 40]
             if count != 1:
                 argv += ['--eval-workers-per-gpu', str(count)]
@@ -42,7 +42,7 @@ class QueueEvaluationConcurrencyTests(unittest.TestCase):
 
     def test_validate_only_records_requested_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for count in (2, 4):
+            for count in (2, 4, 8):
                 argv = ['queue_entry.py', '--source', '.', '--root', tmp, '--git-commit', 'a' * 40,
                         '--model-free', '--validate-only', '--eval-workers-per-gpu', str(count)]
                 with self.subTest(count=count), mock.patch.object(sys, 'argv', argv), \
@@ -73,7 +73,7 @@ class QueueEvaluationConcurrencyTests(unittest.TestCase):
         return out
 
     def test_complete_layout_requires_requested_count_and_every_worker_receipt(self):
-        for count in (1, 2, 4):
+        for count in (1, 2, 4, 8):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 out = self.write_complete(root, count)

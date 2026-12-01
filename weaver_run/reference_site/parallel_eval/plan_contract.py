@@ -77,8 +77,8 @@ def check_plan(plan):
 
 def make_shards(plan,gpu_uuids=APPROVED_GPUS, *, workers_per_gpu=1):
     check_plan(plan)
-    if type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4):
-        raise ValueError('workers_per_gpu must be 1, 2 or 4')
+    if type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4, 8):
+        raise ValueError('workers_per_gpu must be 1, 2, 4 or 8')
     gpu_uuids=tuple(gpu_uuids)
     if (len(gpu_uuids)!=len(APPROVED_GPUS) or not all(isinstance(gpu,str) for gpu in gpu_uuids)
             or set(gpu_uuids)!=set(APPROVED_GPUS)):

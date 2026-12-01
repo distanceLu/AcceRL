@@ -725,7 +725,7 @@ def main():
     add_real_sampling_argument(parser)
     add_fixed_validation_arguments(parser)
     parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
-    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1,
+    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8), default=1,
                         help='Independent frozen evaluation processes per GPU on the reference site')
     args=parser.parse_args()
     selected=mode_options(args.model_free,args.num_eval_workers)

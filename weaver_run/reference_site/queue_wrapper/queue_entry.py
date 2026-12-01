@@ -98,7 +98,7 @@ def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochasti
         shards = training.read_json(root / 'policy_eval/shards.json')
         plan_contract.validate_shards(plan, shards)
         workers = shards['workers']
-        if (type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4)
+        if (type(workers_per_gpu) is not int or workers_per_gpu not in (1, 2, 4, 8)
                 or shards.get('workers_per_gpu', 1) != workers_per_gpu
                 or [worker['gpu_uuid'] for worker in workers] != list(training.GPUS) * workers_per_gpu):
             reasons.append('four_gpu_eval_protocol_mismatch')
@@ -287,7 +287,7 @@ def main():
     parser.add_argument('--post-stop-grace-seconds', type=int, default=1800)
     parser.add_argument('--native-gpu-preflight', action='store_true')
     parser.add_argument('--evaluation-seconds', type=int)
-    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
     parser.add_argument('--evaluation-seed', type=int, default=20261026)
     parser.add_argument('--evaluation-repeats', type=int, default=1)
