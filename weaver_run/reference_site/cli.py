@@ -354,7 +354,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     require(source_revision(CHECKOUT, revision(CHECKOUT), source_commit)==revision(RUNTIME,r["git_commit"]),
             "Prepared experiment belongs to another commit; use a fresh label")
     with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".verify-") as temp:
-        expected=make_spec(profile,label,root,Path(temp),model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,**rollout)
+        expected=make_spec(profile,label,root,Path(temp),model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,**rollout)
         if model_free:
             # 旧的已准备实验未记录此开关，默认关闭。
             r.setdefault('rollout_inventory_gate', False)

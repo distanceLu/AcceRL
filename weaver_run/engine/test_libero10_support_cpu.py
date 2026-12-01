@@ -1,6 +1,7 @@
 """CPU-only unit tests for LIBERO-10 multi-task training, launch, and frozen evaluation."""
 import argparse
 import copy
+from functools import partial
 import os
 from pathlib import Path
 import sys
@@ -215,6 +216,32 @@ class Libero10SupportTests(unittest.TestCase):
             self.assertEqual(drv_argv[drv_argv.index('--replay-capacity') + 1], '20000')
             self.assertNotIn('--checkpoint2', drv_argv)
             self.assertEqual(drv_env['ACCERL_BENCHMARK'], 'libero_10')
+
+    def test_start_verifies_prepared_greedy_evaluation_before_submission(self):
+        label = 'l10-critic50'
+        options = dict(model_free=True, num_eval_workers=0, batch_autotune=True,
+                       trajectory_jit=True, real_sampling='uniform_blocks', all_spatial_tasks=True,
+                       benchmark='libero_10', pretrained_policy='trajall', policy_train_start_step=50,
+                       max_policy_updates=50, evaluation_modes='greedy')
+        commit = 'd' * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            experiments = Path(tmp)
+            root = experiments / label
+            root.mkdir()
+            (experiments / 'mps.json').write_bytes(b'{}')
+            with patch.multiple(site, EXPERIMENTS=experiments, PARENT=experiments,
+                                PROFILES={'restore': {'mps_receipt': site.digest(b'{}')}},
+                                make_spec=partial(site.make_spec, checkout=WEAVER_RUN.parent)), \
+                    patch.object(site, 'revision', return_value=commit), \
+                    patch.object(site, 'published', return_value=commit), \
+                    patch.object(site, 'lookup', return_value=None), patch.object(site, 'ready'), \
+                    patch.object(site, 'handoff_verified'), patch.object(site, 'check_record'), \
+                    patch.object(site, 'create') as create:
+                prepared = site.make_spec('restore', label, root, root, **options)
+                create.return_value = dict(prepared['job'], id='cpu-test', state='queued', created_ns=1)
+                result = site.start('restore', label, **options)
+                create.assert_called_once_with(prepared['job'], site.QUEUE)
+                self.assertEqual(result['evaluation_modes'], 'greedy')
 
     def test_trajall_warmstart_options_and_driver_forwarding(self):
         from libero_benchmark import policy_asset_config
