@@ -299,6 +299,8 @@ def add_rollout_arguments(parser):
                         help='Compile real action inference and cache rollout task text in model-free trajectory JIT.')
     parser.add_argument('--fp8-base-linear', action='store_true',
                         help='Quantize frozen VLA base Linear layers to FP8 via torch._scaled_mm on trainer and inference.')
+    parser.add_argument('--fp8-bf16-forward', action='store_true',
+                        help='With --fp8-base-linear, keep rollout and trainer forward in exact BF16 and run FP8 only for backward dX.')
     parser.add_argument('--rollout-inventory-gate', action='store_true',
                         help='Limit new real rollouts by eligible replay inventory during eight-worker trajectory JIT.')
 
@@ -310,7 +312,7 @@ def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_poli
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
@@ -336,6 +338,9 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(type(fp8_base_linear) is bool, 'fp8_base_linear must be bool')
     require(not fp8_base_linear or (model_free and trajectory_jit),
             '--fp8-base-linear requires --model-free and --trajectory-jit')
+    require(type(fp8_bf16_forward) is bool, 'fp8_bf16_forward must be bool')
+    require(not fp8_bf16_forward or fp8_base_linear,
+            '--fp8-bf16-forward requires --fp8-base-linear')
     require(type(trainer_mps_percent) is int and 1 <= trainer_mps_percent <= 100,
             'Trainer MPS percentage must be an integer from 1 to 100')
     require(model_free or trainer_mps_percent == 100,
@@ -378,11 +383,13 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['real_env_step_budget'] = real_env_step_budget
     if fp8_base_linear:
         explicit['fp8_base_linear'] = True
+    if fp8_bf16_forward:
+        explicit['fp8_bf16_forward'] = True
     return dict(**explicit, real_workers=real_workers, no_micro_cache_trim=no_micro_cache_trim,
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
@@ -412,6 +419,8 @@ def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_invento
         args.append('--compile-action-inference')
     if fp8_base_linear:
         args.append('--fp8-base-linear')
+    if fp8_bf16_forward:
+        args.append('--fp8-bf16-forward')
     if rollout_inventory_gate:
         args.append('--rollout-inventory-gate')
     return args
@@ -452,7 +461,7 @@ def exec_managed_driver(overrides=()):
     add_fixed_validation_arguments(options)
     selected,other=options.parse_known_args(overrides)
     rollout_options(selected.model_free, selected.real_workers, selected.no_micro_cache_trim,
-                    selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear,
+                    selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear, fp8_bf16_forward=selected.fp8_bf16_forward,
                     benchmark=selected.benchmark, train_task_id=selected.train_task_id, real_env_step_budget=selected.real_env_step_budget,
                     pretrained_policy=selected.pretrained_policy, policy_train_start_step=selected.policy_train_start_step,
                     max_policy_updates=selected.max_policy_updates, initial_weights=selected.initial_weights,
@@ -508,6 +517,7 @@ def exec_managed_driver(overrides=()):
     env['ACCERL_REAL_EPISODES_PER_MINUTE'] = str(selected.real_episodes_per_minute)
     env['ACCERL_COMPILE_ACTION_INFERENCE'] = str(int(selected.compile_action_inference))
     env['ACCERL_FP8_BASE_LINEAR'] = str(int(selected.fp8_base_linear))
+    env['ACCERL_FP8_BF16_FORWARD'] = str(int(selected.fp8_bf16_forward))
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(selected.rollout_inventory_gate))
     if selected.model_free:
         env['ACCERL_MODEL_FREE_REAL_WORKERS'] = str(workers)
@@ -523,9 +533,9 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
+                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
@@ -597,6 +607,7 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
     env['ACCERL_REAL_EPISODES_PER_MINUTE'] = str(real_episodes_per_minute)
     env['ACCERL_COMPILE_ACTION_INFERENCE'] = str(int(compile_action_inference))
     env['ACCERL_FP8_BASE_LINEAR'] = str(int(fp8_base_linear))
+    env['ACCERL_FP8_BF16_FORWARD'] = str(int(fp8_bf16_forward))
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(rollout_inventory_gate))
     env.update(ACCERL_BATCH_AUTOTUNE=str(int(batch_autotune)),ACCERL_MODEL_FREE=str(int(model_free)),ACCERL_NUM_EVAL_WORKERS=str(mode_options(model_free,num_eval_workers)['num_eval_workers']))
     if model_free:
@@ -753,7 +764,7 @@ def main():
     args=parser.parse_args()
     selected=mode_options(args.model_free,args.num_eval_workers)
     rollout = rollout_options(args.model_free, args.real_workers, args.no_micro_cache_trim,
-                              args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear,
+                              args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward,
                               benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget,
                               pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step,
                               max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights,

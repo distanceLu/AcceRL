@@ -62,6 +62,11 @@ def main():
                                 and callable(getattr(torch, '_scaled_mm', None))
                                 and hasattr(torch, 'float8_e4m3fn')):
         raise ValueError('Frozen-base FP8 requires model-free trajectory JIT, torch._scaled_mm, and torch.float8_e4m3fn')
+    fp8_bf16_fwd = os.environ.get('ACCERL_FP8_BF16_FORWARD', '0')
+    if fp8_bf16_fwd not in ('0', '1'):
+        raise ValueError('ACCERL_FP8_BF16_FORWARD must be 0 or 1')
+    if fp8_bf16_fwd == '1' and fp8_base != '1':
+        raise ValueError('ACCERL_FP8_BF16_FORWARD=1 requires ACCERL_FP8_BASE_LINEAR=1')
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:

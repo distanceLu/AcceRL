@@ -1870,11 +1870,13 @@ class InferenceActor(ColocatedInferenceMixin, InferenceActorCom):
                 self.telemetry.event('policy_fp8_base_enabled', details=dict(rank=self.actor_id, **self._fp8_base_receipt))
                 self.telemetry.flush()
             print(
-                f"InferenceActor {actor_id}: frozen-base FP8 enabled "
-                f"(layers={self._fp8_base_receipt['layers_converted']}, scaling={self._fp8_base_receipt['scaling_mode']}, "
+                f"InferenceActor {actor_id}: frozen-base FP8 status "
+                f"(converted={self._fp8_base_receipt['converted']}, bf16_forward={self._fp8_base_receipt.get('bf16_forward', False)}, "
+                f"reason={self._fp8_base_receipt.get('reason')}, "
+                f"layers={self._fp8_base_receipt['layers_converted']}, scaling={self._fp8_base_receipt['scaling_mode']}, "
                 f"fast_accum={self._fp8_base_receipt['use_fast_accum']}, "
-                f"cos={self._fp8_base_receipt['probe_forward_cos_sim']}, "
-                f"cudagraph_ok={self._fp8_base_receipt['probe_cudagraph_ok']}, "
+                f"cos={self._fp8_base_receipt.get('probe_forward_cos_sim')}, "
+                f"cudagraph_ok={self._fp8_base_receipt.get('probe_cudagraph_ok')}, "
                 f"delta_mb={self._fp8_base_receipt['net_weight_bytes_delta'] / (1024 ** 2):+.1f}).",
                 flush=True,
             )
@@ -3161,10 +3163,11 @@ class TrainerActor(TrainerActorCom):
                     self.telemetry.flush()
                     print(
                         f"TrainerActor Rank {self.rank}: frozen-base FP8 enabled "
-                        f"(layers={fp8_receipt['layers_converted']}, scaling={fp8_receipt['scaling_mode']}, "
+                        f"(bf16_forward={fp8_receipt.get('bf16_forward', False)}, "
+                        f"layers={fp8_receipt['layers_converted']}, scaling={fp8_receipt['scaling_mode']}, "
                         f"fast_accum={fp8_receipt['use_fast_accum']}, "
-                        f"fwd_cos={fp8_receipt['probe_forward_cos_sim']}, "
-                        f"bwd_cos={fp8_receipt['probe_backward_cos_sim']}, "
+                        f"fwd_cos={fp8_receipt.get('probe_forward_cos_sim')}, "
+                        f"bwd_cos={fp8_receipt.get('probe_backward_cos_sim')}, "
                         f"delta_mb={fp8_receipt['net_weight_bytes_delta'] / (1024 ** 2):+.1f}).",
                         flush=True,
                     )

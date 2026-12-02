@@ -836,17 +836,19 @@ class ModelFreeLaunchTests(unittest.TestCase):
             True, real_workers=12, no_micro_cache_trim=True,
             trajectory_jit=True, real_sampling='uniform_blocks',
             compile_action_inference=True, trainer_mps_percent=95,
-            trainer_compile='on', fp8_base_linear=True,
+            trainer_compile='on', fp8_base_linear=True, fp8_bf16_forward=True,
         )
         self.assertEqual(selected['real_workers'], 12)
         self.assertEqual(selected['trainer_mps_percent'], 95)
         self.assertTrue(selected['fp8_base_linear'])
+        self.assertTrue(selected['fp8_bf16_forward'])
         argv_flags = launch.rollout_arguments(**selected)
         self.assertIn('--real-workers', argv_flags)
         self.assertEqual(argv_flags[argv_flags.index('--real-workers') + 1], '12')
         self.assertIn('--trainer-mps-percent', argv_flags)
         self.assertEqual(argv_flags[argv_flags.index('--trainer-mps-percent') + 1], '95')
         self.assertIn('--fp8-base-linear', argv_flags)
+        self.assertIn('--fp8-bf16-forward', argv_flags)
 
         effective = launch.effective_pipeline(True, real_workers=12)
         self.assertEqual((effective['real_workers'], effective['max_real_in_flight']), (12, 12))
@@ -862,6 +864,7 @@ class ModelFreeLaunchTests(unittest.TestCase):
         self.assertEqual(env['ACCERL_MODEL_FREE_REAL_WORKERS'], '12')
         self.assertEqual(env['ACCERL_TRAINER_MPS_PERCENT'], '95')
         self.assertEqual(env['ACCERL_FP8_BASE_LINEAR'], '1')
+        self.assertEqual(env['ACCERL_FP8_BF16_FORWARD'], '1')
 
         root, source = Path('/output'), HERE / 'engine'
         q_env = training.launch_environment(
@@ -871,6 +874,7 @@ class ModelFreeLaunchTests(unittest.TestCase):
         self.assertEqual(q_env['ACCERL_MODEL_FREE_REAL_WORKERS'], '12')
         self.assertEqual(q_env['ACCERL_TRAINER_MPS_PERCENT'], '95')
         self.assertEqual(q_env['ACCERL_FP8_BASE_LINEAR'], '1')
+        self.assertEqual(q_env['ACCERL_FP8_BF16_FORWARD'], '1')
 
         with tempfile.TemporaryDirectory() as temp:
             stage = Path(temp)
@@ -887,17 +891,21 @@ class ModelFreeLaunchTests(unittest.TestCase):
             self.assertEqual(record['real_workers'], 12)
             self.assertEqual(record['trainer_mps_percent'], 95)
             self.assertTrue(record['fp8_base_linear'])
+            self.assertTrue(record['fp8_bf16_forward'])
             self.assertEqual(record['pipeline']['real_workers'], 12)
             self.assertIn('--fp8-base-linear', record['job']['argv'])
+            self.assertIn('--fp8-bf16-forward', record['job']['argv'])
             self.assertEqual(record['job']['argv'][record['job']['argv'].index('--real-workers') + 1], '12')
 
-        # Reject invalid worker counts or FP8 without trajectory_jit.
+        # Reject invalid worker counts or FP8 without trajectory_jit or bf16_forward without fp8.
         with self.assertRaises(ValueError):
             launch.rollout_options(True, real_workers=10)
         with self.assertRaises(ValueError):
             launch.rollout_options(False, real_workers=12)
         with self.assertRaises(ValueError):
             launch.rollout_options(True, trajectory_jit=False, fp8_base_linear=True)
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, trajectory_jit=True, fp8_base_linear=False, fp8_bf16_forward=True)
 
 
 if __name__ == '__main__':
