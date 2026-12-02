@@ -97,12 +97,12 @@ def load_adapter(directory, source, git_commit):
     return module
 
 
-def stopped_admission(adapter,master,source,run_id,git_commit):
+def stopped_admission(adapter,master,source,run_id,git_commit,*,training_job_id=None):
     if not hasattr(os,'getuid') or os.getuid()!=1004:raise ValueError('Runtime requires admitted UID1004')
     if not os.environ.get('EXPERIMENT_QUEUE_JOB_ID'):raise ValueError('No active queue reservation marker')
     receipt=adapter.read_json(master/'training_queue_receipt.json')
     if (receipt.get('run_id')!=run_id or receipt.get('state')!='succeeded'
-            or receipt.get('job_id')!=os.environ['EXPERIMENT_QUEUE_JOB_ID']
+            or receipt.get('job_id')!=(training_job_id or os.environ['EXPERIMENT_QUEUE_JOB_ID'])
             or receipt.get('runner_exit_code')!=0
             or receipt.get('final_source_validation',{}).get('git_commit')!=git_commit
             or receipt.get('all_owned_exited') is not True
@@ -187,6 +187,55 @@ def collect(base,output,plan,shards,token,children,cleanup,errors):
     return summary
 
 
+def worker_start_identity(child, probe, token, deadline, received):
+    """Wait briefly for this Popen child's exec environment to become readable."""
+    until = time.monotonic() + min(3.0, max(0.0, deadline - time.time() - 30))
+    prefix = (RUN_MARKER + '=').encode()
+    expected = prefix + token.encode()
+    environ = Path('/proc') / str(child.pid) / 'environ'
+    birth = None
+
+    def observe():
+        nonlocal birth
+        identity = probe(child.pid)
+        if identity is not None:
+            if identity.get('pid') != child.pid or identity.get('uid') != 1004:
+                raise RuntimeError(f'Worker {child.pid} has an unexpected PID or UID')
+            ticks = identity.get('birth_ticks')
+            if type(ticks) is not int or ticks < 1 or (birth is not None and ticks != birth):
+                raise RuntimeError(f'Worker {child.pid} has missing or changed birth ticks')
+            if identity.get('state') in ('Z', 'X'):
+                raise RuntimeError(f'Worker {child.pid} failed during startup: process is no longer live')
+            birth = ticks
+        return identity
+
+    while True:
+        if received:
+            raise InterruptedError('Coordinator interrupted while verifying worker startup')
+        exitcode = child.poll()
+        if exitcode is not None:
+            raise RuntimeError(f'Worker {child.pid} failed during startup with exit code {exitcode}')
+        reason = 'process identity unavailable'
+        if observe() is not None:
+            try:
+                markers = [field for field in environ.read_bytes().split(b'\0') if field.startswith(prefix)]
+            except OSError as exc:
+                reason = f'process environment unavailable ({type(exc).__name__}, errno={exc.errno})'
+            else:
+                if markers and markers != [expected]:
+                    raise RuntimeError(f'Worker {child.pid} has a different execution marker')
+                if markers:
+                    identity = observe()
+                    if identity is not None:
+                        return identity
+                else:
+                    reason = 'execution marker absent'
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f'Worker {child.pid} startup verification timed out: {reason}')
+        time.sleep(min(0.025, remaining))
+
+
 def run_workers(base,adapter,source,output,plan,shards,env,token,deadline,reference_source=None):
     workers=validate_shards(plan,shards)['workers']
     children={};owned=[];logs=[];errors=[];cleanup={'survivors':[],'errors':[]}
@@ -211,11 +260,7 @@ def run_workers(base,adapter,source,output,plan,shards,env,token,deadline,refere
             if reference_source is not None:command+=['--reference-source',str(reference_source)]
             child=subprocess.Popen(command,cwd=source,env=worker_env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
             children[index]=child
-            identity=adapter.proc_identity(child.pid)
-            marker=(RUN_MARKER+'='+token).encode()
-            if (not identity or identity['uid']!=1004 or
-                    marker not in (Path('/proc')/str(child.pid)/'environ').read_bytes().split(b'\0')):
-                raise RuntimeError('Worker PID/UID/birth/execution marker could not be verified')
+            identity=worker_start_identity(child,adapter.proc_identity,token,deadline,received)
             owned.append(identity)
         while any(child.poll() is None for child in children.values()):
             if received:raise InterruptedError('Coordinator received signal '+str(received[0]))
@@ -244,6 +289,8 @@ def main(argv=None):
     for name in ('source','queue-wrapper','master','output-root'):parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--run-id',required=True)
     parser.add_argument('--git-commit',required=True)
+    parser.add_argument('--recovery-parent-job-id',help='Replay a failed evaluation under a fresh reservation')
+    parser.add_argument('--training-commit',help='Original audited training commit for evaluation recovery')
     parser.add_argument('--reference-source',type=Path)
     parser.add_argument('--all-spatial-tasks',action='store_true')
     parser.add_argument('--baseline-checkpoint',type=Path)
@@ -260,6 +307,12 @@ def main(argv=None):
                         help='Independent batch-one Policy replicas per reserved GPU')
     args=parser.parse_args(argv)
     output=args.output_root
+    recovery = args.recovery_parent_job_id is not None
+    if recovery != (args.training_commit is not None):
+        raise ValueError('Supply both recovery parent job and training commit')
+    if recovery:
+        import recovery_admission
+        recovery_admission.check_paths(args)
     # Refuse symlinked artifacts before any writes. Keep separate from policy_eval.
     if output.is_symlink():raise ValueError('Evaluation output cannot be a symlink')
     output.mkdir(parents=True,exist_ok=True)
@@ -277,8 +330,14 @@ def main(argv=None):
             raise ValueError('Existing results have no execution identity')
         deadline=choose_deadline(time.time(),args.max_seconds,args.deadline_unix,prior,all_spatial_tasks=args.all_spatial_tasks)
         adapter=load_adapter(args.queue_wrapper,args.source,args.git_commit)
+        parent_receipts = None
+        if recovery and not args.validate_only:
+            parent_receipts = recovery_admission.original_receipts(args,adapter)
         env=None if args.validate_only else stopped_admission(
-            adapter,args.master,args.source,args.run_id,args.git_commit)
+            adapter,args.master,args.source,args.run_id,args.training_commit or args.git_commit,
+            **({'training_job_id':args.recovery_parent_job_id} if recovery else {}))
+        if recovery and env is not None:
+            env['ACCERL_EXPERIMENT_ROOT'] = str(output.parent)
         plan=prepare_plan(base,args,deadline)
         shard_path=output/'shards.json'
         if args.resume and shard_path.exists():
@@ -288,6 +347,8 @@ def main(argv=None):
                 raise ValueError('Requested workers per GPU differs from the saved evaluation shards')
         else:
             shards=make_shards(plan,workers_per_gpu=args.workers_per_gpu or 1)
+        if parent_receipts:
+            recovery_admission.check_protocol(args.master,plan,shards,parent_receipts)
         if prior and prior.get('shards_sha256')!=shards['sha256']:
             raise ValueError('Resume shards differ from the admitted execution')
         for name,value in [('plan.json',plan),('shards.json',shards)]:
@@ -305,6 +366,10 @@ def main(argv=None):
         identity=dict(run_token=token,plan_sha256=plan['sha256'],shards_sha256=shards['sha256'],
             run_id=args.run_id,git_commit=args.git_commit,
             queue_job_id=os.environ['EXPERIMENT_QUEUE_JOB_ID'],deadline_unix=deadline)
+        if recovery:
+            identity.update(training_queue_job_id=args.recovery_parent_job_id,
+                            training_git_commit=args.training_commit,
+                            original_eval_run_token=parent_receipts[0]['run_token'])
         if prior and any(prior.get(k)!=identity[k] for k in ('run_id','git_commit','queue_job_id','plan_sha256','shards_sha256')):
             raise ValueError('Resume execution/queue identity differs')
         base.atomic_json(started_path,{**identity,'started_ns':prior['started_ns'] if prior else time.time_ns()})
