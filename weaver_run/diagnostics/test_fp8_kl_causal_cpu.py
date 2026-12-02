@@ -161,6 +161,19 @@ class FP8KLCausalMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(float(adv[2]), 0.2, places=5)
         self.assertAlmostEqual(float(ret[2]), 1.0, places=5)
 
+        # Horizon-truncated failure episode (terminated=False, truncated=True, bootstrap_value=0.0)
+        adv_tr, ret_tr = compute_segment_gae(
+            rewards=[0.0, 0.0, 0.0],
+            terminated=[False, False, False],
+            truncated=[False, False, True],
+            values=[0.2, 0.5, 0.8],
+            gamma=0.99,
+            gae_lambda=0.95,
+        )
+        self.assertEqual(adv_tr.shape, (3,))
+        self.assertAlmostEqual(float(adv_tr[2]), -0.8, places=5)
+        self.assertAlmostEqual(float(ret_tr[2]), 0.0, places=5)
+
         corr = cross_dim_correlation([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
         self.assertAlmostEqual(corr["pearson_r"], 1.0, places=9)
         self.assertAlmostEqual(corr["spearman_rho"], 1.0, places=9)

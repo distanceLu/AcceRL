@@ -465,7 +465,7 @@ def compute_segment_gae(
     gae = ReverseGAE(seg, device=torch.device("cpu"))
     nodes = []
     val_map = {}
-    if not terminated[-1] and not truncated[-1]:
+    if not terminated[-1]:
         nodes.append(SimpleNamespace(segment=0, index=n, bootstrap=True, selected=None))
         val_map[(0, n)] = torch.tensor(float(bootstrap_value), dtype=torch.float32)
     for idx in range(n - 1, -1, -1):
