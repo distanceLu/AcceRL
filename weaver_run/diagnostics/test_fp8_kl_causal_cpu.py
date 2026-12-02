@@ -27,8 +27,13 @@ from weaver_run.diagnostics.fp8_kl_metrics import (
     select_stratified_panel,
     summarize_paired_report,
 )
-from weaver_run.diagnostics.fp8_kl_causal import RECIPES, _build_unnormalize_fn, _micro_token_weights
-from weaver_run.diagnostics.fp8_kl_queue import make_plan
+from weaver_run.diagnostics.fp8_kl_causal import (
+    RECIPES,
+    _build_unnormalize_fn,
+    _micro_token_weights,
+    compare_grad_dicts,
+)
+from weaver_run.diagnostics.fp8_kl_queue import DEFAULT_COUNTERFACTUAL_RECIPES, make_plan
 from weaver_run.engine.jit_gae import masked_policy_loss
 
 
@@ -180,10 +185,39 @@ class FP8KLCausalMetricsTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertAlmostEqual(float(stats[6].item()), 0.0, places=6)
 
-        plan = make_plan("a" * 40, Path("/tmp/rt"), Path("/tmp/out"), "weaver-fp8kl-test")
+        plan = make_plan(
+            "a" * 40, Path("/tmp/rt"), Path("/tmp/out"), "weaver-fp8kl-test", reuse_panels_dir="/tmp/panels"
+        )
         self.assertEqual(plan["panel_chunks"], 64)
         self.assertEqual(plan["replay_recipes"], list(RECIPES.keys()))
-        self.assertIn("fp8_no_fast", plan["replay_recipes"])
+        self.assertEqual(plan["counterfactual_recipes"], DEFAULT_COUNTERFACTUAL_RECIPES)
+        self.assertIn("bf16_fwd_fp8_bwd", plan["counterfactual_recipes"])
+        self.assertIn("fp8_keep_vision_down_proj_no_fast", plan["counterfactual_recipes"])
+        self.assertTrue(plan["reuse_panels_dir"].endswith("panels"))
+
+    def test_compare_grad_dicts_matches_exact_cosine_and_rel_l2(self):
+        ref = {
+            "actor": {"p1": torch.tensor([3.0, 0.0]), "p2": torch.tensor([0.0, 4.0])},
+            "kl": {"p1": torch.tensor([0.0, 1.0]), "p2": torch.tensor([0.0, 0.0])},
+            "critic": {"p1": torch.tensor([0.0, 0.0]), "p2": torch.tensor([2.0, 0.0])},
+        }
+        cand_same = {k: {n: t.clone() for n, t in v.items()} for k, v in ref.items()}
+        res_same = compare_grad_dicts(ref, cand_same)
+        for comp in ("actor", "kl", "critic", "full"):
+            self.assertAlmostEqual(res_same[comp]["cos_vs_bf16"], 1.0, places=9)
+            self.assertAlmostEqual(res_same[comp]["rel_l2_vs_bf16"], 0.0, places=9)
+            self.assertAlmostEqual(res_same[comp]["norm_ratio_vs_bf16"], 1.0, places=9)
+
+        cand_neg_kl = {
+            "actor": {"p1": torch.tensor([3.0, 0.0]), "p2": torch.tensor([0.0, 4.0])},
+            "kl": {"p1": torch.tensor([0.0, -2.0]), "p2": torch.tensor([0.0, 0.0])},
+            "critic": {"p1": torch.tensor([0.0, 0.0]), "p2": torch.tensor([2.0, 0.0])},
+        }
+        res_neg = compare_grad_dicts(ref, cand_neg_kl)
+        self.assertAlmostEqual(res_neg["actor"]["cos_vs_bf16"], 1.0, places=9)
+        self.assertAlmostEqual(res_neg["kl"]["cos_vs_bf16"], -1.0, places=9)
+        self.assertAlmostEqual(res_neg["kl"]["norm_ratio_vs_bf16"], 2.0, places=9)
+        self.assertLess(res_neg["full"]["cos_vs_bf16"], 1.0)
 
 
 if __name__ == "__main__":

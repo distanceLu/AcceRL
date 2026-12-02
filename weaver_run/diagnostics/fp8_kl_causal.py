@@ -39,36 +39,63 @@ import numpy as np
 RECIPES: Dict[str, Dict[str, Any]] = {
     "bf16": {
         "fp8_enabled": False,
+        "bf16_forward": False,
         "fast_accum": None,
         "exclude_prefixes": (),
+        "exclude_contains": (),
         "description": "BF16 reference (no FP8)",
     },
     "fp8_raw": {
         "fp8_enabled": True,
+        "bf16_forward": False,
         "fast_accum": True,
         "exclude_prefixes": (),
+        "exclude_contains": (),
         "description": "Production FP8 (rowwise, fast_accum=True, all 436 frozen linears)",
+    },
+    "bf16_fwd_fp8_bwd": {
+        "fp8_enabled": True,
+        "bf16_forward": True,
+        "fast_accum": True,
+        "exclude_prefixes": (),
+        "exclude_contains": (),
+        "description": "Co-designed fix: exact BF16 forward (inference + trainer) + FP8 backward dX",
+    },
+    "fp8_keep_vision_down_proj_no_fast": {
+        "fp8_enabled": True,
+        "bf16_forward": False,
+        "fast_accum": False,
+        "exclude_prefixes": ("vision_backbone", "projector"),
+        "exclude_contains": ("down_proj",),
+        "description": "Outlier-layer ablation: keep vision+projector+mlp.down_proj in BF16, fast_accum=False",
     },
     "fp8_no_fast": {
         "fp8_enabled": True,
+        "bf16_forward": False,
         "fast_accum": False,
         "exclude_prefixes": (),
+        "exclude_contains": (),
         "description": "Single-factor fix: FP8 rowwise with use_fast_accum=False",
     },
     "fp8_keep_vision": {
         "fp8_enabled": True,
+        "bf16_forward": False,
         "fast_accum": True,
         "exclude_prefixes": ("vision_backbone", "projector"),
+        "exclude_contains": (),
         "description": "Single-factor fix: keep vision_backbone+projector in BF16, Llama FP8 fast_accum=True",
     },
     "fp8_keep_vision_no_fast": {
         "fp8_enabled": True,
+        "bf16_forward": False,
         "fast_accum": False,
         "exclude_prefixes": ("vision_backbone", "projector"),
+        "exclude_contains": (),
         "description": "Combined fix: keep vision_backbone+projector in BF16, Llama FP8 fast_accum=False",
     },
     "fp8_keep_vision_tail4_no_fast": {
         "fp8_enabled": True,
+        "bf16_forward": False,
         "fast_accum": False,
         "exclude_prefixes": (
             "vision_backbone",
@@ -78,6 +105,7 @@ RECIPES: Dict[str, Dict[str, Any]] = {
             "language_model.model.layers.30",
             "language_model.model.layers.31",
         ),
+        "exclude_contains": (),
         "description": "Extended fix: keep vision+projector+last-4 Llama layers in BF16, fast_accum=False",
     },
 }
@@ -178,9 +206,14 @@ def _restore_role_model(payload: Dict[str, Any], recipe_name: str, role: str):
         role=role,
         enabled=bool(recipe["fp8_enabled"]),
         fast_accum=recipe["fast_accum"],
-        exclude_prefixes=tuple(recipe["exclude_prefixes"]),
+        exclude_prefixes=tuple(recipe.get("exclude_prefixes", ())),
+        exclude_contains=tuple(recipe.get("exclude_contains", ())),
+        bf16_forward=bool(recipe.get("bf16_forward", False)),
     )
-    if bool(receipt["converted"]) != bool(recipe["fp8_enabled"]):
+    expected_converted = bool(recipe["fp8_enabled"]) and not (
+        bool(recipe.get("bf16_forward", False)) and role == "inference"
+    )
+    if bool(receipt["converted"]) != expected_converted:
         raise RuntimeError(f"Unexpected FP8 conversion receipt for {recipe_name}/{role}: {receipt}")
     return model, cfg, dtype, receipt
 
@@ -594,26 +627,62 @@ def _eval_plan_forward(model, samples, plan_batches, *, graph=None, trainer=Fals
 
 
 def _time_trainer_fwd_bwd(model, samples, b16_batches) -> float:
-    """Measure steady-state compiled trainer forward+backward seconds per B16 microbatch."""
+    """Measure steady-state compiled trainer full-7B forward+backward seconds per B16 microbatch."""
     import torch
+    from jit_gae import masked_policy_loss
 
-    # Warmup 1 microbatch, then time remaining batches (with zero grad cleanup).
+    beh_tokens_all = np.stack([s["action_tokens"] for s in samples], axis=0)
+    masks_all = np.stack([s["action_mask"] for s in samples], axis=0)
+    num_micros = max(len(b16_batches), 1)
+
+    # Warmup 1 microbatch (compiles full policy+value backward), then time steady-state microbatches.
     times = []
     for bi, (indices, _) in enumerate(b16_batches):
         model.zero_grad(set_to_none=True)
         wire_list = [samples[i]["inputs"] for i in indices]
         batch = model.prepare_inputs_batch(wire_list)
+        act_t = torch.as_tensor(beh_tokens_all[indices], dtype=torch.long, device="cuda")
+        msk_t = torch.as_tensor(masks_all[indices], dtype=torch.bool, device="cuda")
+        tw_t = torch.as_tensor(_micro_token_weights(masks_all[indices], num_micros), dtype=torch.float32, device="cuda")
+        adv_t = torch.ones((len(indices),), dtype=torch.float32, device="cuda")
+        ret_t = torch.zeros((len(indices),), dtype=torch.float32, device="cuda")
+
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         logits_t, val_t = model.forward(batch)
-        dummy_loss = logits_t.float().square().mean() * 0.0 + val_t.float().square().mean()
-        dummy_loss.backward()
+        old_t = logits_t.detach().float().reshape(len(indices), 8, 7, -1)
+        loss, _ = masked_policy_loss(
+            logits_t,
+            val_t,
+            act_t,
+            old_t,
+            adv_t,
+            ret_t,
+            msk_t,
+            tw_t,
+            vf_coef=0.5 / float(num_micros),
+            ent_coef=0.0,
+            kl_coef=0.1,
+            clip_mode="gipo",
+            clip_eps=0.2,
+            actor_enabled=True,
+            action_tokens_checked=True,
+        )
+        loss.backward()
         torch.cuda.synchronize()
         dt = time.perf_counter() - t0
-        if bi > 0:
+        if bi == 0:
+            has_backbone_grad = any(
+                (p.grad is not None and float(p.grad.detach().abs().max().item()) > 0.0)
+                for n, p in model.named_parameters()
+                if p.requires_grad and "language_model" in n
+            )
+            if not has_backbone_grad:
+                raise RuntimeError("Trainer timing pass failed to backpropagate through Llama backbone")
+        else:
             times.append(dt)
         model.zero_grad(set_to_none=True)
-        del logits_t, val_t, dummy_loss, batch
+        del logits_t, val_t, old_t, loss, batch, act_t, msk_t, tw_t, adv_t, ret_t
     return float(np.mean(times)) if times else 0.0
 
 
@@ -623,8 +692,9 @@ def _run_replay_worker(args: argparse.Namespace) -> None:
     work_dir = Path(plan["output"])
     recipe_name = args.recipe
     mps_mode = args.mps_mode  # "mps100" or "mps95"
+    ckpt_key = args.ckpt_key  # "traj1" or "trajall"
     _setup_sys_path(repo_root)
-    _configure_cache_env(work_dir, f"replay_{recipe_name}_{mps_mode}")
+    _configure_cache_env(work_dir, f"replay_{recipe_name}_{mps_mode}_{ckpt_key}")
 
     import torch
     from compiled_policy_inference import CompiledPolicyInference
@@ -632,101 +702,111 @@ def _run_replay_worker(args: argparse.Namespace) -> None:
 
     out_dir = work_dir / "replay" / recipe_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    receipts: Dict[str, Any] = {"recipe": recipe_name, "mps_mode": mps_mode, "mps_env": os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"), "checkpoints": {}}
+    torch.cuda.reset_peak_memory_stats()
 
-    for ckpt_key in ("traj1", "trajall"):
-        panel_blob = torch.load(work_dir / "panels" / f"{ckpt_key}_panel.pt", map_location="cpu", weights_only=False)
-        samples = panel_blob["panel_samples"]
-        plans = _compute_batch_plans(samples)
-        payload = torch.load(Path(plan["checkpoints"][ckpt_key]), map_location="cpu", weights_only=False)
-        policy_step = int(payload["manifest"]["steps"]["policy"])
+    panel_blob = torch.load(work_dir / "panels" / f"{ckpt_key}_panel.pt", map_location="cpu", weights_only=False)
+    samples = panel_blob["panel_samples"]
+    plans = _compute_batch_plans(samples)
+    payload = torch.load(Path(plan["checkpoints"][ckpt_key]), map_location="cpu", weights_only=False)
+    policy_step = int(payload["manifest"]["steps"]["policy"])
 
-        ck_info: Dict[str, Any] = {"arms": {}}
+    ck_info: Dict[str, Any] = {"arms": {}}
 
-        if mps_mode == "mps100":
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            model, _, _, fp8_rec = _restore_role_model(payload, recipe_name, "inference")
-            graph = CompiledPolicyInference(model, lambda *_: None)
-            # Warmup capture once on each prompt length, then measure steady-state replay.
-            _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_rollout_100mps_graph_b1.npz", logits=logits.astype(np.float32), values=vals)
-            ck_info["inference_fp8_receipt"] = fp8_rec
-            ck_info["graph_summary"] = graph.summary()
-            ck_info["arms"]["rollout_100mps_graph_b1"] = {
-                "seconds": sec,
-                "ms_per_chunk": 1000.0 * sec / max(len(samples), 1),
-            }
-            del graph, model
-            gc.collect()
-            torch.cuda.empty_cache()
-        else:
-            # --- Inference arms at 95% MPS ---
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            model, _, _, fp8_inf = _restore_role_model(payload, recipe_name, "inference")
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=False, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_rollout_95mps_eager_b1.npz", logits=logits.astype(np.float32), values=vals)
-            ck_info["arms"]["rollout_95mps_eager_b1"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
+    if mps_mode == "mps100":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        model, _, _, fp8_rec = _restore_role_model(payload, recipe_name, "inference")
+        graph = CompiledPolicyInference(model, lambda *_: None)
+        # Warmup capture once on each prompt length, then measure steady-state replay.
+        _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_rollout_100mps_graph_b1.npz", logits=logits.astype(np.float32), values=vals)
+        ck_info["inference_fp8_receipt"] = fp8_rec
+        ck_info["graph_summary"] = graph.summary()
+        ck_info["arms"]["rollout_100mps_graph_b1"] = {
+            "seconds": sec,
+            "ms_per_chunk": 1000.0 * sec / max(len(samples), 1),
+        }
+        del graph, model
+        gc.collect()
+        torch.cuda.empty_cache()
+    else:
+        # --- Inference arms at 95% MPS ---
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        model, _, _, fp8_inf = _restore_role_model(payload, recipe_name, "inference")
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=False, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_rollout_95mps_eager_b1.npz", logits=logits.astype(np.float32), values=vals)
+        ck_info["arms"]["rollout_95mps_eager_b1"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
 
-            graph = CompiledPolicyInference(model, lambda *_: None)
-            _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_rollout_95mps_graph_b1.npz", logits=logits.astype(np.float32), values=vals)
-            ck_info["arms"]["rollout_95mps_graph_b1"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
-            del graph
+        graph = CompiledPolicyInference(model, lambda *_: None)
+        _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_rollout_95mps_graph_b1.npz", logits=logits.astype(np.float32), values=vals)
+        ck_info["arms"]["rollout_95mps_graph_b1"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
+        del graph
+        gc.collect()
+        torch.cuda.empty_cache()
 
-            # Isolate allow_tf32=True on exact same inference model!
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=False, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_rollout_95mps_eager_b1_tf32.npz", logits=logits.astype(np.float32), values=vals)
-            ck_info["arms"]["rollout_95mps_eager_b1_tf32"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
-            ck_info["inference_fp8_receipt"] = fp8_inf
-            del model
-            gc.collect()
-            torch.cuda.empty_cache()
+        # Isolate allow_tf32=True on exact same inference model!
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=False, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_rollout_95mps_eager_b1_tf32.npz", logits=logits.astype(np.float32), values=vals)
+        ck_info["arms"]["rollout_95mps_eager_b1_tf32"] = {"seconds": sec, "ms_per_chunk": 1000.0 * sec / max(len(samples), 1)}
+        ck_info["inference_fp8_receipt"] = fp8_inf
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
 
-            # --- Trainer arms at 95% MPS ---
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            model, _, _, fp8_tr = _restore_role_model(payload, recipe_name, "trainer")
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=True, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_trainer_95mps_eager_b1_notf32.npz", logits=logits.astype(np.float32), values=vals)
-            ck_info["arms"]["trainer_95mps_eager_b1_notf32"] = {"seconds": sec}
+        # --- Trainer arms at 95% MPS ---
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        model, _, _, fp8_tr = _restore_role_model(payload, recipe_name, "trainer")
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b1"], trainer=True, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_trainer_95mps_eager_b1_notf32.npz", logits=logits.astype(np.float32), values=vals)
+        ck_info["arms"]["trainer_95mps_eager_b1_notf32"] = {"seconds": sec}
 
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-            for pkey, aname in (
-                ("b1", "trainer_95mps_eager_b1"),
-                ("b16_same_len", "trainer_95mps_eager_b16_same_len"),
-                ("b16_mixed", "trainer_95mps_eager_b16_mixed"),
-            ):
-                logits, vals, sec = _eval_plan_forward(model, samples, plans[pkey], trainer=True, policy_step=policy_step)
-                np.savez(out_dir / f"{ckpt_key}_{aname}.npz", logits=logits.astype(np.float32), values=vals)
-                ck_info["arms"][aname] = {"seconds": sec}
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        for pkey, aname in (
+            ("b1", "trainer_95mps_eager_b1"),
+            ("b16_same_len", "trainer_95mps_eager_b16_same_len"),
+            ("b16_mixed", "trainer_95mps_eager_b16_mixed"),
+        ):
+            logits, vals, sec = _eval_plan_forward(model, samples, plans[pkey], trainer=True, policy_step=policy_step)
+            np.savez(out_dir / f"{ckpt_key}_{aname}.npz", logits=logits.astype(np.float32), values=vals)
+            ck_info["arms"][aname] = {"seconds": sec}
+        gc.collect()
+        torch.cuda.empty_cache()
 
-            comp_rec = compile_policy_trainer(model, enabled=True, rank=0)
-            if not comp_rec.get("compiled"):
-                raise RuntimeError(f"Trainer compile failed for {recipe_name}: {comp_rec}")
-            # Warmup compile + measure production compiled b16_mixed!
-            logits, vals, sec = _eval_plan_forward(model, samples, plans["b16_mixed"], trainer=True, policy_step=policy_step)
-            np.savez(out_dir / f"{ckpt_key}_trainer_95mps_compiled_b16_mixed.npz", logits=logits.astype(np.float32), values=vals)
-            fwd_bwd_s = _time_trainer_fwd_bwd(model, samples, plans["b16_mixed"])
-            ck_info["trainer_fp8_receipt"] = fp8_tr
-            ck_info["trainer_compile_receipt"] = comp_rec
-            ck_info["arms"]["trainer_95mps_compiled_b16_mixed"] = {
-                "seconds": sec,
-                "fwd_bwd_s_per_b16_micro": fwd_bwd_s,
-            }
-            del model
-            gc.collect()
-            torch.cuda.empty_cache()
+        comp_rec = compile_policy_trainer(model, enabled=True, rank=0)
+        if not comp_rec.get("compiled"):
+            raise RuntimeError(f"Trainer compile failed for {recipe_name}: {comp_rec}")
+        # Warmup compile + measure production compiled b16_mixed!
+        logits, vals, sec = _eval_plan_forward(model, samples, plans["b16_mixed"], trainer=True, policy_step=policy_step)
+        np.savez(out_dir / f"{ckpt_key}_trainer_95mps_compiled_b16_mixed.npz", logits=logits.astype(np.float32), values=vals)
+        fwd_bwd_s = _time_trainer_fwd_bwd(model, samples, plans["b16_mixed"])
+        ck_info["trainer_fp8_receipt"] = fp8_tr
+        ck_info["trainer_compile_receipt"] = comp_rec
+        ck_info["arms"]["trainer_95mps_compiled_b16_mixed"] = {
+            "seconds": sec,
+            "fwd_bwd_s_per_b16_micro": fwd_bwd_s,
+        }
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
 
-        receipts["checkpoints"][ckpt_key] = ck_info
-
-    _atomic_json(out_dir / f"receipt_{mps_mode}.json", receipts)
+    ck_info["peak_cuda_alloc_gib"] = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
+    ck_info["peak_cuda_reserved_gib"] = round(torch.cuda.max_memory_reserved() / (1024**3), 3)
+    receipts: Dict[str, Any] = {
+        "recipe": recipe_name,
+        "mps_mode": mps_mode,
+        "ckpt_key": ckpt_key,
+        "mps_env": os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"),
+        "checkpoints": {ckpt_key: ck_info},
+    }
+    _atomic_json(out_dir / f"receipt_{mps_mode}_{ckpt_key}.json", receipts)
 
 
 def _analyze_replay_results(plan: Dict[str, Any], recipe_names: Sequence[str]) -> Dict[str, Any]:
@@ -767,11 +847,14 @@ def _analyze_replay_results(plan: Dict[str, Any], recipe_names: Sequence[str]) -
 
         for recipe in recipe_names:
             rdir = work_dir / "replay" / recipe
-            rec100 = json.loads((rdir / "receipt_mps100.json").read_bytes())
-            rec95 = json.loads((rdir / "receipt_mps95.json").read_bytes())
+            p100 = rdir / f"receipt_mps100_{ckpt_key}.json"
+            p95 = rdir / f"receipt_mps95_{ckpt_key}.json"
+            rec100 = json.loads((p100 if p100.is_file() else rdir / "receipt_mps100.json").read_bytes())
+            rec95 = json.loads((p95 if p95.is_file() else rdir / "receipt_mps95.json").read_bytes())
             replay_summary["speed_table"].setdefault(recipe, {})[ckpt_key] = {
                 "rollout_100mps_ms_per_chunk": rec100["checkpoints"][ckpt_key]["arms"]["rollout_100mps_graph_b1"]["ms_per_chunk"],
                 "trainer_95mps_compiled_fwd_bwd_s_per_b16": rec95["checkpoints"][ckpt_key]["arms"]["trainer_95mps_compiled_b16_mixed"]["fwd_bwd_s_per_b16_micro"],
+                "trainer_peak_cuda_alloc_gib": rec95["checkpoints"][ckpt_key].get("peak_cuda_alloc_gib"),
                 "fp8_receipt": rec95["checkpoints"][ckpt_key]["trainer_fp8_receipt"],
             }
 
@@ -890,10 +973,10 @@ def _compute_panel_gae_targets(model, panel_blob: Dict[str, Any], *, gamma: floa
     with torch.no_grad(), eager_inference_context():
         for ep_idx, ep in enumerate(gae_eps):
             chunks = ep["chunks"]
-            # Evaluate values in mini-batches of 8 (eager context avoids compile churn).
+            # Evaluate values in mini-batches of 16 (eager context avoids compile churn).
             vals = []
-            for st in range(0, len(chunks), 8):
-                wires = [c["inputs"] for c in chunks[st : st + 8]]
+            for st in range(0, len(chunks), 16):
+                wires = [c["inputs"] for c in chunks[st : st + 16]]
                 batch = model.prepare_inputs_batch(wires)
                 _, v = model.forward(batch)
                 vals.extend(v.detach().float().reshape(-1).cpu().tolist())
@@ -908,6 +991,7 @@ def _compute_panel_gae_targets(model, panel_blob: Dict[str, Any], *, gamma: floa
             )
             ep_advs[ep_idx] = adv
             ep_rets[ep_idx] = ret
+    torch.cuda.empty_cache()
 
     panel_adv = np.asarray([ep_advs[s["episode_local_idx"]][s["chunk_idx"]] for s in samples], dtype=np.float32)
     panel_ret = np.asarray([ep_rets[s["episode_local_idx"]][s["chunk_idx"]] for s in samples], dtype=np.float32)
@@ -962,14 +1046,65 @@ def _micro_token_weights(masks_b16: np.ndarray, num_micros: int, base_micro: int
     return weights
 
 
+def compare_grad_dicts(
+    ref_grads: Dict[str, Dict[str, Any]],
+    cand_grads: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compare Phase 2A decomposed & full GIPO gradient vectors against BF16 reference."""
+    import torch
+
+    ref_names = sorted(ref_grads["actor"].keys())
+    cand_names = sorted(cand_grads["actor"].keys())
+    if ref_names != cand_names:
+        raise ValueError(f"Trainable parameter inventory mismatch in gradient comparison ({len(ref_names)} vs {len(cand_names)})")
+
+    out: Dict[str, Any] = {"trainable_tensors": len(ref_names)}
+    for comp in ("actor", "kl", "critic", "full"):
+        ref_sq = 0.0
+        cand_sq = 0.0
+        dot = 0.0
+        diff_sq = 0.0
+        for name in ref_names:
+            if comp == "full":
+                r = (
+                    ref_grads["actor"][name].to(torch.float64)
+                    + ref_grads["kl"][name].to(torch.float64)
+                    + ref_grads["critic"][name].to(torch.float64)
+                )
+                c = (
+                    cand_grads["actor"][name].to(torch.float64)
+                    + cand_grads["kl"][name].to(torch.float64)
+                    + cand_grads["critic"][name].to(torch.float64)
+                )
+            else:
+                r = ref_grads[comp][name].to(torch.float64)
+                c = cand_grads[comp][name].to(torch.float64)
+            ref_sq += float(r.square().sum().item())
+            cand_sq += float(c.square().sum().item())
+            dot += float((r * c).sum().item())
+            diff_sq += float((c - r).square().sum().item())
+        ref_norm = math.sqrt(ref_sq)
+        cand_norm = math.sqrt(cand_sq)
+        diff_norm = math.sqrt(diff_sq)
+        out[comp] = {
+            "cos_vs_bf16": float(dot / max(ref_norm * cand_norm, 1e-18)),
+            "rel_l2_vs_bf16": float(diff_norm / max(ref_norm, 1e-18)),
+            "norm_ratio_vs_bf16": float(cand_norm / max(ref_norm, 1e-18)),
+            "ref_norm": float(ref_norm),
+            "cand_norm": float(cand_norm),
+        }
+    return out
+
+
 def _run_counterfactual_worker(args: argparse.Namespace) -> None:
     plan = json.loads(Path(args.plan).read_bytes())
     repo_root = Path(plan["repo_root"])
     work_dir = Path(plan["output"])
     recipe_name = args.recipe
+    ckpt_key = args.ckpt_key
     n_steps = int(plan.get("counterfactual_steps", 20))
     _setup_sys_path(repo_root)
-    _configure_cache_env(work_dir, f"cf_{recipe_name}")
+    _configure_cache_env(work_dir, f"cf_{recipe_name}_{ckpt_key}")
 
     import torch
     from weaver_run.diagnostics.learning_metrics import loss_gradients
@@ -989,367 +1124,384 @@ def _run_counterfactual_worker(args: argparse.Namespace) -> None:
 
     out_dir = work_dir / "counterfactual" / recipe_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    cf_results: Dict[str, Any] = {"recipe": recipe_name, "steps": n_steps, "checkpoints": {}}
+    torch.cuda.reset_peak_memory_stats()
 
-    for ckpt_key in ("traj1", "trajall"):
-        panel_blob = torch.load(work_dir / "panels" / f"{ckpt_key}_panel.pt", map_location="cpu", weights_only=False)
-        samples = panel_blob["panel_samples"]
-        plans = _compute_batch_plans(samples)
-        b16_batches = plans["b16_mixed"]
-        num_micros = len(b16_batches)
-        masks_all = np.stack([s["action_mask"] for s in samples], axis=0)
-        beh_tokens_all = np.stack([s["action_tokens"] for s in samples], axis=0)
-        bin_centers = panel_blob["bin_centers"]
-        action_stats = panel_blob["action_stats"]
-        unnorm_fn = _build_unnormalize_fn(action_stats)
-        n_bins = int(action_stats["n_action_bins"])
+    panel_blob = torch.load(work_dir / "panels" / f"{ckpt_key}_panel.pt", map_location="cpu", weights_only=False)
+    samples = panel_blob["panel_samples"]
+    plans = _compute_batch_plans(samples)
+    b16_batches = plans["b16_mixed"]
+    num_micros = len(b16_batches)
+    masks_all = np.stack([s["action_mask"] for s in samples], axis=0)
+    beh_tokens_all = np.stack([s["action_tokens"] for s in samples], axis=0)
+    bin_centers = panel_blob["bin_centers"]
+    action_stats = panel_blob["action_stats"]
+    unnorm_fn = _build_unnormalize_fn(action_stats)
+    n_bins = int(action_stats["n_action_bins"])
 
-        payload = torch.load(Path(plan["checkpoints"][ckpt_key]), map_location="cpu", weights_only=False)
-        policy_step = int(payload["manifest"]["steps"]["policy"])
+    payload = torch.load(Path(plan["checkpoints"][ckpt_key]), map_location="cpu", weights_only=False)
+    policy_step = int(payload["manifest"]["steps"]["policy"])
 
-        # Launch persistent 100%-MPS rollout teacher helper on this same physical GPU!
-        teacher_env = dict(os.environ, CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="100")
-        teacher_cmd = [
-            sys.executable,
-            "-B",
-            "-u",
-            str(Path(__file__).resolve()),
-            "teacher-server",
-            "--plan",
-            str(args.plan),
-            "--recipe",
-            recipe_name,
-            "--ckpt-key",
-            ckpt_key,
-        ]
-        teacher_proc = subprocess.Popen(
-            teacher_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=open(out_dir / f"teacher_{ckpt_key}.stderr.log", "w"),
-            text=True,
-            env=teacher_env,
+    # Launch persistent 100%-MPS rollout teacher helper on this same physical GPU!
+    teacher_env = dict(
+        os.environ,
+        CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="100",
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+    )
+    teacher_cmd = [
+        sys.executable,
+        "-B",
+        "-u",
+        str(Path(__file__).resolve()),
+        "teacher-server",
+        "--plan",
+        str(args.plan),
+        "--recipe",
+        recipe_name,
+        "--ckpt-key",
+        ckpt_key,
+    ]
+    teacher_proc = subprocess.Popen(
+        teacher_cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=open(out_dir / f"teacher_{ckpt_key}.stderr.log", "w"),
+        text=True,
+        env=teacher_env,
+    )
+    ready_line = teacher_proc.stdout.readline().strip()
+    if not ready_line or not json.loads(ready_line).get("ready"):
+        teacher_proc.terminate()
+        raise RuntimeError(f"Teacher server failed to start for {recipe_name}/{ckpt_key}: {ready_line!r}")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"cf_{recipe_name}_{ckpt_key}_", dir="/dev/shm"))
+
+    def _query_rollout_teacher(
+        model_obj, tag: str, sync_weights: bool = True, version: Optional[int] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        wpath = None
+        if sync_weights:
+            wpath = str(tmp_dir / f"w_{tag}.pt")
+            torch.save({n: p.detach().cpu() for n, p in model_obj.named_parameters() if p.requires_grad}, wpath)
+        out_npz = str(tmp_dir / f"out_{tag}.npz")
+        req_payload = {"op": "eval", "weights_path": wpath, "out_npz": out_npz}
+        if version is not None:
+            req_payload["version"] = int(version)
+        teacher_proc.stdin.write(json.dumps(req_payload) + "\n")
+        teacher_proc.stdin.flush()
+        resp = json.loads(teacher_proc.stdout.readline())
+        if not resp.get("ok"):
+            raise RuntimeError(f"Teacher eval failed: {resp}")
+        with np.load(out_npz) as data:
+            res = (data["logits"].astype(np.float32).copy(), data["values"].astype(np.float32).copy())
+        for p_str in (wpath, out_npz):
+            if p_str and os.path.exists(p_str):
+                os.unlink(p_str)
+        return res
+
+    try:
+        # Build production 95%-MPS compiled trainer model!
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        model, _, _, _ = _restore_role_model(payload, recipe_name, "trainer")
+        comp_rec = compile_policy_trainer(model, enabled=True, rank=0)
+        if not comp_rec.get("compiled"):
+            raise RuntimeError(f"Trainer compile failed in Phase 2: {comp_rec}")
+        p0_snap = _snapshot_trainables_cpu(model)
+
+        # Baseline P0 rollout (100% MPS) and trainer (95% MPS compiled) logits + initial GAE.
+        p0_roll_logits, p0_roll_vals = _query_rollout_teacher(model, "p0", sync_weights=False)
+        p0_tr_logits, p0_tr_vals, _ = _eval_plan_forward(
+            model, samples, b16_batches, trainer=True, policy_step=policy_step
         )
-        ready_line = teacher_proc.stdout.readline().strip()
-        if not ready_line or not json.loads(ready_line).get("ready"):
-            teacher_proc.terminate()
-            raise RuntimeError(f"Teacher server failed to start for {recipe_name}/{ckpt_key}: {ready_line!r}")
+        p0_mismatch = summarize_paired_report(
+            p0_roll_logits,
+            p0_tr_logits,
+            samples,
+            behavior_tokens=beh_tokens_all,
+            old_values=p0_roll_vals,
+            new_values=p0_tr_vals,
+            n_action_bins=n_bins,
+            bin_centers=bin_centers,
+            unnormalize_fn=unnorm_fn,
+        )
+        p0_path_kl_by_dim = [float(d["kl_old_new"]) for d in p0_mismatch["by_action_dim"]]
+        p0_norm_adv, p0_ret = _compute_panel_gae_targets(model, panel_blob)
 
-        tmp_dir = Path(tempfile.mkdtemp(prefix=f"cf_{recipe_name}_{ckpt_key}_", dir="/dev/shm"))
+        # --- Phase 2A: Exact Gradient Decomposition (separate compiled forwards, no retain_graph) ---
+        named_trainables = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        grad_acc = {k: {n: torch.zeros(p.shape, dtype=torch.float64) for n, p in named_trainables}
+                    for k in ("actor", "kl", "critic")}
+        for indices, _ in b16_batches:
+            wire_list = [samples[i]["inputs"] for i in indices]
+            batch = model.prepare_inputs_batch(wire_list)
+            act_t = torch.as_tensor(beh_tokens_all[indices], dtype=torch.long, device="cuda")
+            old_t = torch.as_tensor(p0_roll_logits[indices], dtype=torch.float32, device="cuda")
+            adv_t = torch.as_tensor(p0_norm_adv[indices], dtype=torch.float32, device="cuda")
+            ret_t = torch.as_tensor(p0_ret[indices], dtype=torch.float32, device="cuda")
+            msk_t = torch.as_tensor(masks_all[indices], dtype=torch.bool, device="cuda")
+            tw_t = torch.as_tensor(_micro_token_weights(masks_all[indices], num_micros), dtype=torch.float32, device="cuda")
 
-        def _query_rollout_teacher(
-            model_obj, tag: str, sync_weights: bool = True, version: Optional[int] = None
-        ) -> Tuple[np.ndarray, np.ndarray]:
-            wpath = None
-            if sync_weights:
-                wpath = str(tmp_dir / f"w_{tag}.pt")
-                torch.save({n: p.detach().cpu() for n, p in model_obj.named_parameters() if p.requires_grad}, wpath)
-            out_npz = str(tmp_dir / f"out_{tag}.npz")
-            req_payload = {"op": "eval", "weights_path": wpath, "out_npz": out_npz}
-            if version is not None:
-                req_payload["version"] = int(version)
-            teacher_proc.stdin.write(json.dumps(req_payload) + "\n")
-            teacher_proc.stdin.flush()
-            resp = json.loads(teacher_proc.stdout.readline())
-            if not resp.get("ok"):
-                raise RuntimeError(f"Teacher eval failed: {resp}")
-            with np.load(out_npz) as data:
-                res = (data["logits"].astype(np.float32).copy(), data["values"].astype(np.float32).copy())
-            for p_str in (wpath, out_npz):
-                if p_str and os.path.exists(p_str):
-                    os.unlink(p_str)
-            return res
+            for key in ("actor", "kl", "critic"):
+                logits_t, val_t = model.forward(batch)
+                if key == "actor":
+                    loss_obj = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
+                        vf_coef=0.0, ent_coef=0.0, kl_coef=0.0, clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=True, action_tokens_checked=True,
+                    )[0]
+                elif key == "kl":
+                    loss_obj = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t,
+                        vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=True, action_tokens_checked=True,
+                    )[0]
+                else:
+                    loss_obj = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
+                        vf_coef=vf_coef / float(num_micros), ent_coef=0.0, kl_coef=0.0,
+                        clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=False, action_tokens_checked=True,
+                    )[0]
+                gmap = loss_gradients(
+                    loss_obj, named_trainables, retain_graph=False, storage_device="cpu", storage_dtype=torch.float64
+                )
+                for n, g in gmap.items():
+                    grad_acc[key][n].add_(g)
+                del logits_t, val_t, loss_obj, gmap
+            del batch
+        torch.cuda.empty_cache()
 
-        try:
-            # Build production 95%-MPS compiled trainer model!
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-            model, _, _, _ = _restore_role_model(payload, recipe_name, "trainer")
-            comp_rec = compile_policy_trainer(model, enabled=True, rank=0)
-            if not comp_rec.get("compiled"):
-                raise RuntimeError(f"Trainer compile failed in Phase 2: {comp_rec}")
-            p0_snap = _snapshot_trainables_cpu(model)
+        def _vec_norm(gmap: Dict[str, Any]) -> float:
+            return float(math.sqrt(sum(float(t.square().sum().item()) for t in gmap.values())))
 
-            # Baseline P0 rollout (100% MPS) and trainer (95% MPS compiled) logits + initial GAE.
-            p0_roll_logits, p0_roll_vals = _query_rollout_teacher(model, "p0", sync_weights=False)
-            p0_tr_logits, p0_tr_vals, _ = _eval_plan_forward(
-                model, samples, b16_batches, trainer=True, policy_step=policy_step
-            )
-            p0_mismatch = summarize_paired_report(
-                p0_roll_logits,
-                p0_tr_logits,
-                samples,
-                behavior_tokens=beh_tokens_all,
-                old_values=p0_roll_vals,
-                new_values=p0_tr_vals,
-                n_action_bins=n_bins,
-                bin_centers=bin_centers,
-                unnormalize_fn=unnorm_fn,
-            )
-            p0_path_kl_by_dim = [float(d["kl_old_new"]) for d in p0_mismatch["by_action_dim"]]
-            p0_norm_adv, p0_ret = _compute_panel_gae_targets(model, panel_blob)
+        def _vec_dot(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+            return float(sum(float((a[n] * b[n]).sum().item()) for n in a))
 
-            # --- Phase 2A: Exact Gradient Decomposition (separate compiled forwards, no retain_graph) ---
-            named_trainables = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-            grad_acc = {k: {n: torch.zeros(p.shape, dtype=torch.float64) for n, p in named_trainables}
-                        for k in ("actor", "kl", "critic")}
+        n_actor = _vec_norm(grad_acc["actor"])
+        n_kl = _vec_norm(grad_acc["kl"])
+        n_critic = _vec_norm(grad_acc["critic"])
+        cos_actor_kl = _vec_dot(grad_acc["actor"], grad_acc["kl"]) / max(n_actor * n_kl, 1e-18)
+        grad_decomp = {
+            "grad_norm_actor": n_actor,
+            "grad_norm_kl": n_kl,
+            "grad_norm_critic": n_critic,
+            "kl_to_actor_norm_ratio": n_kl / max(n_actor, 1e-18),
+            "cos_actor_kl": float(cos_actor_kl),
+        }
+        # Persist float32 decomposed gradients for cross-recipe cosine comparison vs BF16.
+        torch.save(
+            {
+                comp: {n: t.to(torch.float32) for n, t in gmap.items()}
+                for comp, gmap in grad_acc.items()
+            },
+            out_dir / f"grads_{ckpt_key}.pt",
+        )
+        del grad_acc
+
+        def _run_step(
+            opt,
+            old_logits_a: np.ndarray,
+            norm_adv_arr: np.ndarray,
+            ret_arr: np.ndarray,
+            *,
+            mode: str,
+            old_logits_b: Optional[np.ndarray] = None,
+        ) -> Dict[str, float]:
+            opt.zero_grad(set_to_none=True)
+            tot_kl, tot_ent, tot_pl, tot_vl = 0.0, 0.0, 0.0, 0.0
             for indices, _ in b16_batches:
                 wire_list = [samples[i]["inputs"] for i in indices]
                 batch = model.prepare_inputs_batch(wire_list)
                 act_t = torch.as_tensor(beh_tokens_all[indices], dtype=torch.long, device="cuda")
-                old_t = torch.as_tensor(p0_roll_logits[indices], dtype=torch.float32, device="cuda")
-                adv_t = torch.as_tensor(p0_norm_adv[indices], dtype=torch.float32, device="cuda")
-                ret_t = torch.as_tensor(p0_ret[indices], dtype=torch.float32, device="cuda")
+                old_t = torch.as_tensor(old_logits_a[indices], dtype=torch.float32, device="cuda")
+                adv_t = torch.as_tensor(norm_adv_arr[indices], dtype=torch.float32, device="cuda")
+                ret_t = torch.as_tensor(ret_arr[indices], dtype=torch.float32, device="cuda")
                 msk_t = torch.as_tensor(masks_all[indices], dtype=torch.bool, device="cuda")
                 tw_t = torch.as_tensor(_micro_token_weights(masks_all[indices], num_micros), dtype=torch.float32, device="cuda")
 
-                for key in ("actor", "kl", "critic"):
-                    logits_t, val_t = model.forward(batch)
-                    if key == "actor":
-                        loss_obj = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
-                            vf_coef=0.0, ent_coef=0.0, kl_coef=0.0, clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=True, action_tokens_checked=True,
-                        )[0]
-                    elif key == "kl":
-                        loss_obj = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t,
-                            vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=True, action_tokens_checked=True,
-                        )[0]
-                    else:
-                        loss_obj = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
-                            vf_coef=vf_coef / float(num_micros), ent_coef=0.0, kl_coef=0.0,
-                            clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=False, action_tokens_checked=True,
-                        )[0]
-                    gmap = loss_gradients(
-                        loss_obj, named_trainables, retain_graph=False, storage_device="cpu", storage_dtype=torch.float64
+                logits_t, val_t = model.forward(batch)
+                if mode == "kl_only":
+                    loss, stats = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t,
+                        vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=True, action_tokens_checked=True,
                     )
-                    for n, g in gmap.items():
-                        grad_acc[key][n].add_(g)
-                    del logits_t, val_t, loss_obj, gmap
-                del batch
+                elif mode == "kl_mixture":
+                    old_t2 = torch.as_tensor(old_logits_b[indices], dtype=torch.float32, device="cuda")
+                    l1, s1 = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t * 0.5,
+                        vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=True, action_tokens_checked=True,
+                    )
+                    l2, s2 = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t2, torch.zeros_like(adv_t), ret_t, msk_t, tw_t * 0.5,
+                        vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
+                        actor_enabled=True, action_tokens_checked=True,
+                    )
+                    loss = l1 + l2
+                    stats = s1 + s2
+                elif mode == "policy_only":
+                    loss, stats = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
+                        vf_coef=vf_coef / float(num_micros), ent_coef=ent_coef, kl_coef=0.0,
+                        clip_mode=clip_mode, clip_eps=clip_eps, actor_enabled=True, action_tokens_checked=True,
+                    )
+                elif mode == "full_gipo":
+                    loss, stats = masked_policy_loss(
+                        logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
+                        vf_coef=vf_coef / float(num_micros), ent_coef=ent_coef, kl_coef=kl_coef,
+                        clip_mode=clip_mode, clip_eps=clip_eps, actor_enabled=True, action_tokens_checked=True,
+                    )
+                else:
+                    raise ValueError(mode)
+                loss.backward()
+                tot_pl += float(stats[1].item())
+                tot_vl += float(stats[2].item())
+                tot_ent += float(stats[5].item())
+                tot_kl += float(stats[6].item())
+                del logits_t, val_t, loss, stats, batch
 
-            def _vec_norm(gmap: Dict[str, Any]) -> float:
-                return float(math.sqrt(sum(float(t.square().sum().item()) for t in gmap.values())))
-
-            def _vec_dot(a: Dict[str, Any], b: Dict[str, Any]) -> float:
-                return float(sum(float((a[n] * b[n]).sum().item()) for n in a))
-
-            n_actor = _vec_norm(grad_acc["actor"])
-            n_kl = _vec_norm(grad_acc["kl"])
-            n_critic = _vec_norm(grad_acc["critic"])
-            cos_actor_kl = _vec_dot(grad_acc["actor"], grad_acc["kl"]) / max(n_actor * n_kl, 1e-18)
-            grad_decomp = {
-                "grad_norm_actor": n_actor,
-                "grad_norm_kl": n_kl,
-                "grad_norm_critic": n_critic,
-                "kl_to_actor_norm_ratio": n_kl / max(n_actor, 1e-18),
-                "cos_actor_kl": float(cos_actor_kl),
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                [p for p in model.parameters() if p.requires_grad], max_grad_norm
+            ).item())
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            return {
+                "train_policy_loss": tot_pl,
+                "train_value_loss": tot_vl,
+                "train_entropy": tot_ent,
+                "train_kl": tot_kl,
+                "grad_norm": grad_norm,
             }
-            del grad_acc
 
-            def _run_step(
-                opt,
-                old_logits_a: np.ndarray,
-                norm_adv_arr: np.ndarray,
-                ret_arr: np.ndarray,
-                *,
-                mode: str,
-                old_logits_b: Optional[np.ndarray] = None,
-            ) -> Dict[str, float]:
-                opt.zero_grad(set_to_none=True)
-                tot_kl, tot_ent, tot_pl, tot_vl = 0.0, 0.0, 0.0, 0.0
-                for indices, _ in b16_batches:
-                    wire_list = [samples[i]["inputs"] for i in indices]
-                    batch = model.prepare_inputs_batch(wire_list)
-                    act_t = torch.as_tensor(beh_tokens_all[indices], dtype=torch.long, device="cuda")
-                    old_t = torch.as_tensor(old_logits_a[indices], dtype=torch.float32, device="cuda")
-                    adv_t = torch.as_tensor(norm_adv_arr[indices], dtype=torch.float32, device="cuda")
-                    ret_t = torch.as_tensor(ret_arr[indices], dtype=torch.float32, device="cuda")
-                    msk_t = torch.as_tensor(masks_all[indices], dtype=torch.bool, device="cuda")
-                    tw_t = torch.as_tensor(_micro_token_weights(masks_all[indices], num_micros), dtype=torch.float32, device="cuda")
-
-                    logits_t, val_t = model.forward(batch)
-                    if mode == "kl_only":
-                        loss, stats = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t,
-                            vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=True, action_tokens_checked=True,
-                        )
-                    elif mode == "kl_mixture":
-                        old_t2 = torch.as_tensor(old_logits_b[indices], dtype=torch.float32, device="cuda")
-                        l1, s1 = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, torch.zeros_like(adv_t), ret_t, msk_t, tw_t * 0.5,
-                            vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=True, action_tokens_checked=True,
-                        )
-                        l2, s2 = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t2, torch.zeros_like(adv_t), ret_t, msk_t, tw_t * 0.5,
-                            vf_coef=0.0, ent_coef=0.0, kl_coef=kl_coef, clip_mode=clip_mode, clip_eps=clip_eps,
-                            actor_enabled=True, action_tokens_checked=True,
-                        )
-                        loss = l1 + l2
-                        stats = s1 + s2
-                    elif mode == "policy_only":
-                        loss, stats = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
-                            vf_coef=vf_coef / float(num_micros), ent_coef=ent_coef, kl_coef=0.0,
-                            clip_mode=clip_mode, clip_eps=clip_eps, actor_enabled=True, action_tokens_checked=True,
-                        )
-                    elif mode == "full_gipo":
-                        loss, stats = masked_policy_loss(
-                            logits_t, val_t, act_t, old_t, adv_t, ret_t, msk_t, tw_t,
-                            vf_coef=vf_coef / float(num_micros), ent_coef=ent_coef, kl_coef=kl_coef,
-                            clip_mode=clip_mode, clip_eps=clip_eps, actor_enabled=True, action_tokens_checked=True,
-                        )
-                    else:
-                        raise ValueError(mode)
-                    loss.backward()
-                    tot_pl += float(stats[1].item())
-                    tot_vl += float(stats[2].item())
-                    tot_ent += float(stats[5].item())
-                    tot_kl += float(stats[6].item())
-                    del logits_t, val_t, loss, stats, batch
-
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad], max_grad_norm
-                ).item())
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-                return {
-                    "train_policy_loss": tot_pl,
-                    "train_value_loss": tot_vl,
-                    "train_entropy": tot_ent,
-                    "train_kl": tot_kl,
-                    "grad_norm": grad_norm,
-                }
-
-            def _measure_state(curr_roll: np.ndarray, curr_tr: np.ndarray) -> Dict[str, Any]:
-                # Compare current trainer against P0 trainer (drift), and current rollout against current trainer (mismatch).
-                vs_p0_tr = summarize_paired_report(
-                    p0_tr_logits, curr_tr, samples, behavior_tokens=beh_tokens_all,
-                    n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
-                )
-                vs_p0_roll = summarize_paired_report(
-                    p0_roll_logits, curr_roll, samples, behavior_tokens=beh_tokens_all,
-                    n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
-                )
-                curr_pair = summarize_paired_report(
-                    curr_roll, curr_tr, samples, behavior_tokens=beh_tokens_all,
-                    n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
-                )
-                return {
-                    "entropy_trainer": float(vs_p0_tr["summary"]["entropy_new"]),
-                    "entropy_delta_trainer_vs_p0": float(vs_p0_tr["summary"]["entropy_delta"]),
-                    "entropy_rollout": float(vs_p0_roll["summary"]["entropy_new"]),
-                    "entropy_delta_rollout_vs_p0": float(vs_p0_roll["summary"]["entropy_delta"]),
-                    "kl_roll_to_tr": float(curr_pair["summary"]["kl_old_new"]),
-                    "behavior_abs_log_ratio": float(curr_pair["summary"]["behavior_abs_log_ratio"]),
-                    "gipo_coeff_mean": float(curr_pair["summary"]["gipo_coeff_mean"]),
-                    "top1_flip_vs_p0_rollout": float(vs_p0_roll["summary"]["top1_flip"]),
-                    "pos_l2_vs_p0_rollout": float(vs_p0_roll["summary"]["pos_l2_mean"]),
-                    "rot_l2_vs_p0_rollout": float(vs_p0_roll["summary"]["rot_l2_mean"]),
-                    "gripper_flip_vs_p0_rollout": float(vs_p0_roll["summary"]["gripper_flip_rate"]),
-                    "entropy_delta_by_dim_trainer": [float(d["entropy_delta"]) for d in vs_p0_tr["by_action_dim"]],
-                    "entropy_delta_by_dim_rollout": [float(d["entropy_delta"]) for d in vs_p0_roll["by_action_dim"]],
-                }
-
-            # --- Run 2A (1-step) & 2B (20-step) across all 6 counterfactual arms ---
-            arm_trajectories: Dict[str, Any] = {}
-            one_step_summary: Dict[str, Any] = {}
-
-            for arm_idx, arm_name in enumerate(COUNTERFACTUAL_ARMS):
-                _restore_trainables_from_cpu(model, p0_snap)
-                opt = _build_adamw(model, policy_lr=policy_lr, value_lr=value_lr)
-
-                mode_map = {
-                    "kl_only_fixed_teacher": ("kl_only", False),
-                    "kl_only_refreshed_teacher": ("kl_only", True),
-                    "kl_only_mixture_teacher": ("kl_mixture", True),
-                    "policy_only_refreshed": ("policy_only", True),
-                    "full_gipo_fixed_teacher": ("full_gipo", False),
-                    "full_gipo_refreshed_teacher": ("full_gipo", True),
-                }
-                step_mode, refresh_teacher = mode_map[arm_name]
-
-                curr_roll = p0_roll_logits
-                curr_tr = p0_tr_logits
-                curr_adv, curr_ret = p0_norm_adv, p0_ret
-                history = [{"step": 0, **_measure_state(curr_roll, curr_tr)}]
-
-                for step_idx in range(1, n_steps + 1):
-                    old_b = None
-                    if step_mode == "kl_mixture":
-                        # Second divergent path on identical weights: eager B=1 at 95% MPS under trainer process.
-                        with torch.no_grad(), eager_inference_context():
-                            old_b, _, _ = _eval_plan_forward(model, samples, plans["b1"], trainer=False, policy_step=policy_step)
-                    train_stats = _run_step(opt, curr_roll, curr_adv, curr_ret, mode=step_mode, old_logits_b=old_b)
-                    # Evaluate updated weights on fixed EGL panel.
-                    need_full_eval = (step_idx == 1) or (step_idx == n_steps) or (step_idx % 5 == 0) or refresh_teacher
-                    if need_full_eval:
-                        curr_tr, _, _ = _eval_plan_forward(model, samples, b16_batches, trainer=True, policy_step=policy_step)
-                        pub_ver = policy_step + arm_idx * 1000 + step_idx
-                        new_roll, _ = _query_rollout_teacher(
-                            model, f"{arm_name}_s{step_idx}", sync_weights=True, version=pub_ver
-                        )
-                        meas = _measure_state(new_roll, curr_tr)
-                        history.append({"step": step_idx, **train_stats, **meas})
-                        if refresh_teacher:
-                            curr_roll = new_roll
-                            if step_mode in ("policy_only", "full_gipo"):
-                                curr_adv, curr_ret = _compute_panel_gae_targets(model, panel_blob)
-                        if step_idx == 1 and arm_name in ("kl_only_fixed_teacher", "policy_only_refreshed", "full_gipo_fixed_teacher"):
-                            key_map = {
-                                "kl_only_fixed_teacher": "kl_only",
-                                "policy_only_refreshed": "policy_only",
-                                "full_gipo_fixed_teacher": "full_gipo",
-                            }
-                            one_step_summary[key_map[arm_name]] = {
-                                **train_stats,
-                                **meas,
-                                "corr_path_kl_vs_delta_h_dim": cross_dim_correlation(
-                                    p0_path_kl_by_dim, meas["entropy_delta_by_dim_rollout"]
-                                ),
-                            }
-                    else:
-                        history.append({"step": step_idx, **train_stats})
-
-                final_entry = history[-1]
-                arm_trajectories[arm_name] = {
-                    "history": history,
-                    "final_step": final_entry,
-                    "corr_path_kl_vs_final_delta_h_trainer": cross_dim_correlation(
-                        p0_path_kl_by_dim, final_entry["entropy_delta_by_dim_trainer"]
-                    ),
-                    "corr_path_kl_vs_final_delta_h_rollout": cross_dim_correlation(
-                        p0_path_kl_by_dim, final_entry["entropy_delta_by_dim_rollout"]
-                    ),
-                }
-                del opt
-
-            cf_results["checkpoints"][ckpt_key] = {
-                "p0_mismatch_summary": p0_mismatch["summary"],
-                "p0_path_kl_by_dim": p0_path_kl_by_dim,
-                "p0_gradient_decomposition": grad_decomp,
-                "one_step_counterfactual": one_step_summary,
-                "multistep_counterfactual": arm_trajectories,
+        def _measure_state(curr_roll: np.ndarray, curr_tr: np.ndarray) -> Dict[str, Any]:
+            # Compare current trainer against P0 trainer (drift), and current rollout against current trainer (mismatch).
+            vs_p0_tr = summarize_paired_report(
+                p0_tr_logits, curr_tr, samples, behavior_tokens=beh_tokens_all,
+                n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
+            )
+            vs_p0_roll = summarize_paired_report(
+                p0_roll_logits, curr_roll, samples, behavior_tokens=beh_tokens_all,
+                n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
+            )
+            curr_pair = summarize_paired_report(
+                curr_roll, curr_tr, samples, behavior_tokens=beh_tokens_all,
+                n_action_bins=n_bins, bin_centers=bin_centers, unnormalize_fn=unnorm_fn,
+            )
+            return {
+                "entropy_trainer": float(vs_p0_tr["summary"]["entropy_new"]),
+                "entropy_delta_trainer_vs_p0": float(vs_p0_tr["summary"]["entropy_delta"]),
+                "entropy_rollout": float(vs_p0_roll["summary"]["entropy_new"]),
+                "entropy_delta_rollout_vs_p0": float(vs_p0_roll["summary"]["entropy_delta"]),
+                "kl_roll_to_tr": float(curr_pair["summary"]["kl_old_new"]),
+                "behavior_abs_log_ratio": float(curr_pair["summary"]["behavior_abs_log_ratio"]),
+                "gipo_coeff_mean": float(curr_pair["summary"]["gipo_coeff_mean"]),
+                "top1_flip_vs_p0_rollout": float(vs_p0_roll["summary"]["top1_flip"]),
+                "pos_l2_vs_p0_rollout": float(vs_p0_roll["summary"]["pos_l2_mean"]),
+                "rot_l2_vs_p0_rollout": float(vs_p0_roll["summary"]["rot_l2_mean"]),
+                "gripper_flip_vs_p0_rollout": float(vs_p0_roll["summary"]["gripper_flip_rate"]),
+                "entropy_delta_by_dim_trainer": [float(d["entropy_delta"]) for d in vs_p0_tr["by_action_dim"]],
+                "entropy_delta_by_dim_rollout": [float(d["entropy_delta"]) for d in vs_p0_roll["by_action_dim"]],
             }
-            del model, p0_snap
+
+        # --- Run 2A (1-step) & 2B (20-step) across all 6 counterfactual arms ---
+        arm_trajectories: Dict[str, Any] = {}
+        one_step_summary: Dict[str, Any] = {}
+
+        for arm_idx, arm_name in enumerate(COUNTERFACTUAL_ARMS):
+            _restore_trainables_from_cpu(model, p0_snap)
+            opt = _build_adamw(model, policy_lr=policy_lr, value_lr=value_lr)
+
+            mode_map = {
+                "kl_only_fixed_teacher": ("kl_only", False),
+                "kl_only_refreshed_teacher": ("kl_only", True),
+                "kl_only_mixture_teacher": ("kl_mixture", True),
+                "policy_only_refreshed": ("policy_only", True),
+                "full_gipo_fixed_teacher": ("full_gipo", False),
+                "full_gipo_refreshed_teacher": ("full_gipo", True),
+            }
+            step_mode, refresh_teacher = mode_map[arm_name]
+
+            curr_roll = p0_roll_logits
+            curr_tr = p0_tr_logits
+            curr_adv, curr_ret = p0_norm_adv, p0_ret
+            history = [{"step": 0, **_measure_state(curr_roll, curr_tr)}]
+
+            for step_idx in range(1, n_steps + 1):
+                # In kl_only_mixture_teacher, mix live rollout(theta_t) with stale P0 rollout(theta_0)
+                # to faithfully model multi-version replay-buffer forward-KL mode-covering.
+                old_b = p0_roll_logits if step_mode == "kl_mixture" else None
+                train_stats = _run_step(opt, curr_roll, curr_adv, curr_ret, mode=step_mode, old_logits_b=old_b)
+                # Evaluate updated weights on fixed EGL panel.
+                need_full_eval = (step_idx == 1) or (step_idx == n_steps) or (step_idx % 5 == 0) or refresh_teacher
+                if need_full_eval:
+                    curr_tr, _, _ = _eval_plan_forward(model, samples, b16_batches, trainer=True, policy_step=policy_step)
+                    pub_ver = policy_step + arm_idx * 1000 + step_idx
+                    new_roll, _ = _query_rollout_teacher(
+                        model, f"{arm_name}_s{step_idx}", sync_weights=True, version=pub_ver
+                    )
+                    meas = _measure_state(new_roll, curr_tr)
+                    history.append({"step": step_idx, **train_stats, **meas})
+                    if refresh_teacher:
+                        curr_roll = new_roll
+                        if step_mode in ("policy_only", "full_gipo"):
+                            curr_adv, curr_ret = _compute_panel_gae_targets(model, panel_blob)
+                    if step_idx == 1 and arm_name in ("kl_only_fixed_teacher", "policy_only_refreshed", "full_gipo_fixed_teacher"):
+                        key_map = {
+                            "kl_only_fixed_teacher": "kl_only",
+                            "policy_only_refreshed": "policy_only",
+                            "full_gipo_fixed_teacher": "full_gipo",
+                        }
+                        one_step_summary[key_map[arm_name]] = {
+                            **train_stats,
+                            **meas,
+                            "corr_path_kl_vs_delta_h_dim": cross_dim_correlation(
+                                p0_path_kl_by_dim, meas["entropy_delta_by_dim_rollout"]
+                            ),
+                        }
+                else:
+                    history.append({"step": step_idx, **train_stats})
+
+            final_entry = history[-1]
+            arm_trajectories[arm_name] = {
+                "history": history,
+                "final_step": final_entry,
+                "corr_path_kl_vs_final_delta_h_trainer": cross_dim_correlation(
+                    p0_path_kl_by_dim, final_entry["entropy_delta_by_dim_trainer"]
+                ),
+                "corr_path_kl_vs_final_delta_h_rollout": cross_dim_correlation(
+                    p0_path_kl_by_dim, final_entry["entropy_delta_by_dim_rollout"]
+                ),
+            }
+            del opt
             gc.collect()
             torch.cuda.empty_cache()
-        finally:
-            try:
-                teacher_proc.stdin.write(json.dumps({"op": "quit"}) + "\n")
-                teacher_proc.stdin.flush()
-                teacher_proc.wait(timeout=30)
-            except Exception:
-                teacher_proc.kill()
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    _atomic_json(out_dir / "counterfactual.json", cf_results)
+        cf_ck_result = {
+            "recipe": recipe_name,
+            "ckpt_key": ckpt_key,
+            "steps": n_steps,
+            "peak_cuda_alloc_gib": round(torch.cuda.max_memory_allocated() / (1024**3), 3),
+            "peak_cuda_reserved_gib": round(torch.cuda.max_memory_reserved() / (1024**3), 3),
+            "p0_mismatch_summary": p0_mismatch["summary"],
+            "p0_path_kl_by_dim": p0_path_kl_by_dim,
+            "p0_gradient_decomposition": grad_decomp,
+            "one_step_counterfactual": one_step_summary,
+            "multistep_counterfactual": arm_trajectories,
+        }
+        del model, p0_snap
+        gc.collect()
+        torch.cuda.empty_cache()
+    finally:
+        try:
+            teacher_proc.stdin.write(json.dumps({"op": "quit"}) + "\n")
+            teacher_proc.stdin.flush()
+            teacher_proc.wait(timeout=30)
+        except Exception:
+            teacher_proc.kill()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    _atomic_json(out_dir / f"counterfactual_{ckpt_key}.json", cf_ck_result)
 
 
 # ---------------------------------------------------------------------------
@@ -1388,10 +1540,17 @@ def _render_summary_md(result: Dict[str, Any]) -> str:
                 f"{sp['rollout_100mps_ms_per_chunk']:.1f} | {sp['trainer_95mps_compiled_fwd_bwd_s_per_b16']:.3f} |"
             )
         lines.append("")
-        lines.append(f"#### `{ck}` `fp8_raw` 单因素逐层拆解（vs `bf16`）")
+        lines.append(f"#### `{ck}` 核心配方单因素逐层拆解（vs `bf16`）")
         lines.append("")
-        lines.append("| 因子环节 | `bf16` KL | `fp8_raw` KL | `fp8_no_fast` KL | `fp8_keep_vision_no_fast` KL |")
-        lines.append("|---|---:|---:|---:|---:|")
+        preferred_factor_cols = [
+            rn
+            for rn in ("bf16", "fp8_raw", "bf16_fwd_fp8_bwd", "fp8_keep_vision_down_proj_no_fast")
+            if rn in result["replay_analysis"]["recipes"]
+        ]
+        if not preferred_factor_cols:
+            preferred_factor_cols = list(result["replay_analysis"]["recipes"].keys())[:4]
+        lines.append("| 因子环节 | " + " | ".join(f"`{rn}` KL" for rn in preferred_factor_cols) + " |")
+        lines.append("|---|" + "|".join("---:" for _ in preferred_factor_cols) + "|")
         for factor in (
             "factor_mps_100_vs_95",
             "factor_cuda_graph",
@@ -1404,16 +1563,32 @@ def _render_summary_md(result: Dict[str, Any]) -> str:
             "end_to_end_prod",
         ):
             vals = []
-            for rn in ("bf16", "fp8_raw", "fp8_no_fast", "fp8_keep_vision_no_fast"):
+            for rn in preferred_factor_cols:
                 v = result["replay_analysis"]["recipes"][rn][ck][factor]["summary"]["kl_old_new"]
                 vals.append(f"{v:.5f}")
             lines.append(f"| `{factor}` | " + " | ".join(vals) + " |")
         lines.append("")
 
-    lines.extend(["## 3. Phase 2：一步梯度拆解与 20 步固定/刷新教师反事实", ""])
+    lines.extend(["## 3. Phase 2：一步梯度拆解、跨配方梯度一致性与 20 步反事实", ""])
+    grad_vs_bf16 = result.get("cross_recipe_grad_vs_bf16") or {}
     for ck in ("traj1", "trajall"):
         lines.append(f"### `{ck}`")
         lines.append("")
+        if grad_vs_bf16:
+            lines.append("#### 跨配方梯度一致性（vs `bf16` 金标准）")
+            lines.append("")
+            lines.append("| 配方 | `cos(g_full, g_bf16)` | `rel_L2(full)` | `‖g_full‖/‖g_bf16‖` | `cos(g_actor)` | `cos(g_kl)` | `cos(g_critic)` |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|")
+            for rn, by_ck in grad_vs_bf16.items():
+                if ck not in by_ck:
+                    continue
+                g = by_ck[ck]
+                lines.append(
+                    f"| `{rn}` | {g['full']['cos_vs_bf16']:+.5f} | {g['full']['rel_l2_vs_bf16']:.4f} | "
+                    f"{g['full']['norm_ratio_vs_bf16']:.3f} | {g['actor']['cos_vs_bf16']:+.5f} | "
+                    f"{g['kl']['cos_vs_bf16']:+.5f} | {g['critic']['cos_vs_bf16']:+.5f} |"
+                )
+            lines.append("")
         lines.append("| 配方 | `‖g_actor‖` | `‖g_kl‖` | `‖g_kl‖/‖g_actor‖` | `cos(g_a,g_kl)` | 1步 `kl_only ΔH` | 1步 `policy_only ΔH` | 1步 `full_gipo ΔH` |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for rn, cf in result["counterfactual"].items():
@@ -1471,6 +1646,15 @@ def _spawn_wave(jobs: List[Tuple[str, List[str], Dict[str, str], Path]]) -> None
             fh.close()
 
 
+def _child_gpu_env(gpu: str, mps_pct: int) -> Dict[str, str]:
+    return dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES=str(gpu),
+        CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=str(mps_pct),
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+    )
+
+
 def _validate_only(plan_path: Path) -> Dict[str, Any]:
     plan = json.loads(plan_path.read_bytes())
     repo_root = Path(plan["repo_root"])
@@ -1489,13 +1673,34 @@ def _validate_only(plan_path: Path) -> Dict[str, Any]:
             raise FileNotFoundError(f"Missing checkpoint {key}: {p}")
         payload = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
         ckpt_meta[key] = validate_checkpoint_payload(payload)
-    for rname in plan.get("replay_recipes", list(RECIPES.keys())):
+    replay_recipes = list(plan.get("replay_recipes", list(RECIPES.keys())))
+    for rname in replay_recipes:
         if rname not in RECIPES:
             raise ValueError(f"Unknown recipe: {rname}")
+    cf_recipes = plan.get("counterfactual_recipes")
+    if cf_recipes is not None:
+        if len(cf_recipes) == 0 or len(cf_recipes) > 4:
+            raise ValueError(f"counterfactual_recipes must contain 1..4 recipes, got {cf_recipes}")
+        for rname in cf_recipes:
+            if rname not in RECIPES:
+                raise ValueError(f"Unknown counterfactual recipe: {rname}")
+    reuse_dir = plan.get("reuse_panels_dir")
+    reused_panels = None
+    if reuse_dir:
+        rpath = Path(reuse_dir)
+        for req_name in ("traj1_panel.pt", "trajall_panel.pt", "panel_summary.json"):
+            if not (rpath / req_name).is_file():
+                raise FileNotFoundError(f"reuse_panels_dir missing {req_name}: {rpath}")
+        ps = json.loads((rpath / "panel_summary.json").read_bytes())
+        if "traj1" not in ps or "trajall" not in ps:
+            raise ValueError(f"Invalid panel_summary.json in {rpath}")
+        reused_panels = str(rpath)
     return {
         "valid": True,
         "cuda_initialized": bool(torch.cuda.is_initialized()),
-        "recipes": list(plan.get("replay_recipes", list(RECIPES.keys()))),
+        "recipes": replay_recipes,
+        "counterfactual_recipes": list(cf_recipes) if cf_recipes is not None else None,
+        "reuse_panels_dir": reused_panels,
         "checkpoints": {k: v["policy_step"] for k, v in ckpt_meta.items()},
         "metrics_module": fp8_kl_metrics.__name__,
         "fp8_module": fp8_base_linear.__name__,
@@ -1526,88 +1731,156 @@ def _coordinate(plan_path: Path) -> None:
             payload.update(extra)
         _atomic_json(work_dir / "progress.json", payload)
 
-    # --- Phase 1A: Real EGL capture on 4 GPUs in parallel ---
-    _status("phase1a_capture_running")
-    ep_per_task_t1 = int(plan.get("traj1_episodes_per_task", 4))
-    ep_per_task_ta = int(plan.get("trajall_episodes_per_task", 3))
-    capture_specs = [
-        ("traj1", 0, "0,2,4,6,8", ep_per_task_t1, visible[0]),
-        ("traj1", 1, "1,3,5,7,9", ep_per_task_t1, visible[1]),
-        ("trajall", 0, "0,2,4,6,8", ep_per_task_ta, visible[2]),
-        ("trajall", 1, "1,3,5,7,9", ep_per_task_ta, visible[3]),
-    ]
-    capture_jobs = []
-    for ck, shard, tasks_csv, n_ep, gpu in capture_specs:
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="100")
-        cmd = [
-            py, "-B", "-u", script, "capture-worker",
-            "--plan", str(plan_path), "--ckpt-key", ck, "--shard", str(shard),
-            "--tasks", tasks_csv, "--episodes-per-task", str(n_ep),
+    # --- Phase 1A: Reuse existing real-EGL panels or capture fresh on 4 GPUs ---
+    reuse_dir = plan.get("reuse_panels_dir")
+    if reuse_dir:
+        src_panels = Path(reuse_dir)
+        dst_panels = work_dir / "panels"
+        dst_panels.mkdir(parents=True, exist_ok=True)
+        for ck in ("traj1", "trajall"):
+            src_pt = (src_panels / f"{ck}_panel.pt").resolve()
+            dst_pt = dst_panels / f"{ck}_panel.pt"
+            if not dst_pt.exists():
+                try:
+                    dst_pt.symlink_to(src_pt)
+                except OSError:
+                    shutil.copy2(src_pt, dst_pt)
+        panel_summary = json.loads((src_panels / "panel_summary.json").read_bytes())
+        _atomic_json(dst_panels / "panel_summary.json", panel_summary)
+        _status("phase1a_capture_reused", {"reuse_panels_dir": str(src_panels), "panel_summary": panel_summary})
+    else:
+        _status("phase1a_capture_running")
+        ep_per_task_t1 = int(plan.get("traj1_episodes_per_task", 4))
+        ep_per_task_ta = int(plan.get("trajall_episodes_per_task", 3))
+        capture_specs = [
+            ("traj1", 0, "0,2,4,6,8", ep_per_task_t1, visible[0]),
+            ("traj1", 1, "1,3,5,7,9", ep_per_task_t1, visible[1]),
+            ("trajall", 0, "0,2,4,6,8", ep_per_task_ta, visible[2]),
+            ("trajall", 1, "1,3,5,7,9", ep_per_task_ta, visible[3]),
         ]
-        capture_jobs.append((f"capture_{ck}_s{shard}", cmd, env, work_dir / "logs" / f"capture_{ck}_s{shard}.log"))
-    _spawn_wave(capture_jobs)
-    panel_summary = _merge_captured_panels(plan)
-    _status("phase1a_capture_done", {"panel_summary": panel_summary})
+        capture_jobs = []
+        for ck, shard, tasks_csv, n_ep, gpu in capture_specs:
+            env = _child_gpu_env(gpu, 100)
+            cmd = [
+                py, "-B", "-u", script, "capture-worker",
+                "--plan", str(plan_path), "--ckpt-key", ck, "--shard", str(shard),
+                "--tasks", tasks_csv, "--episodes-per-task", str(n_ep),
+            ]
+            capture_jobs.append((f"capture_{ck}_s{shard}", cmd, env, work_dir / "logs" / f"capture_{ck}_s{shard}.log"))
+        _spawn_wave(capture_jobs)
+        panel_summary = _merge_captured_panels(plan)
+        _status("phase1a_capture_done", {"panel_summary": panel_summary})
 
-    # --- Phase 1B: Factorized paired replay across all recipes (4 GPUs in parallel waves) ---
+    # --- Phase 1B: Factorized paired replay across all recipes (fresh subprocess per ckpt_key & MPS mode) ---
     replay_recipes = list(plan.get("replay_recipes", list(RECIPES.keys())))
     _status("phase1b_replay_running", {"recipes": replay_recipes})
     for wave_idx in range(0, len(replay_recipes), 4):
         batch_recipes = replay_recipes[wave_idx : wave_idx + 4]
-        # Sub-wave 1: 100% MPS rollout
-        jobs_100 = []
-        for gi, rn in enumerate(batch_recipes):
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible[gi], CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="100")
-            cmd = [py, "-B", "-u", script, "replay-worker", "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps100"]
-            jobs_100.append((f"replay_{rn}_100", cmd, env, work_dir / "logs" / f"replay_{rn}_mps100.log"))
-        _spawn_wave(jobs_100)
-        # Sub-wave 2: 95% MPS factorized rollout + trainer
-        jobs_95 = []
-        for gi, rn in enumerate(batch_recipes):
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible[gi], CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="95")
-            cmd = [py, "-B", "-u", script, "replay-worker", "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps95"]
-            jobs_95.append((f"replay_{rn}_95", cmd, env, work_dir / "logs" / f"replay_{rn}_mps95.log"))
-        _spawn_wave(jobs_95)
+        for ckpt_key in ("traj1", "trajall"):
+            # Sub-wave 1: 100% MPS rollout
+            jobs_100 = []
+            for gi, rn in enumerate(batch_recipes):
+                env = _child_gpu_env(visible[gi], 100)
+                cmd = [
+                    py, "-B", "-u", script, "replay-worker",
+                    "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps100", "--ckpt-key", ckpt_key,
+                ]
+                jobs_100.append((f"replay_{rn}_{ckpt_key}_100", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps100.log"))
+            _spawn_wave(jobs_100)
+            # Sub-wave 2: 95% MPS factorized rollout + trainer
+            jobs_95 = []
+            for gi, rn in enumerate(batch_recipes):
+                env = _child_gpu_env(visible[gi], 95)
+                cmd = [
+                    py, "-B", "-u", script, "replay-worker",
+                    "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps95", "--ckpt-key", ckpt_key,
+                ]
+                jobs_95.append((f"replay_{rn}_{ckpt_key}_95", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps95.log"))
+            _spawn_wave(jobs_95)
 
     replay_analysis = _analyze_replay_results(plan, replay_recipes)
 
-    # Select 4 recipes for Phase 2 counterfactuals:
-    # Always include bf16, fp8_raw, fp8_no_fast, plus the lowest-KL structural candidate!
-    structural_pool = [r for r in replay_recipes if r not in ("bf16", "fp8_raw", "fp8_no_fast")]
-    if structural_pool:
-        best_structural = min(
-            structural_pool,
-            key=lambda r: (
-                replay_analysis["recipes"][r]["traj1"]["end_to_end_prod"]["summary"]["kl_old_new"]
-                + replay_analysis["recipes"][r]["trajall"]["end_to_end_prod"]["summary"]["kl_old_new"]
-            ),
-        )
-        cf_recipes = ["bf16", "fp8_raw", "fp8_no_fast", best_structural]
+    # Select 4 recipes for Phase 2 counterfactuals (explicit plan list preferred).
+    if plan.get("counterfactual_recipes"):
+        cf_recipes = list(plan["counterfactual_recipes"])
     else:
-        cf_recipes = replay_recipes[:4]
+        structural_pool = [r for r in replay_recipes if r not in ("bf16", "fp8_raw", "bf16_fwd_fp8_bwd")]
+        if structural_pool:
+            best_structural = min(
+                structural_pool,
+                key=lambda r: (
+                    replay_analysis["recipes"][r]["traj1"]["end_to_end_prod"]["summary"]["kl_old_new"]
+                    + replay_analysis["recipes"][r]["trajall"]["end_to_end_prod"]["summary"]["kl_old_new"]
+                ),
+            )
+            cf_recipes = ["bf16", "fp8_raw", "bf16_fwd_fp8_bwd", best_structural]
+        else:
+            cf_recipes = replay_recipes[:4]
 
     _status("phase2_counterfactual_running", {"cf_recipes": cf_recipes})
-    cf_jobs = []
-    for gi, rn in enumerate(cf_recipes):
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible[gi], CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="95")
-        cmd = [py, "-B", "-u", script, "counterfactual-worker", "--plan", str(plan_path), "--recipe", rn]
-        cf_jobs.append((f"cf_{rn}", cmd, env, work_dir / "logs" / f"cf_{rn}.log"))
-    _spawn_wave(cf_jobs)
+    for ckpt_key in ("traj1", "trajall"):
+        cf_jobs = []
+        for gi, rn in enumerate(cf_recipes):
+            env = _child_gpu_env(visible[gi], 95)
+            cmd = [
+                py, "-B", "-u", script, "counterfactual-worker",
+                "--plan", str(plan_path), "--recipe", rn, "--ckpt-key", ckpt_key,
+            ]
+            cf_jobs.append((f"cf_{rn}_{ckpt_key}", cmd, env, work_dir / "logs" / f"cf_{rn}_{ckpt_key}.log"))
+        _spawn_wave(cf_jobs)
 
-    cf_data = {
-        rn: json.loads((work_dir / "counterfactual" / rn / "counterfactual.json").read_bytes())
-        for rn in cf_recipes
-    }
+    cf_data: Dict[str, Any] = {}
+    for rn in cf_recipes:
+        rdir = work_dir / "counterfactual" / rn
+        merged = {
+            "recipe": rn,
+            "steps": int(plan.get("counterfactual_steps", 20)),
+            "checkpoints": {},
+        }
+        for ckpt_key in ("traj1", "trajall"):
+            ck_blob = json.loads((rdir / f"counterfactual_{ckpt_key}.json").read_bytes())
+            merged["checkpoints"][ckpt_key] = ck_blob
+        _atomic_json(rdir / "counterfactual.json", merged)
+        cf_data[rn] = merged
+
+    # Compute exact cross-recipe gradient cosine vs BF16 reference, then remove temp gradient tensors.
+    import torch
+
+    cross_recipe_grad_vs_bf16: Dict[str, Any] = {}
+    if "bf16" in cf_recipes:
+        for ckpt_key in ("traj1", "trajall"):
+            bf16_grad_path = work_dir / "counterfactual" / "bf16" / f"grads_{ckpt_key}.pt"
+            if not bf16_grad_path.is_file():
+                continue
+            ref_grads = torch.load(bf16_grad_path, map_location="cpu", weights_only=True)
+            for rn in cf_recipes:
+                if rn == "bf16":
+                    continue
+                cand_path = work_dir / "counterfactual" / rn / f"grads_{ckpt_key}.pt"
+                if not cand_path.is_file():
+                    continue
+                cand_grads = torch.load(cand_path, map_location="cpu", weights_only=True)
+                cross_recipe_grad_vs_bf16.setdefault(rn, {})[ckpt_key] = compare_grad_dicts(ref_grads, cand_grads)
+                del cand_grads
+            del ref_grads
+    for rn in cf_recipes:
+        for ckpt_key in ("traj1", "trajall"):
+            gp = work_dir / "counterfactual" / rn / f"grads_{ckpt_key}.pt"
+            if gp.exists():
+                gp.unlink()
+
     finished_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     final_result = {
-        "protocol": "accerl_fp8_kl_causal_probe_v1",
+        "protocol": "accerl_fp8_kl_causal_probe_v2",
         "git_commit": plan["git_commit"],
         "finished_at": finished_at,
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
+        "reuse_panels_dir": reuse_dir,
         "panel_summary": panel_summary,
         "replay_recipes": replay_recipes,
         "counterfactual_recipes": cf_recipes,
         "replay_analysis": replay_analysis,
+        "cross_recipe_grad_vs_bf16": cross_recipe_grad_vs_bf16,
         "counterfactual": cf_data,
     }
     _atomic_json(work_dir / "result.json", final_result)
@@ -1634,10 +1907,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_rep.add_argument("--plan", required=True)
     p_rep.add_argument("--recipe", choices=tuple(RECIPES.keys()), required=True)
     p_rep.add_argument("--mps-mode", choices=("mps100", "mps95"), required=True)
+    p_rep.add_argument("--ckpt-key", choices=("traj1", "trajall"), required=True)
 
     p_cf = sub.add_parser("counterfactual-worker")
     p_cf.add_argument("--plan", required=True)
     p_cf.add_argument("--recipe", choices=tuple(RECIPES.keys()), required=True)
+    p_cf.add_argument("--ckpt-key", choices=("traj1", "trajall"), required=True)
 
     p_ts = sub.add_parser("teacher-server")
     p_ts.add_argument("--plan", required=True)

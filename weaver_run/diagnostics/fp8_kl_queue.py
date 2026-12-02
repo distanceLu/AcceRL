@@ -19,14 +19,23 @@ DEFAULT_TRAJALL_CKPT = (
 DEFAULT_MPS_PIPE = "/dev/shm/mps_lcx1_gpu47_pzero2_20261020/pipe"
 
 
-def make_plan(commit: str, runtime: Path, root: Path, sid: str) -> dict:
+DEFAULT_COUNTERFACTUAL_RECIPES = [
+    "bf16",
+    "fp8_raw",
+    "bf16_fwd_fp8_bwd",
+    "fp8_keep_vision_down_proj_no_fast",
+]
+
+
+def make_plan(commit: str, runtime: Path, root: Path, sid: str, *, reuse_panels_dir: str | None = None) -> dict:
     return {
-        "protocol": "accerl_fp8_kl_causal_probe_v1",
+        "protocol": "accerl_fp8_kl_causal_probe_v2",
         "git_commit": commit,
         "repo_root": str(runtime),
         "output": str(root),
         "submission_id": sid,
         "mps_pipe_dir": DEFAULT_MPS_PIPE,
+        "reuse_panels_dir": str(Path(reuse_panels_dir).resolve()) if reuse_panels_dir else None,
         "checkpoints": {
             "traj1": DEFAULT_TRAJ1_CKPT,
             "trajall": DEFAULT_TRAJALL_CKPT,
@@ -38,11 +47,12 @@ def make_plan(commit: str, runtime: Path, root: Path, sid: str) -> dict:
         "horizon_action_steps": 520,
         "seed": 20261202,
         "replay_recipes": list(RECIPES.keys()),
+        "counterfactual_recipes": list(DEFAULT_COUNTERFACTUAL_RECIPES),
         "max_seconds": 7200,
     }
 
 
-def submit(cli, label, status=False):
+def submit(cli, label, status=False, reuse_panels_dir=None):
     label = label or "fp8-kl-causal-20261202-a"
     cli.require(cli.LABEL.fullmatch(label) is not None, "Invalid diagnostic label")
     root = cli.EXPERIMENTS / label
@@ -76,7 +86,7 @@ def submit(cli, label, status=False):
         "Diagnostic directory already exists without a queue receipt; review it before retrying",
     )
     root.mkdir(mode=0o700)
-    plan = make_plan(commit, runtime, root, sid)
+    plan = make_plan(commit, runtime, root, sid, reuse_panels_dir=reuse_panels_dir)
     runner = runtime / "weaver_run/diagnostics/fp8_kl_causal.py"
     argv = [
         "/usr/bin/env",

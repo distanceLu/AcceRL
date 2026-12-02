@@ -86,6 +86,21 @@ def fp8_exclude_prefixes(env=None) -> Tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def fp8_exclude_contains(env=None) -> Tuple[str, ...]:
+    """Return comma-separated substrings; frozen linears matching any stay in BF16."""
+    environ = os.environ if env is None else env
+    raw = environ.get("ACCERL_FP8_EXCLUDE_CONTAINS", "")
+    if not raw or not raw.strip():
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def fp8_bf16_forward_enabled(env=None) -> bool:
+    """When True, keep forward in exact BF16 and run FP8 only for backward dX."""
+    environ = os.environ if env is None else env
+    return environ.get("ACCERL_FP8_BF16_FORWARD") == "1"
+
+
 def _quantize_fp8_rowwise(x_2d: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     amax = x_2d.abs().amax(dim=-1, keepdim=True).to(torch.float32)
     scale = (amax / FP8_MAX).clamp(min=MIN_SCALE)
@@ -263,6 +278,91 @@ class _CustomFrozenFP8LinearFn(torch.autograd.Function):
         return (dx.reshape(*orig_shape[:-1], w_t_fp8.shape[0]),) + (None,) * 8
 
 
+class _BF16FwdFP8BwdLinearFn(torch.autograd.Function):
+    """Exact BF16 forward with Hopper FP8 input-gradient backward (dX = dY @ W).
+
+    Preserves bitwise BF16 forward parity between rollout and trainer while
+    accelerating the frozen-base backward GEMM in FP8 without Dynamo graph breaks.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_bf16: torch.Tensor,
+        w_t_fp8: torch.Tensor,
+        w_t_scale: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        scaling_mode: str,
+        use_fast_accum: bool,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(w_t_fp8, w_t_scale)
+        ctx.scaling_mode = scaling_mode
+        ctx.use_fast_accum = use_fast_accum
+        w = w_bf16 if w_bf16.dtype == x.dtype else w_bf16.to(x.dtype)
+        b = None if bias is None else (bias if bias.dtype == x.dtype else bias.to(x.dtype))
+        return F.linear(x, w, b)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 7
+        w_t_fp8, w_t_scale = ctx.saved_tensors
+        orig_shape = grad_output.shape
+        dy_2d = grad_output.reshape(-1, orig_shape[-1])
+        dx = _fp8_mm(
+            dy_2d,
+            w_t_fp8,
+            w_t_scale,
+            scaling_mode=ctx.scaling_mode,
+            use_fast_accum=ctx.use_fast_accum,
+            out_dtype=grad_output.dtype,
+        )
+        return (dx.reshape(*orig_shape[:-1], w_t_fp8.shape[0]),) + (None,) * 6
+
+
+class _CustomBF16FwdFP8BwdLinearFn(torch.autograd.Function):
+    """Test-only BF16-forward / FP8-backward bridge with custom scaled_mm_fn."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_bf16: torch.Tensor,
+        w_t_fp8: torch.Tensor,
+        w_t_scale: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        scaling_mode: str,
+        use_fast_accum: bool,
+        scaled_mm_fn: Callable,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(w_t_fp8, w_t_scale)
+        ctx.scaling_mode = scaling_mode
+        ctx.use_fast_accum = use_fast_accum
+        ctx.scaled_mm_fn = scaled_mm_fn
+        w = w_bf16 if w_bf16.dtype == x.dtype else w_bf16.to(x.dtype)
+        b = None if bias is None else (bias if bias.dtype == x.dtype else bias.to(x.dtype))
+        return F.linear(x, w, b)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 8
+        w_t_fp8, w_t_scale = ctx.saved_tensors
+        orig_shape = grad_output.shape
+        dy_2d = grad_output.reshape(-1, orig_shape[-1])
+        dx = _fp8_mm(
+            dy_2d,
+            w_t_fp8,
+            w_t_scale,
+            scaling_mode=ctx.scaling_mode,
+            use_fast_accum=ctx.use_fast_accum,
+            out_dtype=grad_output.dtype,
+            scaled_mm_fn=ctx.scaled_mm_fn,
+        )
+        return (dx.reshape(*orig_shape[:-1], w_t_fp8.shape[0]),) + (None,) * 7
+
+
 class FrozenFP8Linear(nn.Module):
     """Drop-in replacement for a frozen ``nn.Linear`` using FP8 Tensor Cores.
 
@@ -278,6 +378,7 @@ class FrozenFP8Linear(nn.Module):
         for_training: bool,
         scaling_mode: str = "rowwise",
         use_fast_accum: bool = False,
+        bf16_forward: bool = False,
         scaled_mm_fn: Optional[Callable] = None,
     ):
         super().__init__()
@@ -294,10 +395,17 @@ class FrozenFP8Linear(nn.Module):
         self.for_training = bool(for_training)
         self.scaling_mode = scaling_mode
         self.use_fast_accum = bool(use_fast_accum)
+        self.bf16_forward = bool(bf16_forward)
         self._scaled_mm_fn = None if scaled_mm_fn is torch._scaled_mm else scaled_mm_fn
 
         with torch.no_grad():
-            self._w_fp8, self._w_scale = quantize_frozen_weight(linear.weight, scaling_mode)
+            if self.bf16_forward:
+                self._w_bf16 = linear.weight.detach().contiguous()
+                self._w_fp8 = None
+                self._w_scale = None
+            else:
+                self._w_bf16 = None
+                self._w_fp8, self._w_scale = quantize_frozen_weight(linear.weight, scaling_mode)
             if self.for_training:
                 w_t = linear.weight.detach().t().contiguous()
                 self._w_t_fp8, self._w_t_scale = quantize_frozen_weight(w_t, scaling_mode)
@@ -310,14 +418,43 @@ class FrozenFP8Linear(nn.Module):
             self.register_parameter("bias", None)
 
     def fp8_weight_bytes(self) -> int:
-        total = self._w_fp8.numel() * self._w_fp8.element_size()
-        total += self._w_scale.numel() * self._w_scale.element_size()
+        total = 0
+        if self._w_bf16 is not None:
+            total += self._w_bf16.numel() * self._w_bf16.element_size()
+        if self._w_fp8 is not None:
+            total += self._w_fp8.numel() * self._w_fp8.element_size()
+            total += self._w_scale.numel() * self._w_scale.element_size()
         if self._w_t_fp8 is not None:
             total += self._w_t_fp8.numel() * self._w_t_fp8.element_size()
             total += self._w_t_scale.numel() * self._w_t_scale.element_size()
         return int(total)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.bf16_forward:
+            if not torch.is_grad_enabled() or not x.requires_grad or self._w_t_fp8 is None:
+                w = self._w_bf16 if self._w_bf16.dtype == x.dtype else self._w_bf16.to(x.dtype)
+                b = None if self.bias is None else (self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype))
+                return F.linear(x, w, b)
+            if self._scaled_mm_fn is None:
+                return _BF16FwdFP8BwdLinearFn.apply(
+                    x,
+                    self._w_bf16,
+                    self._w_t_fp8,
+                    self._w_t_scale,
+                    self.bias,
+                    self.scaling_mode,
+                    self.use_fast_accum,
+                )
+            return _CustomBF16FwdFP8BwdLinearFn.apply(
+                x,
+                self._w_bf16,
+                self._w_t_fp8,
+                self._w_t_scale,
+                self.bias,
+                self.scaling_mode,
+                self.use_fast_accum,
+                self._scaled_mm_fn,
+            )
         if not torch.is_grad_enabled() or not x.requires_grad or self._w_t_fp8 is None:
             orig_shape = x.shape
             x_2d = x.reshape(-1, orig_shape[-1])
@@ -360,7 +497,8 @@ class FrozenFP8Linear(nn.Module):
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
             f"bias={self.bias is not None}, scaling={self.scaling_mode}, "
-            f"fast_accum={self.use_fast_accum}, for_training={self.for_training}"
+            f"fast_accum={self.use_fast_accum}, bf16_forward={self.bf16_forward}, "
+            f"for_training={self.for_training}"
         )
 
 
@@ -391,10 +529,11 @@ def _eligible_frozen_linears(
     min_features: int,
     require_cuda: bool,
     exclude_prefixes: Tuple[str, ...] = (),
+    exclude_contains: Tuple[str, ...] = (),
 ):
     eligible = []
     skipped = 0
-    excluded_by_prefix = 0
+    excluded_by_filter = 0
     for name, module in root.named_modules():
         if type(module) is not nn.Linear:
             continue
@@ -411,12 +550,14 @@ def _eligible_frozen_linears(
         ):
             skipped += 1
             continue
-        if exclude_prefixes and _matches_prefix(name, exclude_prefixes):
-            excluded_by_prefix += 1
+        if (exclude_prefixes and _matches_prefix(name, exclude_prefixes)) or (
+            exclude_contains and any(tok in name for tok in exclude_contains)
+        ):
+            excluded_by_filter += 1
             skipped += 1
             continue
         eligible.append((name, module))
-    return eligible, skipped, excluded_by_prefix
+    return eligible, skipped, excluded_by_filter
 
 
 def _parity_metrics(actual: torch.Tensor, reference: torch.Tensor) -> Tuple[float, float]:
@@ -436,6 +577,7 @@ def _probe_fp8_recipe(
     role: str,
     scaled_mm_fn: Callable,
     candidates=(("rowwise", True), ("rowwise", False), ("tensorwise", True), ("tensorwise", False)),
+    bf16_forward: bool = False,
 ) -> dict:
     """Verify FP8 capability, numerical parity, and CUDA-Graph safety on a real layer."""
     for_training = role == "trainer"
@@ -464,6 +606,7 @@ def _probe_fp8_recipe(
                 for_training=for_training,
                 scaling_mode=scaling_mode,
                 use_fast_accum=use_fast_accum,
+                bf16_forward=bf16_forward,
                 scaled_mm_fn=scaled_mm_fn,
             )
             if for_training:
@@ -584,6 +727,8 @@ def enable_frozen_base_fp8(
     candidates=(("rowwise", True), ("rowwise", False), ("tensorwise", True), ("tensorwise", False)),
     fast_accum: Optional[bool] = None,
     exclude_prefixes: Optional[Tuple[str, ...]] = None,
+    exclude_contains: Optional[Tuple[str, ...]] = None,
+    bf16_forward: Optional[bool] = None,
 ) -> dict:
     """Convert frozen VLA base Linear layers to ``FrozenFP8Linear`` in place.
 
@@ -592,8 +737,8 @@ def enable_frozen_base_fp8(
     model:
         An ``ActorCritic`` instance (or module with ``.vla``).
     role:
-        ``"trainer"`` (keeps forward ``W_fp8`` and backward ``W_t_fp8``) or
-        ``"inference"`` (keeps forward ``W_fp8`` only, saving ~50% base VRAM).
+        ``"trainer"`` (keeps forward ``W_fp8`` or ``W_bf16`` and backward ``W_t_fp8``) or
+        ``"inference"`` (keeps forward ``W_fp8`` only, or stays pure BF16 when ``bf16_forward=True``).
     fast_accum:
         Optional override for ``use_fast_accum``. When ``False``, restricts
         candidate recipes to non-fast accumulation only. Falls back to
@@ -601,22 +746,32 @@ def enable_frozen_base_fp8(
     exclude_prefixes:
         Optional module-name prefixes under ``.vla`` to leave in BF16. Falls
         back to ``ACCERL_FP8_EXCLUDE_PREFIXES`` when omitted.
+    exclude_contains:
+        Optional substrings; matching frozen linears stay in BF16. Falls back to
+        ``ACCERL_FP8_EXCLUDE_CONTAINS`` when omitted.
+    bf16_forward:
+        When True, keep all forward GEMMs in exact BF16 (including inference!) and
+        apply FP8 exclusively to trainer backward input-gradient ``dX`` GEMMs.
     """
     if role not in ("trainer", "inference"):
         raise ValueError(f"role must be 'trainer' or 'inference', got {role!r}")
     active = fp8_base_linear_enabled() if enabled is None else bool(enabled)
     resolved_fast_accum = fp8_fast_accum_enabled() if fast_accum is None else bool(fast_accum)
     resolved_exclude = fp8_exclude_prefixes() if exclude_prefixes is None else tuple(exclude_prefixes)
+    resolved_contains = fp8_exclude_contains() if exclude_contains is None else tuple(exclude_contains)
+    resolved_bf16_fwd = fp8_bf16_forward_enabled() if bf16_forward is None else bool(bf16_forward)
     receipt = {
         "enabled": active,
         "converted": False,
         "role": role,
+        "bf16_forward": resolved_bf16_fwd,
         "scaling_mode": None,
         "use_fast_accum": None,
         "layers_converted": 0,
         "layers_skipped": 0,
         "layers_excluded_by_prefix": 0,
         "exclude_prefixes": list(resolved_exclude),
+        "exclude_contains": list(resolved_contains),
         "bf16_weight_bytes_replaced": 0,
         "fp8_weight_bytes_allocated": 0,
         "net_weight_bytes_delta": 0,
@@ -625,6 +780,9 @@ def enable_frozen_base_fp8(
     if not active:
         receipt["reason"] = "disabled"
         return receipt
+    if resolved_bf16_fwd and role == "inference":
+        receipt["reason"] = "bf16_forward_inference"
+        return receipt
     if FP8_DTYPE is None or not callable(scaled_mm_fn):
         raise RuntimeError("PyTorch float8_e4m3fn / torch._scaled_mm is unavailable in this runtime")
 
@@ -632,16 +790,17 @@ def enable_frozen_base_fp8(
     if vla_root is None:
         raise RuntimeError("Frozen-base FP8 requires an ActorCritic model exposing .vla")
 
-    eligible, skipped, excluded_by_prefix = _eligible_frozen_linears(
+    eligible, skipped, excluded_by_filter = _eligible_frozen_linears(
         vla_root,
         min_features=min_features,
         require_cuda=require_cuda,
         exclude_prefixes=resolved_exclude,
+        exclude_contains=resolved_contains,
     )
     if not eligible:
         raise RuntimeError(
             f"Frozen-base FP8 found no eligible frozen Linear layers under .vla "
-            f"(skipped={skipped}, excluded={excluded_by_prefix}, min_features={min_features}, require_cuda={require_cuda})"
+            f"(skipped={skipped}, excluded={excluded_by_filter}, min_features={min_features}, require_cuda={require_cuda})"
         )
 
     effective_candidates = tuple(candidates)
@@ -652,7 +811,13 @@ def enable_frozen_base_fp8(
 
     before_inventory = _trainable_and_buffer_inventory(model)
     # Run the capability, numerical parity, and CUDA-Graph self-check BEFORE replacing layers.
-    probe = _probe_fp8_recipe(eligible[0][1], role=role, scaled_mm_fn=scaled_mm_fn, candidates=effective_candidates)
+    probe = _probe_fp8_recipe(
+        eligible[0][1],
+        role=role,
+        scaled_mm_fn=scaled_mm_fn,
+        candidates=effective_candidates,
+        bf16_forward=resolved_bf16_fwd,
+    )
 
     for_training = role == "trainer"
     bf16_bytes = 0
@@ -664,6 +829,7 @@ def enable_frozen_base_fp8(
             for_training=for_training,
             scaling_mode=probe["scaling_mode"],
             use_fast_accum=probe["use_fast_accum"],
+            bf16_forward=resolved_bf16_fwd,
             scaled_mm_fn=scaled_mm_fn,
         )
         fp8_bytes += replacement.fp8_weight_bytes()
@@ -682,7 +848,7 @@ def enable_frozen_base_fp8(
         use_fast_accum=probe["use_fast_accum"],
         layers_converted=len(eligible),
         layers_skipped=skipped,
-        layers_excluded_by_prefix=excluded_by_prefix,
+        layers_excluded_by_prefix=excluded_by_filter,
         bf16_weight_bytes_replaced=bf16_bytes,
         fp8_weight_bytes_allocated=fp8_bytes,
         net_weight_bytes_delta=fp8_bytes - bf16_bytes,

@@ -16,6 +16,8 @@ from fp8_base_linear import (
     FrozenFP8Linear,
     enable_frozen_base_fp8,
     fp8_base_linear_enabled,
+    fp8_bf16_forward_enabled,
+    fp8_exclude_contains,
     fp8_exclude_prefixes,
     fp8_fast_accum_enabled,
 )
@@ -240,20 +242,22 @@ class FrozenBaseFP8Tests(unittest.TestCase):
         base = nn.Linear(64, 64, bias=True).to(torch.bfloat16)
         base.weight.requires_grad_(False)
         base.bias.requires_grad_(False)
-        layer = FrozenFP8Linear(
-            base,
-            for_training=True,
-            scaling_mode="rowwise",
-            use_fast_accum=False,
-        )
-        with patch.object(fp8_base_linear, "_SCALED_MM_OVERRIDE", _sim_scaled_mm):
-            layer.compile(backend="aot_eager", fullgraph=True)
-            x = torch.randn(16, 64, dtype=torch.bfloat16, requires_grad=True)
-            y = layer(x)
-            y.sum().backward()
-        self.assertEqual(y.shape, (16, 64))
-        self.assertEqual(x.grad.shape, (16, 64))
-        self.assertTrue(torch.isfinite(x.grad).all())
+        for bf16_fwd in (False, True):
+            layer = FrozenFP8Linear(
+                base,
+                for_training=True,
+                scaling_mode="rowwise",
+                use_fast_accum=False,
+                bf16_forward=bf16_fwd,
+            )
+            with patch.object(fp8_base_linear, "_SCALED_MM_OVERRIDE", _sim_scaled_mm):
+                layer.compile(backend="aot_eager", fullgraph=True)
+                x = torch.randn(16, 64, dtype=torch.bfloat16, requires_grad=True)
+                y = layer(x)
+                y.sum().backward()
+            self.assertEqual(y.shape, (16, 64))
+            self.assertEqual(x.grad.shape, (16, 64))
+            self.assertTrue(torch.isfinite(x.grad).all())
 
     def test_peft_save_pretrained_after_frozen_fp8_swap(self):
         try:
@@ -325,6 +329,58 @@ class FrozenBaseFP8Tests(unittest.TestCase):
         self.assertIsInstance(model.vla.fc1.base_layer, nn.Linear)
         self.assertIsInstance(model.vla.fc2.base_layer, FrozenFP8Linear)
         self.assertFalse(model.vla.fc2.base_layer.use_fast_accum)
+
+    def test_bf16_forward_fp8_backward_and_contains_exclusion(self):
+        self.assertFalse(fp8_bf16_forward_enabled({}))
+        self.assertTrue(fp8_bf16_forward_enabled({"ACCERL_FP8_BF16_FORWARD": "1"}))
+        self.assertEqual(fp8_exclude_contains({"ACCERL_FP8_EXCLUDE_CONTAINS": " down_proj , up_proj "}), ("down_proj", "up_proj"))
+
+        torch.manual_seed(61)
+        ref_model = _ToyActorCritic().to(torch.bfloat16)
+        # Clone weights into test model.
+        tr_model = _ToyActorCritic().to(torch.bfloat16)
+        tr_model.load_state_dict(ref_model.state_dict())
+        inf_model = _ToyActorCritic().to(torch.bfloat16)
+        inf_model.load_state_dict(ref_model.state_dict())
+
+        # Inference role stays pure BF16 (no layer swap).
+        inf_rec = enable_frozen_base_fp8(
+            inf_model, role="inference", enabled=True, min_features=64,
+            require_cuda=False, scaled_mm_fn=_sim_scaled_mm, bf16_forward=True,
+        )
+        self.assertFalse(inf_rec["converted"])
+        self.assertEqual(inf_rec["reason"], "bf16_forward_inference")
+        self.assertIsInstance(inf_model.vla.fc1.base_layer, nn.Linear)
+
+        # Trainer role swaps layers with bf16_forward=True; forward must be bitwise identical to BF16!
+        tr_rec = enable_frozen_base_fp8(
+            tr_model, role="trainer", enabled=True, min_features=64,
+            require_cuda=False, scaled_mm_fn=_sim_scaled_mm, bf16_forward=True,
+        )
+        self.assertTrue(tr_rec["converted"])
+        self.assertTrue(tr_rec["bf16_forward"])
+        self.assertEqual(tr_rec["layers_converted"], 2)
+        self.assertEqual(tr_rec["probe_forward_rel_err"], 0.0)
+
+        x_ref = torch.randn(4, 17, 64, dtype=torch.bfloat16, requires_grad=True)
+        x_tr = x_ref.detach().clone().requires_grad_(True)
+        y_ref = ref_model.vla(x_ref)
+        y_tr = tr_model.vla(x_tr)
+        self.assertTrue(torch.equal(y_ref, y_tr))
+        y_ref.sum().backward()
+        y_tr.sum().backward()
+        cos = F.cosine_similarity(x_ref.grad.float().reshape(1, -1), x_tr.grad.float().reshape(1, -1)).item()
+        self.assertGreater(cos, 0.99)
+
+        # Verify exclude_contains skips matching substring layers.
+        sub_model = _ToyActorCritic().to(torch.bfloat16)
+        sub_rec = enable_frozen_base_fp8(
+            sub_model, role="trainer", enabled=True, min_features=64,
+            require_cuda=False, scaled_mm_fn=_sim_scaled_mm, exclude_contains=("fc2",),
+        )
+        self.assertEqual(sub_rec["layers_converted"], 1)
+        self.assertIsInstance(sub_model.vla.fc1.base_layer, FrozenFP8Linear)
+        self.assertIsInstance(sub_model.vla.fc2.base_layer, nn.Linear)
 
 
 if __name__ == "__main__":
