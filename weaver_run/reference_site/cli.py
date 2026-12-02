@@ -505,13 +505,17 @@ def main():
         p=argparse.ArgumentParser(prog='./run.sh '+sys.argv[1]);p.add_argument('--id',dest='label')
         if sys.argv[1]=='diagnose-fp8-kl':
             p.add_argument('--reuse-panels',dest='reuse_panels_dir')
+            p.add_argument('--reuse-replay',dest='reuse_replay_dir')
         opts=p.parse_args(sys.argv[2:])
         require((os.getuid(),socket.gethostname())==(1004,'h20-xyff52ab-0001') and
                 (HOME/'.owner').read_text()=='WEAVER server catalog v1\n','Unexpected diagnostic server')
         sys.path.insert(0,str(CHECKOUT))
         if sys.argv[1].startswith('diagnose-fp8-kl'):
             from weaver_run.diagnostics.fp8_kl_queue import submit
-            extra_kwargs={'reuse_panels_dir': getattr(opts,'reuse_panels_dir',None)}
+            extra_kwargs={
+                'reuse_panels_dir': getattr(opts,'reuse_panels_dir',None),
+                'reuse_replay_dir': getattr(opts,'reuse_replay_dir',None),
+            }
         elif sys.argv[1].startswith('diagnose-rm'):
             from weaver_run.diagnostics.rm_probe import submit
             extra_kwargs={}

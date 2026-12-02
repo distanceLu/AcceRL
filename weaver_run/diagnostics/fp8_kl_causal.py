@@ -906,6 +906,13 @@ def _analyze_replay_results(plan: Dict[str, Any], recipe_names: Sequence[str]) -
 # ---------------------------------------------------------------------------
 def _run_teacher_server(args: argparse.Namespace) -> None:
     """Persistent 100%-MPS rollout helper synced via trainable weights file."""
+    ipc_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    def _send_ipc(obj: Dict[str, Any]) -> None:
+        ipc_out.write("TEACHER_IPC:" + json.dumps(obj) + "\n")
+        ipc_out.flush()
+
     plan = json.loads(Path(args.plan).read_bytes())
     repo_root = Path(plan["repo_root"])
     work_dir = Path(plan["output"])
@@ -929,7 +936,7 @@ def _run_teacher_server(args: argparse.Namespace) -> None:
     # Warmup capture once before signaling ready.
     _eval_plan_forward(model, samples, plans["b1"], graph=graph, trainer=False, policy_step=policy_step)
 
-    print(json.dumps({"ready": True}), flush=True)
+    _send_ipc({"ready": True})
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -938,7 +945,7 @@ def _run_teacher_server(args: argparse.Namespace) -> None:
         req = json.loads(line)
         op = req.get("op")
         if op == "quit":
-            print(json.dumps({"ok": True}), flush=True)
+            _send_ipc({"ok": True})
             break
         if op == "eval":
             wpath = req.get("weights_path")
@@ -955,7 +962,7 @@ def _run_teacher_server(args: argparse.Namespace) -> None:
             )
             out_npz = Path(req["out_npz"])
             np.savez(out_npz, logits=logits.astype(np.float32), values=vals)
-            print(json.dumps({"ok": True, "seconds": sec}), flush=True)
+            _send_ipc({"ok": True, "seconds": sec})
 
 
 def _compute_panel_gae_targets(model, panel_blob: Dict[str, Any], *, gamma: float = 0.99, gae_lambda: float = 0.95):
@@ -1168,10 +1175,20 @@ def _run_counterfactual_worker(args: argparse.Namespace) -> None:
         text=True,
         env=teacher_env,
     )
-    ready_line = teacher_proc.stdout.readline().strip()
-    if not ready_line or not json.loads(ready_line).get("ready"):
+    def _read_teacher_ipc() -> Dict[str, Any]:
+        for raw in teacher_proc.stdout:
+            line = raw.strip()
+            if line.startswith("TEACHER_IPC:"):
+                return json.loads(line[len("TEACHER_IPC:") :])
+        raise RuntimeError(
+            f"Teacher server exited before IPC reply for {recipe_name}/{ckpt_key} "
+            f"(rc={teacher_proc.poll()}, see {out_dir / f'teacher_{ckpt_key}.stderr.log'})"
+        )
+
+    ready_msg = _read_teacher_ipc()
+    if not ready_msg.get("ready"):
         teacher_proc.terminate()
-        raise RuntimeError(f"Teacher server failed to start for {recipe_name}/{ckpt_key}: {ready_line!r}")
+        raise RuntimeError(f"Teacher server failed to start for {recipe_name}/{ckpt_key}: {ready_msg!r}")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"cf_{recipe_name}_{ckpt_key}_", dir="/dev/shm"))
 
@@ -1188,7 +1205,7 @@ def _run_counterfactual_worker(args: argparse.Namespace) -> None:
             req_payload["version"] = int(version)
         teacher_proc.stdin.write(json.dumps(req_payload) + "\n")
         teacher_proc.stdin.flush()
-        resp = json.loads(teacher_proc.stdout.readline())
+        resp = _read_teacher_ipc()
         if not resp.get("ok"):
             raise RuntimeError(f"Teacher eval failed: {resp}")
         with np.load(out_npz) as data:
@@ -1309,6 +1326,8 @@ def _run_counterfactual_worker(args: argparse.Namespace) -> None:
         ) -> Dict[str, float]:
             opt.zero_grad(set_to_none=True)
             tot_kl, tot_ent, tot_pl, tot_vl = 0.0, 0.0, 0.0, 0.0
+            torch.cuda.synchronize()
+            t_step0 = time.perf_counter()
             for indices, _ in b16_batches:
                 wire_list = [samples[i]["inputs"] for i in indices]
                 batch = model.prepare_inputs_batch(wire_list)
@@ -1366,12 +1385,16 @@ def _run_counterfactual_worker(args: argparse.Namespace) -> None:
             ).item())
             opt.step()
             opt.zero_grad(set_to_none=True)
+            torch.cuda.synchronize()
+            step_seconds = time.perf_counter() - t_step0
             return {
                 "train_policy_loss": tot_pl,
                 "train_value_loss": tot_vl,
                 "train_entropy": tot_ent,
                 "train_kl": tot_kl,
                 "grad_norm": grad_norm,
+                "step_seconds": float(step_seconds),
+                "s_per_b16_micro": float(step_seconds / max(num_micros, 1)),
             }
 
         def _measure_state(curr_roll: np.ndarray, curr_tr: np.ndarray) -> Dict[str, Any]:
@@ -1695,12 +1718,25 @@ def _validate_only(plan_path: Path) -> Dict[str, Any]:
         if "traj1" not in ps or "trajall" not in ps:
             raise ValueError(f"Invalid panel_summary.json in {rpath}")
         reused_panels = str(rpath)
+    reuse_replay_dir = plan.get("reuse_replay_dir")
+    reused_replay = None
+    if reuse_replay_dir:
+        rr = Path(reuse_replay_dir)
+        ra = rr / "replay_analysis.json"
+        if not ra.is_file():
+            raise FileNotFoundError(f"reuse_replay_dir missing replay_analysis.json: {rr}")
+        rad = json.loads(ra.read_bytes())
+        missing = [r for r in replay_recipes if r not in rad.get("recipes", {})]
+        if missing:
+            raise ValueError(f"reuse_replay_dir missing recipes {missing} in {ra}")
+        reused_replay = str(rr)
     return {
         "valid": True,
         "cuda_initialized": bool(torch.cuda.is_initialized()),
         "recipes": replay_recipes,
         "counterfactual_recipes": list(cf_recipes) if cf_recipes is not None else None,
         "reuse_panels_dir": reused_panels,
+        "reuse_replay_dir": reused_replay,
         "checkpoints": {k: v["policy_step"] for k, v in ckpt_meta.items()},
         "metrics_module": fp8_kl_metrics.__name__,
         "fp8_module": fp8_base_linear.__name__,
@@ -1771,34 +1807,41 @@ def _coordinate(plan_path: Path) -> None:
         panel_summary = _merge_captured_panels(plan)
         _status("phase1a_capture_done", {"panel_summary": panel_summary})
 
-    # --- Phase 1B: Factorized paired replay across all recipes (fresh subprocess per ckpt_key & MPS mode) ---
+    # --- Phase 1B: Reuse verified replay_analysis.json or run factorized paired replay ---
     replay_recipes = list(plan.get("replay_recipes", list(RECIPES.keys())))
-    _status("phase1b_replay_running", {"recipes": replay_recipes})
-    for wave_idx in range(0, len(replay_recipes), 4):
-        batch_recipes = replay_recipes[wave_idx : wave_idx + 4]
-        for ckpt_key in ("traj1", "trajall"):
-            # Sub-wave 1: 100% MPS rollout
-            jobs_100 = []
-            for gi, rn in enumerate(batch_recipes):
-                env = _child_gpu_env(visible[gi], 100)
-                cmd = [
-                    py, "-B", "-u", script, "replay-worker",
-                    "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps100", "--ckpt-key", ckpt_key,
-                ]
-                jobs_100.append((f"replay_{rn}_{ckpt_key}_100", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps100.log"))
-            _spawn_wave(jobs_100)
-            # Sub-wave 2: 95% MPS factorized rollout + trainer
-            jobs_95 = []
-            for gi, rn in enumerate(batch_recipes):
-                env = _child_gpu_env(visible[gi], 95)
-                cmd = [
-                    py, "-B", "-u", script, "replay-worker",
-                    "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps95", "--ckpt-key", ckpt_key,
-                ]
-                jobs_95.append((f"replay_{rn}_{ckpt_key}_95", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps95.log"))
-            _spawn_wave(jobs_95)
+    reuse_replay_dir = plan.get("reuse_replay_dir")
+    if reuse_replay_dir:
+        src_ra = Path(reuse_replay_dir) / "replay_analysis.json"
+        replay_analysis = json.loads(src_ra.read_bytes())
+        _atomic_json(work_dir / "replay" / "replay_analysis.json", replay_analysis)
+        _status("phase1b_replay_reused", {"reuse_replay_dir": str(reuse_replay_dir), "recipes": replay_recipes})
+    else:
+        _status("phase1b_replay_running", {"recipes": replay_recipes})
+        for wave_idx in range(0, len(replay_recipes), 4):
+            batch_recipes = replay_recipes[wave_idx : wave_idx + 4]
+            for ckpt_key in ("traj1", "trajall"):
+                # Sub-wave 1: 100% MPS rollout
+                jobs_100 = []
+                for gi, rn in enumerate(batch_recipes):
+                    env = _child_gpu_env(visible[gi], 100)
+                    cmd = [
+                        py, "-B", "-u", script, "replay-worker",
+                        "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps100", "--ckpt-key", ckpt_key,
+                    ]
+                    jobs_100.append((f"replay_{rn}_{ckpt_key}_100", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps100.log"))
+                _spawn_wave(jobs_100)
+                # Sub-wave 2: 95% MPS factorized rollout + trainer
+                jobs_95 = []
+                for gi, rn in enumerate(batch_recipes):
+                    env = _child_gpu_env(visible[gi], 95)
+                    cmd = [
+                        py, "-B", "-u", script, "replay-worker",
+                        "--plan", str(plan_path), "--recipe", rn, "--mps-mode", "mps95", "--ckpt-key", ckpt_key,
+                    ]
+                    jobs_95.append((f"replay_{rn}_{ckpt_key}_95", cmd, env, work_dir / "logs" / f"replay_{rn}_{ckpt_key}_mps95.log"))
+                _spawn_wave(jobs_95)
 
-    replay_analysis = _analyze_replay_results(plan, replay_recipes)
+        replay_analysis = _analyze_replay_results(plan, replay_recipes)
 
     # Select 4 recipes for Phase 2 counterfactuals (explicit plan list preferred).
     if plan.get("counterfactual_recipes"):

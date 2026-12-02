@@ -186,7 +186,12 @@ class FP8KLCausalMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(float(stats[6].item()), 0.0, places=6)
 
         plan = make_plan(
-            "a" * 40, Path("/tmp/rt"), Path("/tmp/out"), "weaver-fp8kl-test", reuse_panels_dir="/tmp/panels"
+            "a" * 40,
+            Path("/tmp/rt"),
+            Path("/tmp/out"),
+            "weaver-fp8kl-test",
+            reuse_panels_dir="/tmp/panels",
+            reuse_replay_dir="/tmp/replay",
         )
         self.assertEqual(plan["panel_chunks"], 64)
         self.assertEqual(plan["replay_recipes"], list(RECIPES.keys()))
@@ -194,6 +199,7 @@ class FP8KLCausalMetricsTests(unittest.TestCase):
         self.assertIn("bf16_fwd_fp8_bwd", plan["counterfactual_recipes"])
         self.assertIn("fp8_keep_vision_down_proj_no_fast", plan["counterfactual_recipes"])
         self.assertTrue(plan["reuse_panels_dir"].endswith("panels"))
+        self.assertTrue(plan["reuse_replay_dir"].endswith("replay"))
 
     def test_compare_grad_dicts_matches_exact_cosine_and_rel_l2(self):
         ref = {

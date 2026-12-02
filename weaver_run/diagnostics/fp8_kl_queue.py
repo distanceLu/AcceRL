@@ -27,7 +27,15 @@ DEFAULT_COUNTERFACTUAL_RECIPES = [
 ]
 
 
-def make_plan(commit: str, runtime: Path, root: Path, sid: str, *, reuse_panels_dir: str | None = None) -> dict:
+def make_plan(
+    commit: str,
+    runtime: Path,
+    root: Path,
+    sid: str,
+    *,
+    reuse_panels_dir: str | None = None,
+    reuse_replay_dir: str | None = None,
+) -> dict:
     return {
         "protocol": "accerl_fp8_kl_causal_probe_v2",
         "git_commit": commit,
@@ -36,6 +44,7 @@ def make_plan(commit: str, runtime: Path, root: Path, sid: str, *, reuse_panels_
         "submission_id": sid,
         "mps_pipe_dir": DEFAULT_MPS_PIPE,
         "reuse_panels_dir": str(Path(reuse_panels_dir).resolve()) if reuse_panels_dir else None,
+        "reuse_replay_dir": str(Path(reuse_replay_dir).resolve()) if reuse_replay_dir else None,
         "checkpoints": {
             "traj1": DEFAULT_TRAJ1_CKPT,
             "trajall": DEFAULT_TRAJALL_CKPT,
@@ -52,7 +61,7 @@ def make_plan(commit: str, runtime: Path, root: Path, sid: str, *, reuse_panels_
     }
 
 
-def submit(cli, label, status=False, reuse_panels_dir=None):
+def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=None):
     label = label or "fp8-kl-causal-20261202-a"
     cli.require(cli.LABEL.fullmatch(label) is not None, "Invalid diagnostic label")
     root = cli.EXPERIMENTS / label
@@ -86,7 +95,14 @@ def submit(cli, label, status=False, reuse_panels_dir=None):
         "Diagnostic directory already exists without a queue receipt; review it before retrying",
     )
     root.mkdir(mode=0o700)
-    plan = make_plan(commit, runtime, root, sid, reuse_panels_dir=reuse_panels_dir)
+    plan = make_plan(
+        commit,
+        runtime,
+        root,
+        sid,
+        reuse_panels_dir=reuse_panels_dir,
+        reuse_replay_dir=reuse_replay_dir,
+    )
     runner = runtime / "weaver_run/diagnostics/fp8_kl_causal.py"
     argv = [
         "/usr/bin/env",
