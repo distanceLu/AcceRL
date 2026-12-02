@@ -64,6 +64,28 @@ def fp8_base_linear_enabled(env=None) -> bool:
     return environ.get("ACCERL_FP8_BASE_LINEAR") == "1"
 
 
+def fp8_fast_accum_enabled(env=None) -> Optional[bool]:
+    """Return optional override from ``ACCERL_FP8_FAST_ACCUM`` (``0``/``1``)."""
+    environ = os.environ if env is None else env
+    raw = environ.get("ACCERL_FP8_FAST_ACCUM")
+    if raw is None or raw == "":
+        return None
+    if raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"ACCERL_FP8_FAST_ACCUM must be '0' or '1', got {raw!r}")
+
+
+def fp8_exclude_prefixes(env=None) -> Tuple[str, ...]:
+    """Return comma-separated module prefixes under ``.vla`` to keep in BF16."""
+    environ = os.environ if env is None else env
+    raw = environ.get("ACCERL_FP8_EXCLUDE_PREFIXES", "")
+    if not raw or not raw.strip():
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def _quantize_fp8_rowwise(x_2d: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     amax = x_2d.abs().amax(dim=-1, keepdim=True).to(torch.float32)
     scale = (amax / FP8_MAX).clamp(min=MIN_SCALE)
@@ -356,9 +378,23 @@ def _unwrap_vla_root(model: nn.Module) -> Optional[nn.Module]:
     return vla
 
 
-def _eligible_frozen_linears(root: nn.Module, *, min_features: int, require_cuda: bool):
+def _matches_prefix(dotted_name: str, prefixes: Tuple[str, ...]) -> bool:
+    for prefix in prefixes:
+        if dotted_name == prefix or dotted_name.startswith(prefix + "."):
+            return True
+    return False
+
+
+def _eligible_frozen_linears(
+    root: nn.Module,
+    *,
+    min_features: int,
+    require_cuda: bool,
+    exclude_prefixes: Tuple[str, ...] = (),
+):
     eligible = []
     skipped = 0
+    excluded_by_prefix = 0
     for name, module in root.named_modules():
         if type(module) is not nn.Linear:
             continue
@@ -375,8 +411,12 @@ def _eligible_frozen_linears(root: nn.Module, *, min_features: int, require_cuda
         ):
             skipped += 1
             continue
+        if exclude_prefixes and _matches_prefix(name, exclude_prefixes):
+            excluded_by_prefix += 1
+            skipped += 1
+            continue
         eligible.append((name, module))
-    return eligible, skipped
+    return eligible, skipped, excluded_by_prefix
 
 
 def _parity_metrics(actual: torch.Tensor, reference: torch.Tensor) -> Tuple[float, float]:
@@ -542,6 +582,8 @@ def enable_frozen_base_fp8(
     require_cuda: bool = True,
     scaled_mm_fn: Callable = torch._scaled_mm,
     candidates=(("rowwise", True), ("rowwise", False), ("tensorwise", True), ("tensorwise", False)),
+    fast_accum: Optional[bool] = None,
+    exclude_prefixes: Optional[Tuple[str, ...]] = None,
 ) -> dict:
     """Convert frozen VLA base Linear layers to ``FrozenFP8Linear`` in place.
 
@@ -552,10 +594,19 @@ def enable_frozen_base_fp8(
     role:
         ``"trainer"`` (keeps forward ``W_fp8`` and backward ``W_t_fp8``) or
         ``"inference"`` (keeps forward ``W_fp8`` only, saving ~50% base VRAM).
+    fast_accum:
+        Optional override for ``use_fast_accum``. When ``False``, restricts
+        candidate recipes to non-fast accumulation only. Falls back to
+        ``ACCERL_FP8_FAST_ACCUM`` when omitted.
+    exclude_prefixes:
+        Optional module-name prefixes under ``.vla`` to leave in BF16. Falls
+        back to ``ACCERL_FP8_EXCLUDE_PREFIXES`` when omitted.
     """
     if role not in ("trainer", "inference"):
         raise ValueError(f"role must be 'trainer' or 'inference', got {role!r}")
     active = fp8_base_linear_enabled() if enabled is None else bool(enabled)
+    resolved_fast_accum = fp8_fast_accum_enabled() if fast_accum is None else bool(fast_accum)
+    resolved_exclude = fp8_exclude_prefixes() if exclude_prefixes is None else tuple(exclude_prefixes)
     receipt = {
         "enabled": active,
         "converted": False,
@@ -564,6 +615,8 @@ def enable_frozen_base_fp8(
         "use_fast_accum": None,
         "layers_converted": 0,
         "layers_skipped": 0,
+        "layers_excluded_by_prefix": 0,
+        "exclude_prefixes": list(resolved_exclude),
         "bf16_weight_bytes_replaced": 0,
         "fp8_weight_bytes_allocated": 0,
         "net_weight_bytes_delta": 0,
@@ -579,18 +632,27 @@ def enable_frozen_base_fp8(
     if vla_root is None:
         raise RuntimeError("Frozen-base FP8 requires an ActorCritic model exposing .vla")
 
-    eligible, skipped = _eligible_frozen_linears(
-        vla_root, min_features=min_features, require_cuda=require_cuda
+    eligible, skipped, excluded_by_prefix = _eligible_frozen_linears(
+        vla_root,
+        min_features=min_features,
+        require_cuda=require_cuda,
+        exclude_prefixes=resolved_exclude,
     )
     if not eligible:
         raise RuntimeError(
             f"Frozen-base FP8 found no eligible frozen Linear layers under .vla "
-            f"(skipped={skipped}, min_features={min_features}, require_cuda={require_cuda})"
+            f"(skipped={skipped}, excluded={excluded_by_prefix}, min_features={min_features}, require_cuda={require_cuda})"
         )
+
+    effective_candidates = tuple(candidates)
+    if resolved_fast_accum is False:
+        effective_candidates = tuple(c for c in effective_candidates if not c[1])
+        if not effective_candidates:
+            raise ValueError("fast_accum=False left no eligible FP8 candidate recipes")
 
     before_inventory = _trainable_and_buffer_inventory(model)
     # Run the capability, numerical parity, and CUDA-Graph self-check BEFORE replacing layers.
-    probe = _probe_fp8_recipe(eligible[0][1], role=role, scaled_mm_fn=scaled_mm_fn, candidates=candidates)
+    probe = _probe_fp8_recipe(eligible[0][1], role=role, scaled_mm_fn=scaled_mm_fn, candidates=effective_candidates)
 
     for_training = role == "trainer"
     bf16_bytes = 0
@@ -620,6 +682,7 @@ def enable_frozen_base_fp8(
         use_fast_accum=probe["use_fast_accum"],
         layers_converted=len(eligible),
         layers_skipped=skipped,
+        layers_excluded_by_prefix=excluded_by_prefix,
         bf16_weight_bytes_replaced=bf16_bytes,
         fp8_weight_bytes_allocated=fp8_bytes,
         net_weight_bytes_delta=fp8_bytes - bf16_bytes,

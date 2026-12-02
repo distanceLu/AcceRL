@@ -16,6 +16,8 @@ from fp8_base_linear import (
     FrozenFP8Linear,
     enable_frozen_base_fp8,
     fp8_base_linear_enabled,
+    fp8_exclude_prefixes,
+    fp8_fast_accum_enabled,
 )
 from training_topology import _selected_weights
 
@@ -290,6 +292,39 @@ class FrozenBaseFP8Tests(unittest.TestCase):
             names = {p.name for p in Path(tmp).iterdir()}
             self.assertIn("adapter_config.json", names)
             self.assertTrue(any(n.startswith("adapter_model.") for n in names))
+
+    def test_fast_accum_override_and_prefix_exclusion(self):
+        self.assertIsNone(fp8_fast_accum_enabled({}))
+        self.assertIs(fp8_fast_accum_enabled({"ACCERL_FP8_FAST_ACCUM": "0"}), False)
+        self.assertIs(fp8_fast_accum_enabled({"ACCERL_FP8_FAST_ACCUM": "1"}), True)
+        with self.assertRaises(ValueError):
+            fp8_fast_accum_enabled({"ACCERL_FP8_FAST_ACCUM": "maybe"})
+        self.assertEqual(fp8_exclude_prefixes({}), ())
+        self.assertEqual(
+            fp8_exclude_prefixes({"ACCERL_FP8_EXCLUDE_PREFIXES": " vision_backbone , projector , "}),
+            ("vision_backbone", "projector"),
+        )
+
+        torch.manual_seed(53)
+        model = _ToyActorCritic().to(torch.bfloat16)
+        receipt = enable_frozen_base_fp8(
+            model,
+            role="trainer",
+            enabled=True,
+            min_features=64,
+            require_cuda=False,
+            scaled_mm_fn=_sim_scaled_mm,
+            fast_accum=False,
+            exclude_prefixes=("fc1",),
+        )
+        self.assertTrue(receipt["converted"])
+        self.assertFalse(receipt["use_fast_accum"])
+        self.assertEqual(receipt["layers_converted"], 1)
+        self.assertEqual(receipt["layers_excluded_by_prefix"], 1)
+        self.assertEqual(receipt["exclude_prefixes"], ["fc1"])
+        self.assertIsInstance(model.vla.fc1.base_layer, nn.Linear)
+        self.assertIsInstance(model.vla.fc2.base_layer, FrozenFP8Linear)
+        self.assertFalse(model.vla.fc2.base_layer.use_fast_accum)
 
 
 if __name__ == "__main__":

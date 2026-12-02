@@ -501,13 +501,15 @@ def main():
         from visualization import serve
         serve(opts.root or EXPERIMENTS/label,opts.port)
         return
-    if len(sys.argv)>1 and sys.argv[1] in ('diagnose','diagnose-status','diagnose-rm','diagnose-rm-status'):
+    if len(sys.argv)>1 and sys.argv[1] in ('diagnose','diagnose-status','diagnose-rm','diagnose-rm-status','diagnose-fp8-kl','diagnose-fp8-kl-status'):
         p=argparse.ArgumentParser(prog='./run.sh '+sys.argv[1]);p.add_argument('--id',dest='label')
         opts=p.parse_args(sys.argv[2:])
         require((os.getuid(),socket.gethostname())==(1004,'h20-xyff52ab-0001') and
                 (HOME/'.owner').read_text()=='WEAVER server catalog v1\n','Unexpected diagnostic server')
         sys.path.insert(0,str(CHECKOUT))
-        if sys.argv[1].startswith('diagnose-rm'):
+        if sys.argv[1].startswith('diagnose-fp8-kl'):
+            from weaver_run.diagnostics.fp8_kl_queue import submit
+        elif sys.argv[1].startswith('diagnose-rm'):
             from weaver_run.diagnostics.rm_probe import submit
         else:
             from weaver_run.diagnostics.queue_panel import submit
