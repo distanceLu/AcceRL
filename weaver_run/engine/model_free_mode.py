@@ -37,7 +37,8 @@ def configure_training_mode(args):
     return True
 
 
-def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None, benchmark=None, real_env_step_budget=None):
+def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None, benchmark=None, real_env_step_budget=None,
+                           train_task_id=None):
     source = getattr(args, 'pipeline_config', None)
     if not getattr(args, 'model_free', False):
         return PipelineBudgetConfig.from_json(source)
@@ -55,6 +56,14 @@ def pipeline_configuration(args, *, real_workers=None, all_spatial_tasks=None, b
     spec = benchmark_spec(benchmark)
     if all_spatial_tasks is None:
         all_spatial_tasks = os.environ.get('ACCERL_ALL_SPATIAL_TASKS') == '1'
+        if train_task_id is None and 'ACCERL_TRAIN_TASK_ID' in os.environ:
+            train_task_id = int(os.environ['ACCERL_TRAIN_TASK_ID'])
+    if values.get('train_task_id') is not None and values['train_task_id'] != train_task_id:
+        raise ValueError('Training task differs between pipeline and launch')
+    if train_task_id is not None:
+        if benchmark != 'libero_10' or not all_spatial_tasks:
+            raise ValueError('Selecting a training task requires the full LIBERO-10 suite')
+        values['train_task_id'] = train_task_id
     if real_env_step_budget is None and os.environ.get('ACCERL_REAL_ENV_STEP_BUDGET'):
         real_env_step_budget = int(os.environ['ACCERL_REAL_ENV_STEP_BUDGET'])
     if all_spatial_tasks:

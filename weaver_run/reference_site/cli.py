@@ -96,7 +96,7 @@ def handoff_verified():
                 "前序训练或 P0 回放队列记录不匹配")
 
 
-def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
+def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None):
     from launch import reference_default_eval_workers
     require(profile=="restore", "This branch manages the original training profile")
     if eval_workers_per_gpu is None:
@@ -111,7 +111,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
     spec = benchmark_spec(benchmark)
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
     if model_free:
         selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -122,7 +122,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         template=json.loads((checkout/"weaver_run/recipe/world_backend_config.json").read_bytes())
         config=expand(template,dict(settings(),weaver=str(checkout/"weaver_run/vendor/weaver")))
         json_write(stage/"git-world.json",config)
-    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget)
+    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget)
     json_write(stage/'git-pipeline.json',pipeline)
     json_write(stage/'visualization_config.json',json.loads((checkout/'weaver_run/recipe/visualization.json').read_bytes()))
     mps=(PARENT/"mps.json").read_bytes()
@@ -203,6 +203,8 @@ def check_record(record):
                 'Validated initial weights differs from the job')
         require(validation.get('real_env_step_budget') == record.get('real_env_step_budget'),
                 'Validated environment step budget differs from the job')
+        require(validation.get('train_task_id') == record.get('train_task_id'),
+                'Validated training task differs from the job')
         require(validation.get('trainer_compile','auto') == record.get('trainer_compile','auto'),
                 'Validated trainer compile mode differs from the job')
         require(validation.get('trainer_mps_percent', 100) == record.get('trainer_mps_percent', 100),
@@ -267,6 +269,8 @@ def summary(record, job):
             result['initial_weights'] = record['initial_weights']
         if record.get('evaluation_modes', 'greedy,stochastic') != 'greedy,stochastic':
             result['evaluation_modes'] = record['evaluation_modes']
+        if record.get('train_task_id') is not None:
+            result['train_task_id'] = record['train_task_id']
         if record.get('real_env_step_budget') is not None:
             result['real_env_step_budget'] = record['real_env_step_budget']
         if 'trainer_compile' in record:
@@ -294,11 +298,11 @@ def save_submission(root, item):
         json_write(path,receipt)
 
 
-def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
+def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None):
     from launch import rollout_options, real_sampling_options, mode_options, fixed_validation_options, batch_autotune_options, trajectory_jit_options
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
     if model_free:
         selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -307,7 +311,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     selected['fixed_validation_config']=fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
     # 旧实验记录没有采样开关，沿用原来的 chunk 抽样。
     defaults = dict(model_free=False, batch_autotune=False, trajectory_jit=False, trainer_mps_percent=100,
-                    num_eval_workers=3, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, fp8_base_linear=False, real_episodes_per_minute=0.0, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None)
+                    num_eval_workers=3, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, fp8_base_linear=False, real_episodes_per_minute=0.0, benchmark='libero_spatial', real_env_step_budget=None, train_task_id=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None)
     def same_mode(record):
         if source_commit is not None and record.get("git_commit") != source_commit:
             return False
@@ -326,6 +330,8 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         if eval_workers_per_gpu is not None and record.get('eval_workers_per_gpu', 1) != eval_workers_per_gpu:
             return False
         if record.get('evaluation_modes', 'greedy,stochastic') != evaluation_modes:
+            return False
+        if record.get('train_task_id') != train_task_id:
             return False
         if record.get('real_env_step_budget') != real_env_step_budget:
             return False
@@ -361,6 +367,11 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         require(CHECKOUT==(HOME/"code").resolve(), "Start new runs from the maintained WEAVER/code checkout.")
         branch_head = published(CHECKOUT) if source_commit else revision(CHECKOUT)
         pin_worktree(CHECKOUT, RUNTIME, source_revision(CHECKOUT, branch_head, source_commit))
+        if train_task_id is not None:
+            wrapper = RUNTIME / 'weaver_run/reference_site/queue_wrapper/queue_entry.py'
+            help_text = cpu([PYTHON, str(wrapper), '--help'], cwd=RUNTIME)
+            require(re.search(r'^\s*--train-task-id(?:\s|$)', help_text, re.MULTILINE),
+                    'Selected Git revision does not support --train-task-id')
         with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".staging-") as staging:
             staged=Path(staging)/"output"
             staged.mkdir(mode=0o700)
@@ -397,13 +408,13 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     return summary(r,item)
 
 
-def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None):
+def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None):
     with tempfile.TemporaryDirectory(prefix=".cpu-check-",dir=EXPERIMENTS) as d:
         temp=Path(d)
         root=temp/"output"
         root.mkdir()
         r=make_spec(profile,"validation-"+profile,root,root,checkout=CHECKOUT,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu)
+                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu)
         check_record(r)
         # Production agent.py is pinned to its live root. Exercise the same
         # QueueStore.create used by the create API in a private workerless DB.
@@ -523,7 +534,7 @@ def main():
     opts=p.parse_args()
     rollout = rollout_options(opts.model_free, opts.real_workers, opts.no_micro_cache_trim,
                               opts.rollout_inventory_gate, real_episodes_per_minute=opts.real_episodes_per_minute, trainer_mps_percent=opts.trainer_mps_percent, all_spatial_tasks=opts.all_spatial_tasks, trainer_compile=opts.trainer_compile, compile_action_inference=opts.compile_action_inference, fp8_base_linear=opts.fp8_base_linear,
-                              benchmark=opts.benchmark, real_env_step_budget=opts.real_env_step_budget,
+                              benchmark=opts.benchmark, train_task_id=opts.train_task_id, real_env_step_budget=opts.real_env_step_budget,
                               pretrained_policy=opts.pretrained_policy, policy_train_start_step=opts.policy_train_start_step,
                               max_policy_updates=opts.max_policy_updates, initial_weights=opts.initial_weights,
                               trajectory_jit=opts.trajectory_jit,

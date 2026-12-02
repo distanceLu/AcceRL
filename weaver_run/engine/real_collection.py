@@ -67,6 +67,8 @@ class RealCollectionCoordinator:
             raise ValueError('Explicit initial-state allocation requires simulator pool metadata')
         if pool.get('count') != self.pipeline_config.initial_state_count:
             raise ValueError('Loaded initial-state pool count differs from the experiment configuration')
+        if self.pipeline_config.train_task_id is not None and pool.get('task_suite') != 'libero_10':
+            raise ValueError('Selected-task training requires the original LIBERO-10 registry')
         for name, minimum in (('max_action_steps', 1), ('reset_steps', 0)):
             if type(pool.get(name)) is not int or pool[name] < minimum:
                 raise ValueError('Initial-state pool has invalid ' + name)
@@ -105,6 +107,7 @@ class RealCollectionCoordinator:
                 max_env_steps=self.pipeline_config.real_env_step_budget,
                 checkpoint_path=checkpoint, state_asset_sha256=pool['sha256'],
                 action_horizons_by_state=state_horizons,
+                train_task_id=self.pipeline_config.train_task_id,
                 wal_compact_interval_seconds=15.0)
             self.initial_state_pool = copied_pool
         return self.initial_state_scheduler

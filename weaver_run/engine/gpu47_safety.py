@@ -260,6 +260,9 @@ def audit_final_weights(data, state, *, torch_module=None, persist=True):
                     or config.get('world_trainable') is not False or config.get('reward_provider') != 'environment'
                     or 'online_world' in metadata or 'frozen_world' in metadata):
                 raise ValueError('Model-free final checkpoint must contain only its environment-only Policy identity')
+            if state.get('train_task_id') is not None:
+                from model_free_completion import audit_checkpoint_training_task
+                result['train_task_scope'] = audit_checkpoint_training_task(metadata['initial_state_queue'], state)
             if 'model_free_success_target' in state or 'model_free_success' in metadata:
                 from model_free_success import validate_model_free_success
                 snapshot = validate_model_free_success(metadata.get('model_free_success'))

@@ -218,7 +218,7 @@ def check_cost_scheduler_state(state, source, root):
         expected = effective_pipeline(True,real_workers=state.get('real_workers',4),
                                       all_spatial_tasks=state.get('all_spatial_tasks',False),
                                       benchmark=state.get('benchmark','libero_spatial'),
-                                      real_env_step_budget=state.get('real_env_step_budget'))
+                                      train_task_id=state.get('train_task_id'), real_env_step_budget=state.get('real_env_step_budget'))
         if (state.get('cost_scheduler') is not None or state.get('pipeline_config') != expected
                 or state.get('pipeline_config_path') != str(root / 'formal_v3/pipeline_config.json')):
             raise ValueError('Model-free runner real rollout pipeline or cost scheduler differs from the request')
@@ -259,7 +259,7 @@ def measurement_stop_due(receipt, now_monotonic, synchronized_epochs, seconds):
     return start is not None and now_monotonic - start >= seconds
 
 
-def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
+def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     if not source.is_absolute() or not root.is_absolute():
         raise ValueError('Source and experiment root must be absolute paths')
     if source.resolve() != source or root.resolve() != root:
@@ -269,7 +269,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
     from engine.libero_benchmark import benchmark_spec, policy_asset_config
     from launch import batch_autotune_options, trajectory_jit_options, real_sampling_options, rollout_options, settings
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
     real_sampling_options(trajectory_jit, real_sampling)
@@ -293,7 +293,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
         sys.path.insert(0,str(source.parent))
         from launch import effective_pipeline, mode_options
         mode_options(True,num_eval_workers)
-        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget):
+        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget):
             raise ValueError('Frozen model-free pipeline differs from source')
         backend = {'backend':'model_free','world_trainable':False,'reward_provider':'environment'}
         admission = {'skipped':True,'reason':'model_free_has_no_world_assets'}
@@ -326,7 +326,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             'gpu_access_performed': False,'real_sampling':real_sampling,'trajectory_jit':trajectory_jit,'batch_autotune':batch_autotune,'model_free':model_free,'num_eval_workers':num_eval_workers}
 
 
-def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
+def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     env = {k: v for k, v in environ.items()
            if not k.startswith(('ACCERL_', 'ACCE_', 'WEAVER_', 'NSYS_',
                                 'CUDA_INJECTION', 'NVTX_INJECTION'))}
@@ -355,6 +355,8 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
         env['ACCERL_MAX_POLICY_UPDATES'] = str(max_policy_updates)
     if initial_weights is not None:
         env['ACCERL_INITIAL_WEIGHTS'] = initial_weights
+    if train_task_id is not None:
+        env['ACCERL_TRAIN_TASK_ID'] = str(train_task_id)
     if real_env_step_budget is not None:
         env['ACCERL_REAL_ENV_STEP_BUDGET'] = str(real_env_step_budget)
     env['ACCERL_REAL_SAMPLING'] = real_sampling
@@ -376,7 +378,7 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
     return env
 
 
-def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None):
+def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
     if model_free is not None:
         if state.get('all_spatial_tasks', False) != all_spatial_tasks:
             raise ValueError('Runner LIBERO task scope differs from queue request')
@@ -392,6 +394,8 @@ def check_state(state, source, root, run_id=None, supervisor=None, *, model_free
             raise ValueError('Runner initial weights differs from queue request')
         if state.get('real_env_step_budget') != real_env_step_budget:
             raise ValueError('Runner environment step budget differs from queue request')
+        if state.get('train_task_id') != train_task_id:
+            raise ValueError('Runner selected training task differs from queue request')
         if state.get('trainer_compile','auto') != trainer_compile:
             raise ValueError('Runner trainer compile mode differs from queue request')
         if state.get('trainer_mps_percent', 100) != trainer_mps_percent:
@@ -891,6 +895,10 @@ def acceptance(state, report, exit_code, remaining, stop_flag):
             supervisor = state.get('automatic_completion') or {}
             if supervisor.get('stop_reason') != verified['stop_reason']:
                 raise RuntimeError('automatic reason differs from completion event')
+            if 'train_task_scope' in verified and (
+                    supervisor.get('train_task_scope') != verified['train_task_scope']
+                    or state.get('checkpoint_cpu_audit', {}).get('train_task_scope') != verified['train_task_scope']):
+                raise RuntimeError('Selected task differs between completion and saved checkpoint ledger')
             if 'model_free_success' in verified:
                 snapshot = verified['model_free_success']
                 audit = state.get('checkpoint_cpu_audit') or {}
@@ -979,7 +987,7 @@ def runner_command(args):
                                 all_spatial_tasks=getattr(args,'all_spatial_tasks',False), trainer_compile=getattr(args,'trainer_compile','auto'),
                                 fp8_base_linear=getattr(args,'fp8_base_linear',False),
                                 benchmark=getattr(args,'benchmark','libero_spatial'),
-                                real_env_step_budget=getattr(args,'real_env_step_budget',None),
+                                train_task_id=getattr(args,'train_task_id',None), real_env_step_budget=getattr(args,'real_env_step_budget',None),
                                 pretrained_policy=getattr(args,'pretrained_policy','default'),
                                 policy_train_start_step=getattr(args,'policy_train_start_step',0),
                                 max_policy_updates=getattr(args,'max_policy_updates',None),
@@ -1006,7 +1014,7 @@ def mode_kwargs(args):
                              compile_action_inference=getattr(args,'compile_action_inference',False),
                              fp8_base_linear=getattr(args,'fp8_base_linear',False),
                              benchmark=getattr(args,'benchmark','libero_spatial'),
-                             real_env_step_budget=getattr(args,'real_env_step_budget',None),
+                             train_task_id=getattr(args,'train_task_id',None), real_env_step_budget=getattr(args,'real_env_step_budget',None),
                              pretrained_policy=getattr(args,'pretrained_policy','default'),
                              policy_train_start_step=getattr(args,'policy_train_start_step',0),
                              max_policy_updates=getattr(args,'max_policy_updates',None),

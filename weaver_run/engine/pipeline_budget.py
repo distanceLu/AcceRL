@@ -74,6 +74,7 @@ class PipelineBudgetConfig:
     seed_reserve_per_bucket: int = 0
     model_free: bool = False
     real_training_action_horizons_by_task: tuple[int, ...] | None = None
+    train_task_id: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.model_free) is not bool:
@@ -104,6 +105,11 @@ class PipelineBudgetConfig:
             if not self.initial_state_enabled:
                 raise ValueError("real_training_action_horizon requires initial_state_enabled")
         horizons = self.real_training_action_horizons_by_task
+        if self.train_task_id is not None and (
+                type(self.train_task_id) is not int or not 0 <= self.train_task_id < 10
+                or not self.model_free or not self.initial_state_enabled or self.initial_state_count != 500
+                or horizons is None):
+            raise ValueError('A selected training task requires the full model-free ten-task state registry')
         if horizons is not None:
             from libero_benchmark import MAX_BENCHMARK_ACTION_HORIZON
             if not (self.model_free and self.initial_state_enabled and self.initial_state_count == 500):
@@ -141,6 +147,8 @@ class PipelineBudgetConfig:
 
     def to_dict(self) -> dict:
         result = asdict(self)
+        if self.train_task_id is None:
+            result.pop('train_task_id')
         if self.real_training_action_horizons_by_task is not None:
             result['real_training_action_horizons_by_task'] = list(self.real_training_action_horizons_by_task)
         else:

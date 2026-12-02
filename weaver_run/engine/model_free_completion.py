@@ -11,6 +11,31 @@ def rollout_target_config():
     return {'window_size': WINDOW_SIZE, 'window_successes': TARGET_SUCCESSES}
 
 
+def audit_checkpoint_training_task(initial_queue, state):
+    """Reconstruct selected-task episode evidence from the actual weights' embedded journal."""
+    from initial_state_env import spatial_pool_digest
+    from initial_state_scheduler import InitialStateScheduler
+    from model_free_control import collection_budget
+
+    pool = initial_queue['pool']
+    if (initial_queue.get('enabled') is not True or pool.get('count') != 500
+            or pool.get('task_suite') != 'libero_10'
+            or pool['sha256'] != spatial_pool_digest(pool['task_names'], pool['task_pools'], 'libero_10')):
+        raise ValueError('Checkpoint must retain the full LIBERO-10 state registry')
+    config = state['pipeline_config']
+    journal = InitialStateScheduler.from_snapshot(initial_queue['scheduler'], state_count=500,
+        train_task_id=state['train_task_id'], seed=config['initial_state_seed'],
+        max_env_steps=config['real_env_step_budget'], state_asset_sha256=pool['sha256'])
+    status = journal.status()
+    scope = collection_budget({'initial_states': status})['train_task_scope']
+    receipt = state.get('automatic_completion')
+    if (status['recovery_required_tokens'] or status['episodes_cancelled']
+            or scope['completed_episodes'] != scope['assigned_episodes']
+            or (receipt is not None and scope != receipt.get('train_task_scope'))):
+        raise ValueError('Checkpoint training task ledger differs from the completed run')
+    return scope
+
+
 def validate_automatic_completion(details, state, stop_flag=None):
     def require(condition, message):
         if not condition:
@@ -36,6 +61,26 @@ def validate_automatic_completion(details, state, stop_flag=None):
             and budget['consumed_env_steps']+budget['available_env_steps'] == budget['max_env_steps'],
             'budget does not match frozen capacity')
     receipt = {'stop_reason': reason}
+    task = state.get('train_task_id')
+    scope = budget.get('train_task_scope')
+    if task is not None or scope is not None or state.get('pipeline_config', {}).get('train_task_id') is not None:
+        require(type(task) is int and 0 <= task < 10 and state.get('benchmark') == 'libero_10'
+                and state.get('all_spatial_tasks') is True and state['pipeline_config'].get('train_task_id') == task
+                and isinstance(scope, dict) and type(scope.get('task_id')) is int and scope['task_id'] == task
+                and scope.get('registered_states') == 500, 'selected training task or full suite differs')
+        counts = scope.get('completed_state_counts')
+        assigned = scope.get('assigned_state_counts')
+        expected_ids = {str(i) for i in range(50*task, 50*(task+1))}
+        digest = scope.get('pool_sha256')
+        require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest)
+                and isinstance(counts, dict) and set(counts) == expected_ids and all(natural(n) for n in counts.values())
+                and isinstance(assigned, dict) and all(natural(n) for n in assigned.values()) and counts == assigned
+                and natural(scope.get('completed_episodes')) and natural(scope.get('assigned_episodes'))
+                and natural(scope.get('action_steps')) and natural(scope.get('settling_steps'))
+                and scope['action_steps'] + scope['settling_steps'] == budget['consumed_env_steps']
+                and scope['completed_episodes'] == scope.get('assigned_episodes') == sum(counts.values()) > 0,
+                'completed episode counts do not match selected task and eligible global IDs')
+        receipt['train_task_scope'] = scope
     if ('model_free_success_target' in state or 'model_free_success' in details
             or reason == ROLLOUT_TARGET_REASON):
         from model_free_success import validate_model_free_success

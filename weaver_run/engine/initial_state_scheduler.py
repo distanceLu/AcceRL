@@ -78,6 +78,7 @@ class InitialStateScheduler:
                  max_env_steps: int = 11000, checkpoint_path: str | Path | None = None,
                  state_asset_sha256: str | None = None, *, snapshot: dict | None = None,
                  action_horizons_by_state: list[int] | None = None,
+                 train_task_id: int | None = None,
                  wal_compact_interval_seconds: float = 0.0):
         _integer("state_count", state_count, 1)
         _integer("seed", seed)
@@ -93,6 +94,12 @@ class InitialStateScheduler:
                 raise ValueError("state_asset_sha256 must be a lowercase SHA256 hex digest")
         self.config = dict(state_count=state_count, seed=seed, max_env_steps=max_env_steps,
                            state_asset_sha256=state_asset_sha256)
+        self._eligible = range(state_count)
+        if train_task_id is not None:
+            if type(train_task_id) is not int or not 0 <= train_task_id < 10 or state_count != 500:
+                raise ValueError('A selected training task requires its original 500-state suite')
+            self.config['train_task_id'] = train_task_id
+            self._eligible = range(train_task_id * 50, (train_task_id + 1) * 50)
         if action_horizons_by_state is not None:
             if (len(action_horizons_by_state) != state_count or
                     any(type(h) is not int or h < 1 for h in action_horizons_by_state)):
@@ -106,7 +113,7 @@ class InitialStateScheduler:
         self._rng = random.Random(seed)
         env_seed_material = hashlib.sha256(f"initial-state-env-seed:{seed}".encode()).digest()
         self._env_rng = random.Random(int.from_bytes(env_seed_material, "big"))
-        self._permutation = list(range(state_count))
+        self._permutation = list(self._eligible)
         self._rng.shuffle(self._permutation)
         self._cycle = 0
         self._cursor = 0
@@ -186,13 +193,13 @@ class InitialStateScheduler:
             raise CheckpointMismatchError("initial-state pool or scheduler config differs from journal")
         try:
             permutation = state["permutation"]
-            if (not isinstance(permutation, list) or len(permutation) != self.config["state_count"]
+            if (not isinstance(permutation, list) or len(permutation) != len(self._eligible)
                     or any(type(value) is not int for value in permutation)
-                    or sorted(permutation) != list(range(self.config["state_count"]))):
+                    or sorted(permutation) != list(self._eligible)):
                 raise ValueError("invalid permutation")
             cycle = _integer("cycle", state["cycle"])
             cursor = _integer("cursor", state["cursor"])
-            if cursor > self.config["state_count"]:
+            if cursor > len(self._eligible):
                 raise ValueError("cursor beyond permutation")
             allocations = state["allocations"]
             if not isinstance(allocations, list):
@@ -203,13 +210,13 @@ class InitialStateScheduler:
                 expected_token = f"initial-state:{ordinal:012d}"
                 if lease["token"] != expected_token or lease["allocation_id"] != ordinal:
                     raise ValueError("allocation sequence is not contiguous")
-                if lease["cycle"] != (ordinal - 1) // self.config["state_count"]:
+                if lease["cycle"] != (ordinal - 1) // len(self._eligible):
                     raise ValueError("allocation cycle mismatch")
-                if lease["index"] != (ordinal - 1) % self.config["state_count"]:
+                if lease["index"] != (ordinal - 1) % len(self._eligible):
                     raise ValueError("allocation permutation index mismatch")
                 allocated[lease["token"]] = deepcopy(lease)
-            expected_cycle = (len(allocated) - 1) // self.config["state_count"] if allocated else 0
-            expected_cursor = (len(allocated) - 1) % self.config["state_count"] + 1 if allocated else 0
+            expected_cycle = (len(allocated) - 1) // len(self._eligible) if allocated else 0
+            expected_cursor = (len(allocated) - 1) % len(self._eligible) + 1 if allocated else 0
             if (cycle, cursor) != (expected_cycle, expected_cursor):
                 raise ValueError("journal cursor disagrees with allocation ledger")
             by_cycle: dict[int, list[int]] = {}
@@ -239,6 +246,7 @@ class InitialStateScheduler:
             for token, result in terminal.items():
                 if result.get("token") != token or result.get("status") not in ("completed", "cancelled"):
                     raise ValueError("invalid terminal result")
+                self._check_terminal_task(allocated[token], result)
                 self._validate_consumption(allocated[token], result["action_steps"], result["reset_steps"],
                                            allow_unknown=result["status"] == "cancelled")
                 expected_charge = (allocated[token]["reserved_env_steps"] if result["action_steps"] is None
@@ -301,23 +309,23 @@ class InitialStateScheduler:
                     expected_token = f"initial-state:{ordinal:012d}"
                     if token != expected_token or lease["allocation_id"] != ordinal:
                         raise ValueError("WAL allocation sequence is not contiguous")
-                    if lease["cycle"] != (ordinal - 1) // self.config["state_count"]:
+                    if lease["cycle"] != (ordinal - 1) // len(self._eligible):
                         raise ValueError("WAL allocation cycle mismatch")
-                    if lease["index"] != (ordinal - 1) % self.config["state_count"]:
+                    if lease["index"] != (ordinal - 1) % len(self._eligible):
                         raise ValueError("WAL allocation permutation index mismatch")
                     if lease["worker_id"] in inflight_workers:
                         raise ValueError("WAL worker owns multiple in-flight leases")
                     permutation = record.get("permutation")
                     if permutation is not None:
                         if (not isinstance(permutation, list)
-                                or len(permutation) != self.config["state_count"]
+                                or len(permutation) != len(self._eligible)
                                 or any(type(v) is not int for v in permutation)
-                                or sorted(permutation) != list(range(self.config["state_count"]))):
+                                or sorted(permutation) != list(self._eligible)):
                             raise ValueError("invalid WAL permutation")
                         self._permutation = list(permutation)
                     cycle = _integer("cycle", record["cycle"])
                     cursor = _integer("cursor", record["cursor"])
-                    if cursor > self.config["state_count"]:
+                    if cursor > len(self._eligible):
                         raise ValueError("WAL cursor beyond permutation")
                     if record.get("rng_state") is not None:
                         self._rng.setstate(_tuple_tree(record["rng_state"]))
@@ -341,6 +349,7 @@ class InitialStateScheduler:
                     if result.get("status") not in ("completed", "cancelled"):
                         raise ValueError("invalid WAL terminal status")
                     lease = self._allocations[token]
+                    self._check_terminal_task(lease, result)
                     self._validate_consumption(lease, result["action_steps"], result["reset_steps"],
                                                allow_unknown=result["status"] == "cancelled")
                     expected_charge = (lease["reserved_env_steps"] if result["action_steps"] is None
@@ -355,8 +364,8 @@ class InitialStateScheduler:
                     self._events.append(deepcopy(record["event"]))
                 else:
                     raise ValueError(f"unknown WAL op: {op!r}")
-            expected_cycle = (len(self._allocations) - 1) // self.config["state_count"] if self._allocations else 0
-            expected_cursor = (len(self._allocations) - 1) % self.config["state_count"] + 1 if self._allocations else 0
+            expected_cycle = (len(self._allocations) - 1) // len(self._eligible) if self._allocations else 0
+            expected_cursor = (len(self._allocations) - 1) % len(self._eligible) + 1 if self._allocations else 0
             if (self._cycle, self._cursor) != (expected_cycle, expected_cursor):
                 raise ValueError("WAL cursor disagrees with allocation ledger")
             by_cycle: dict[int, list[int]] = {}
@@ -374,8 +383,8 @@ class InitialStateScheduler:
         if not isinstance(lease, dict):
             raise ValueError("lease must be an object")
         state_id = _integer("initial_state_id", lease["initial_state_id"])
-        if state_id >= self.config["state_count"]:
-            raise ValueError("initial_state_id outside state pool")
+        if state_id not in self._eligible:
+            raise ValueError("initial_state_id outside eligible state pool")
         _integer("max_action_steps", lease["max_action_steps"], 1)
         horizons = self.config.get('action_horizons_by_state')
         if horizons is not None and lease['max_action_steps'] > horizons[state_id]:
@@ -400,6 +409,20 @@ class InitialStateScheduler:
         if action_steps > lease["max_action_steps"] or reset_steps > lease["reset_steps"]:
             raise BudgetExceededError("reported simulator steps exceed their episode reservation")
 
+    def _check_terminal_task(self, lease, result):
+        if 'train_task_id' not in self.config:
+            return
+        state_id = lease['initial_state_id']
+        if type(result.get('initial_state_id')) is not int or result['initial_state_id'] != state_id:
+            raise ValueError('Terminal state differs from selected-task lease')
+        if result['status'] == 'completed':
+            task, local = divmod(state_id, 50)
+            metadata = result['metadata']
+            if (not isinstance(metadata, dict) or metadata.get('task_suite') != 'libero_10'
+                    or type(metadata.get('task_id')) is not int or metadata['task_id'] != task
+                    or type(metadata.get('task_initial_state_id')) is not int or metadata['task_initial_state_id'] != local):
+                raise ValueError('Completed episode differs from selected LIBERO-10 task or initial state')
+
     def acquire(self, worker_id: str, max_action_steps: int = 220,
                 reset_steps: int = 10) -> dict | None:
         if not isinstance(worker_id, str) or not worker_id:
@@ -421,11 +444,11 @@ class InitialStateScheduler:
             self._last_block_reason = ("inflight_reservations" if self._inflight
                                        else "insufficient_budget_for_reset_and_one_action")
             return None
-        new_cycle = self._cursor == self.config["state_count"]
+        new_cycle = self._cursor == len(self._eligible)
         if new_cycle:
             self._cycle += 1
             self._cursor = 0
-            self._permutation = list(range(self.config["state_count"]))
+            self._permutation = list(self._eligible)
             self._rng.shuffle(self._permutation)
         state_id = self._permutation[self._cursor]
         horizons = self.config.get('action_horizons_by_state')
@@ -516,6 +539,7 @@ class InitialStateScheduler:
                       charge_mode="conservative_reservation" if action_steps is None else "exact_consumption",
                       initial_state_id=lease["initial_state_id"], worker_id=lease["worker_id"],
                       cycle=lease["cycle"], index=lease["index"], finalized_at_ns=time.time_ns())
+        self._check_terminal_task(lease, result)
         del self._inflight[token]
         self._terminal[token] = result
         self._reserved_env_steps -= lease["reserved_env_steps"]
@@ -546,7 +570,7 @@ class InitialStateScheduler:
         completed_counts = self._completed_counts
         assigned_ids = {k for k, v in assigned_counts.items() if v > 0}
         completed_ids = {k for k, v in completed_counts.items() if v > 0}
-        all_ids = set(range(self.config["state_count"]))
+        all_ids = set(self._eligible)
         return dict(
             **self.config, cycle=self._cycle, cursor=self._cursor,
             episodes_assigned=len(self._allocations), episodes_completed=self._completed_count,
