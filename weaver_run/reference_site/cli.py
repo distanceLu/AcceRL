@@ -489,6 +489,22 @@ def main():
                                     real_workers=opts.real_workers, normal_only=opts.normal_only,
                                     no_micro_cache_trim=opts.no_micro_cache_trim),indent=2))
         return
+    if sys.argv[1:2] == ['rlinf-task0']:
+        parser = argparse.ArgumentParser(prog='./run.sh rlinf-task0')
+        parser.add_argument('--id', dest='label', required=True)
+        parser.add_argument('--check-only', action='store_true')
+        opts = parser.parse_args(sys.argv[2:])
+        require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
+                (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
+        sys.path.insert(0, str(CHECKOUT))
+        from weaver_run.reference_site.rlinf_task0_queue import submit
+        from weaver_run.reference_site.rlinf_task0_run import RLINF_COMMIT
+        with (EXPERIMENTS / '.launch.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = submit(sys.modules[__name__], opts.label, rlinf_commit=RLINF_COMMIT,
+                            check_only=opts.check_only)
+        print(json.dumps(result, indent=2))
+        return
     if len(sys.argv)>1 and sys.argv[1]=='legacy-baseline':
         sys.path.insert(0,str(CHECKOUT))
         from weaver_run.reference_site.legacy_baseline import main as legacy_main

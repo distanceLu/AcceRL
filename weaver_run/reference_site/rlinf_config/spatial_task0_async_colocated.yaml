@@ -1,0 +1,50 @@
+defaults:
+  - spatial_async_common
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config
+
+cluster:
+  component_placement:
+    env,rollout,actor: 0-3
+
+runner:
+  logger:
+    experiment_name: spatial_task0_async_colocated
+  max_steps: 112
+  save_interval: 112
+
+env:
+  train:
+    task_id_filter: [0]
+    specific_reset_id: null
+    total_num_envs: 16
+    num_steps_wait: 10
+    reset_gripper_open: true
+    max_episode_steps: 150
+    max_steps_per_rollout_epoch: 152
+  eval:
+    task_id_filter: [0]
+    specific_reset_id: null
+    total_num_envs: 16
+    num_steps_wait: 10
+    reset_gripper_open: true
+    max_episode_steps: 220
+    # Four waves cover the largest per-rank pool (13 trials / 4 slots).
+    max_steps_per_rollout_epoch: 896
+
+rollout:
+  model: ${actor.model}
+  sampling_params:
+    temperature_eval: 0.0
+
+actor:
+  micro_batch_size: 2
+  # 16 envs * (152 rollout steps / 8 actions per chunk).
+  global_batch_size: 304
+  model:
+    lora_path: ${oc.env:RLINF_SPATIAL_LORA_DIR}
+  optim:
+    critic_warmup_steps: 1
