@@ -31,9 +31,11 @@ def main():
         assert Path(ctrl_world.config.__file__).resolve()==ROOT/"weaver_run/vendor/ctrl/ctrl_world/config.py"
     os.environ["CUDA_VISIBLE_DEVICES"]=before
     work=Path(os.environ["ACCERL_EXPERIMENT_ROOT"])
-    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec, policy_asset_config
+    from libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec, policy_recipe
     benchmark_name = args.benchmark
     spec = benchmark_spec(benchmark_name)
+    pretrained_policy = os.environ.get('ACCERL_PRETRAINED_POLICY', 'default')
+    recipe = policy_recipe(benchmark_name, pretrained_policy)
     host = settings()
     expected=expand(json.loads((RECIPE/"parsed-args.json").read_bytes()),
                     dict(host,ids=os.environ["ACCERL_ALLOCATED_GPU_IDS"],checkpoints=str(work/"checkpoints"),
@@ -70,17 +72,21 @@ def main():
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:
-        if benchmark_name == DEFAULT_BENCHMARK:
+        if recipe['uses_legacy_spatial_default']:
             expected['exp_name']=f'OpenVLA_ModelFree_Real{workers}_Imag0_Eval{count}_Budget1M_Manual_gpu47_fresh'
         else:
-            asset_key, _ = policy_asset_config(benchmark_name, os.environ.get('ACCERL_PRETRAINED_POLICY', 'default'))
+            exp_name = (
+                f'OpenVLA_ModelFree_{benchmark_name}_{pretrained_policy}_Real{workers}_Imag0_Eval{count}_Manual_gpu47_fresh'
+                if benchmark_name == DEFAULT_BENCHMARK else
+                f'OpenVLA_ModelFree_{benchmark_name}_Real{workers}_Imag0_Eval{count}_Manual_gpu47_fresh'
+            )
             expected.update(
                 benchmark=benchmark_name,
-                num_images_in_input=spec['default_num_images_in_input'],
-                pretrained_checkpoint=host[asset_key],
-                checkpoint2=None,
+                num_images_in_input=recipe['num_images_in_input'],
+                pretrained_checkpoint=host[recipe['asset_key']],
+                checkpoint2=None if not recipe['uses_distilled_checkpoint2'] else expected.get('checkpoint2'),
                 replay_capacity=spec['default_replay_capacity'],
-                exp_name=f'OpenVLA_ModelFree_{benchmark_name}_Real{workers}_Imag0_Eval{count}_Manual_gpu47_fresh',
+                exp_name=exp_name,
             )
         if os.environ.get('ACCERL_POLICY_TRAIN_START_STEP'):
             expected['policy_train_start_step'] = int(os.environ['ACCERL_POLICY_TRAIN_START_STEP'])

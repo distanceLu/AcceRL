@@ -24,10 +24,12 @@ from engine.libero_benchmark import (
     DEFAULT_BENCHMARK,
     SITE_LIBERO10_POLICY,
     SITE_LIBERO10_TRAJALL_POLICY,
+    SITE_LIBERO_SPATIAL_TRAJ1_POLICY,
     SUPPORTED_BENCHMARKS,
     SUPPORTED_PRETRAINED_POLICIES,
     benchmark_spec,
     policy_asset_config,
+    policy_recipe,
 )
 from engine.real_episode_sampling import REAL_BLOCK_SAMPLING, REAL_SAMPLING
 from git_version import BRANCH, published
@@ -68,6 +70,7 @@ def settings():
     host=socket.gethostname()==REFERENCE_SERVER and not os.getenv("WEAVER_ASSETS")
     assets=Path(os.getenv("WEAVER_ASSETS",ROOT/"assets")).expanduser().absolute()
     defaults={"policy":SITE_POLICY if host else assets/"openvla",
+              "policy_libero_spatial_traj1":SITE_LIBERO_SPATIAL_TRAJ1_POLICY if host else assets/"openvla_libero_spatial_traj1",
               "policy_libero_10":SITE_LIBERO10_POLICY if host else assets/"openvla_libero_10",
               "policy_libero_10_trajall":SITE_LIBERO10_TRAJALL_POLICY if host else assets/"openvla_libero_10_trajall",
               "distilled":SITE_POLICY.parent/"20251225_113851_distill_checkpoint_latest.pt" if host else assets/"policy_distilled.pt",
@@ -75,7 +78,7 @@ def settings():
               "image":SITE_ENCODERS/"image" if host else assets/"image_encoder",
               "task":SITE_ENCODERS/"task" if host else assets/"task_encoder",
               "native":NATIVE_DIR/"bin/python" if socket.gethostname()==REFERENCE_SERVER else ROOT/".venv-native/bin/python"}
-    variables={"policy":"WEAVER_POLICY","policy_libero_10":"WEAVER_LIBERO10_POLICY","policy_libero_10_trajall":"WEAVER_LIBERO10_TRAJALL_POLICY","distilled":"WEAVER_DISTILLED","bundle":"WEAVER_BUNDLE",
+    variables={"policy":"WEAVER_POLICY","policy_libero_spatial_traj1":"WEAVER_LIBERO_SPATIAL_TRAJ1_POLICY","policy_libero_10":"WEAVER_LIBERO10_POLICY","policy_libero_10_trajall":"WEAVER_LIBERO10_TRAJALL_POLICY","distilled":"WEAVER_DISTILLED","bundle":"WEAVER_BUNDLE",
                "image":"WEAVER_IMAGE_ENCODER","task":"WEAVER_TASK_ENCODER","native":"WEAVER_NATIVE_PYTHON"}
     # Keep the venv interpreter entry rather than resolving its symlink to the base Python.
     return {k:str(Path(os.getenv(variables[k],v)).expanduser().absolute()) for k,v in defaults.items()}
@@ -202,6 +205,7 @@ def training_arguments(values, *, model_free=False, num_eval_workers=None, templ
     batch_autotune_options(model_free, num_eval_workers, batch_autotune)
     validation = fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
     spec = benchmark_spec(benchmark)
+    recipe = policy_recipe(benchmark, pretrained_policy)
     argv = expand(read(RECIPE/'argv.json') if template is None else template, values)
     changes = {}
     if model_free or num_eval_workers is not None:
@@ -210,24 +214,25 @@ def training_arguments(values, *, model_free=False, num_eval_workers=None, templ
         changes.update({'--num-eval-workers':str(count), '--eval-inference-replicas':replicas})
     if model_free:
         exp_name = (f'OpenVLA_ModelFree_Real{real_workers}_Imag0_Eval{options["num_eval_workers"]}_Budget1M_Manual_gpu47_fresh'
-                    if benchmark == DEFAULT_BENCHMARK else
-                    f'OpenVLA_ModelFree_{benchmark}_Real{real_workers}_Imag0_Eval{options["num_eval_workers"]}_Manual_gpu47_fresh')
+                    if recipe['uses_legacy_spatial_default'] else
+                    (f'OpenVLA_ModelFree_{benchmark}_{pretrained_policy}_Real{real_workers}_Imag0_Eval{options["num_eval_workers"]}_Manual_gpu47_fresh'
+                     if benchmark == DEFAULT_BENCHMARK else
+                     f'OpenVLA_ModelFree_{benchmark}_Real{real_workers}_Imag0_Eval{options["num_eval_workers"]}_Manual_gpu47_fresh'))
         changes.update({'--num-rollout-workers':str(real_workers), '--num-ctrl-inference-actors':'0',
                         '--num-reward-inference-actors':'0', '--ctrl-eval-interval':'0',
                         '--exp-name':exp_name})
-        if benchmark != DEFAULT_BENCHMARK:
-            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
+        if not recipe['uses_legacy_spatial_default']:
             changes.update({
                 '--benchmark': benchmark,
-                '--num-images-in-input': str(spec['default_num_images_in_input']),
-                '--pretrained-checkpoint': values[asset_key],
+                '--num-images-in-input': str(recipe['num_images_in_input']),
+                '--pretrained-checkpoint': values[recipe['asset_key']],
                 '--replay-capacity': str(spec['default_replay_capacity']),
             })
         if policy_train_start_step > 0:
             changes['--policy-train-start-step'] = str(policy_train_start_step)
     remove = (set(changes)
               | ({'--world-backend-config'} if model_free else set())
-              | ({'--checkpoint2'} if (model_free and not spec['uses_distilled_checkpoint2']) else set()))
+              | ({'--checkpoint2'} if (model_free and not recipe['uses_distilled_checkpoint2']) else set()))
     result=[]
     index=0
     while index < len(argv):
@@ -276,7 +281,7 @@ def add_rollout_arguments(parser):
     parser.add_argument('--benchmark', choices=SUPPORTED_BENCHMARKS, default=DEFAULT_BENCHMARK,
                         help='LIBERO benchmark suite for model-free training (default: libero_spatial).')
     parser.add_argument('--pretrained-policy', choices=SUPPORTED_PRETRAINED_POLICIES, default='default',
-                        help='Base SFT policy variant for the selected LIBERO benchmark (trajall requires libero_10).')
+                        help='Base SFT policy variant for the selected LIBERO benchmark (traj1 requires libero_spatial; trajall requires libero_10).')
     parser.add_argument('--policy-train-start-step', type=int, default=0,
                         help='Warm up value/critic heads before updating the actor for N optimizer steps.')
     parser.add_argument('--max-policy-updates', type=int, default=None,
@@ -316,8 +321,12 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
-    require(pretrained_policy == 'default' or (model_free and benchmark == 'libero_10'),
-            '--pretrained-policy trajall requires --model-free and --benchmark libero_10')
+    if pretrained_policy == 'traj1':
+        require(model_free and benchmark == 'libero_spatial',
+                '--pretrained-policy traj1 requires --model-free and --benchmark libero_spatial')
+    elif pretrained_policy == 'trajall':
+        require(model_free and benchmark == 'libero_10',
+                '--pretrained-policy trajall requires --model-free and --benchmark libero_10')
     require(type(policy_train_start_step) is int and policy_train_start_step >= 0
             and (policy_train_start_step == 0 or model_free),
             '--policy-train-start-step requires a nonnegative integer and --model-free')
@@ -539,9 +548,13 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
-    spec = benchmark_spec(benchmark)
-    asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
-    required=(asset_key,) if (model_free and benchmark != DEFAULT_BENCHMARK) else (('policy','distilled') if model_free else tuple(k for k in host.keys() if k not in ('policy_libero_10', 'policy_libero_10_trajall')))
+    recipe = policy_recipe(benchmark, pretrained_policy)
+    optional_policy_keys = ('policy_libero_spatial_traj1', 'policy_libero_10', 'policy_libero_10_trajall')
+    required=(
+        (recipe['asset_key'],) if (model_free and not recipe['uses_legacy_spatial_default'])
+        else (('policy','distilled') if model_free
+              else tuple(k for k in host.keys() if k not in optional_policy_keys))
+    )
     missing=[k+"="+host[k] for k in required if not Path(host[k]).exists()]
     require(not missing,"Missing local resources: "+", ".join(missing)+". See .weaver.env.example.")
     if not model_free:
@@ -628,14 +641,15 @@ def check(work, cmd, env, host):
     benchmark = safe.get("ACCERL_BENCHMARK", DEFAULT_BENCHMARK)
     for name,h in ({} if model_free else read(RECIPE/"bundle-checksums.json")).items():
         require(checksum(Path(host["bundle"])/name)==h,"native3200 bundle mismatch: "+name)
-    if benchmark == DEFAULT_BENCHMARK:
+    pretrained_policy = safe.get("ACCERL_PRETRAINED_POLICY", "default")
+    recipe = policy_recipe(benchmark, pretrained_policy)
+    if recipe['uses_legacy_spatial_default']:
         for name,h in read(RECIPE/"policy-checksums.json").items():
             p=Path(host["distilled"]) if name=="@distilled" else Path(host["policy"])/name
             require(checksum(p)==h,"Initial policy asset mismatch: "+name)
     else:
-        asset_key, checksum_name = policy_asset_config(benchmark, safe.get("ACCERL_PRETRAINED_POLICY", "default"))
-        policy_root = Path(host[asset_key])
-        checksums_path = RECIPE / checksum_name
+        policy_root = Path(host[recipe['asset_key']])
+        checksums_path = RECIPE / recipe['checksum_file']
         if checksums_path.is_file():
             for name, h in read(checksums_path).items():
                 require(checksum(policy_root / name) == h, f"Initial {benchmark} policy asset mismatch: " + name)

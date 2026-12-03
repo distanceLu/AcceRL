@@ -270,11 +270,12 @@ def report(data, state):
         real_workers = state.get('real_workers', 4)
         benchmark_name = state.get('benchmark', 'libero_spatial')
         budget_steps = state.get('pipeline_config', {}).get('real_env_step_budget', 1000000)
-        from libero_benchmark import benchmark_spec
+        from libero_benchmark import benchmark_spec, policy_recipe
         spec = benchmark_spec(benchmark_name)
+        recipe = policy_recipe(benchmark_name, state.get('pretrained_policy', 'default'))
         eval_h = spec['benchmark_action_horizon']
         train_h = spec['single_task_training_horizon']
-        img_desc = '单图像' if spec['default_num_images_in_input'] == 1 else '双图像'
+        img_desc = '单图像' if recipe['num_images_in_input'] == 1 else '双图像'
         lines[0]='# GPU4–7 Model-free Policy 训练记录'
         lines[3:7]=[f'Real{real_workers} / Imag0，Policy 四卡 ZeRO2 micro8/GAS18/global576；没有 World/Reward 模型。',
                     '每25次Policy更新保存weights；Policy100、Value100预热，使用真实环境奖励和当前Value GAE。',
@@ -483,14 +484,14 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
         state['policy_batch_schedule'].update(autotune=True,candidates_micro_GAS=[[8,18],[16,9],[24,6]],
             critic_refresh_candidates=[2,4,8],window_updates=6)
     if trajectory_jit:
+        from libero_benchmark import policy_recipe
+        recipe = policy_recipe(benchmark, pretrained_policy)
         if initial_weights is not None:
-            from libero_benchmark import policy_asset_config
             from trajectory_jit_initial import verify_initial_weights
-            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
             state['initial_policy'] = verify_initial_weights(
-                safe.MASTER, benchmark=benchmark, pretrained_checkpoint=settings()[asset_key]
+                safe.MASTER, benchmark=benchmark, pretrained_checkpoint=settings()[recipe['asset_key']]
             )
-        elif spec['uses_spatial_reference_initial_policy']:
+        elif recipe['uses_spatial_reference_initial_policy']:
             from trajectory_jit_initial import verify_reference_policy
             state['initial_policy'] = verify_reference_policy(safe.MASTER)
         state['policy_batch_schedule'].update(ordinary_micro_GAS=[16,9], candidates_micro_GAS=[[16,9]],

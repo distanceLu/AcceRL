@@ -266,7 +266,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
         raise ValueError('Source/root paths must be canonical and not symlinks')
     evidence = verify_git(source, git_commit)
     sys.path.insert(0,str(source.parent))
-    from engine.libero_benchmark import benchmark_spec, policy_asset_config
+    from engine.libero_benchmark import policy_recipe
     from launch import batch_autotune_options, trajectory_jit_options, real_sampling_options, rollout_options, settings
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
                               real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
@@ -274,11 +274,11 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
     trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
     real_sampling_options(trajectory_jit, real_sampling)
     if trajectory_jit:
+        recipe = policy_recipe(benchmark, pretrained_policy)
         if initial_weights is not None:
             from engine.trajectory_jit_initial import verify_initial_weights
-            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
-            verify_initial_weights(root, benchmark=benchmark, pretrained_checkpoint=settings()[asset_key])
-        elif benchmark_spec(benchmark)['uses_spatial_reference_initial_policy']:
+            verify_initial_weights(root, benchmark=benchmark, pretrained_checkpoint=settings()[recipe['asset_key']])
+        elif recipe['uses_spatial_reference_initial_policy']:
             from engine.trajectory_jit_initial import verify_reference_policy
             verify_reference_policy(root)
     scheduler = None if model_free else validate_cost_scheduler_admission(source)

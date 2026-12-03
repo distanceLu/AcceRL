@@ -1,0 +1,20 @@
+{
+  "added_tokens.json": "ab43123267b190cb7990bc9f2ae4ad32dcb7ed029fb0fccb1b4e062c6f54a2a1",
+  "config.json": "50b4e1506e1fdcd223c2197ff5feead8b8a02303e4b1e11f05ad894c599322da",
+  "configuration_prismatic.py": "68cc5ae34f1b46af3168d8d479cb81bb776965653453fd904aa8eefb6c8f9f68",
+  "dataset_statistics.json": "fc9802bf35bc8a99c1421cbedeac2f36baf25731da9d0c652fe9ef9aa76d6137",
+  "generation_config.json": "67fbe17b12e8beb5be98eb911483971cc78589e51a37ac0cce9cd499d06a8bf1",
+  "model-00001-of-00004.safetensors": "a721018b65ca02a119176e584bfc6746f5e304685ca0aa9f876ff53dd8d43bc7",
+  "model-00002-of-00004.safetensors": "45e6499e761b210444a0011d47d12f03d6c844b0e46da7be7a555d1519e4a50b",
+  "model-00003-of-00004.safetensors": "d2bec15517f27dc68bc4f8ec6c2777ce632a5712479198c0f582ad33cce51f33",
+  "model-00004-of-00004.safetensors": "5e5b8b0bafb205e2bb8ebf596212f1815a6da889b5494683682e1616f3435692",
+  "model.safetensors.index.json": "ca8b53fed8133ee2afcd2fc483de8febf7f5bb0f6bcb09f91189772e59e8f659",
+  "modeling_prismatic.py": "538c9ab87b470aa0c4266a28c387c3803c3f358fa189e905c3ee41ed6e8726a6",
+  "preprocessor_config.json": "bd024783fb785cbdfe35b710b621c5e8678d4c157a9ba625675e67d40d1757da",
+  "processing_prismatic.py": "06563586bbc73d36501a14a231a3174904ede830d33174d0c625ece8e931ef1e",
+  "processor_config.json": "167e026d8121f6cb0bf5c18310b97ba8139152f970822bb3824213bd37dc7a76",
+  "special_tokens_map.json": "cb90ee5cf5793aa444039af9795b00db59d3fef8942e7eca9cf1990bab370d61",
+  "tokenizer.json": "8f5e2869e1807b8bb3c7717a294539c37e9de5d728ad60e31ef57e83cc5ea527",
+  "tokenizer.model": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347",
+  "tokenizer_config.json": "f5f1d3ed015ebb71cf11686ff00bc8e0c25957bbf3952f95312cecc9b168fbea"
+}

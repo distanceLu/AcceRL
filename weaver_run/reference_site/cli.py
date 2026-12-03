@@ -106,7 +106,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
     commit=revision(checkout)
     source=checkout/"weaver_run/engine"
     wrapper=checkout/"weaver_run/reference_site/queue_wrapper/queue_entry.py"
-    from engine.libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec, policy_asset_config
+    from engine.libero_benchmark import DEFAULT_BENCHMARK, benchmark_spec, policy_recipe
     from launch import rollout_options, rollout_arguments, real_sampling_options, real_sampling_arguments, expand, settings, mode_options, effective_pipeline, fixed_validation_options, fixed_validation_arguments, batch_autotune_options, trajectory_jit_options
     spec = benchmark_spec(benchmark)
     selected=mode_options(model_free,num_eval_workers)
@@ -164,15 +164,15 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         record.update(stop_policy="real_rollout_success_or_budget_or_explicit_stop_or_fault",
                       model_free_success_target=dict(window_size=WINDOW_SIZE, window_successes=TARGET_SUCCESSES))
     if trajectory_jit:
+        recipe = policy_recipe(benchmark, pretrained_policy)
         if initial_weights is not None:
             from engine.trajectory_jit_initial import describe_initial_weights
-            asset_key, _ = policy_asset_config(benchmark, pretrained_policy)
             record['initial_policy'] = describe_initial_weights(
                 initial_weights,
                 benchmark=benchmark,
-                pretrained_checkpoint=settings()[asset_key],
+                pretrained_checkpoint=settings()[recipe['asset_key']],
             )
-        elif spec['uses_spatial_reference_initial_policy']:
+        elif recipe['uses_spatial_reference_initial_policy']:
             from engine.trajectory_jit_initial import reference_policy
             record['initial_policy'] = reference_policy(EXPERIMENTS)
     json_write(stage/"experiment.json",record)

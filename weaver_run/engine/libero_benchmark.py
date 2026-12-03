@@ -5,7 +5,8 @@ from pathlib import Path
 
 DEFAULT_BENCHMARK = 'libero_spatial'
 SUPPORTED_BENCHMARKS = ('libero_spatial', 'libero_10')
-SUPPORTED_PRETRAINED_POLICIES = ('default', 'trajall')
+SUPPORTED_PRETRAINED_POLICIES = ('default', 'traj1', 'trajall')
+SITE_LIBERO_SPATIAL_TRAJ1_POLICY = Path('/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero-spatial-traj1')
 SITE_LIBERO10_POLICY = Path('/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero10-traj1')
 SITE_LIBERO10_TRAJALL_POLICY = Path('/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero10-trajall')
 
@@ -60,6 +61,10 @@ def policy_asset_config(benchmark: str = DEFAULT_BENCHMARK, pretrained_policy: s
         raise ValueError(
             f'Unsupported pretrained policy: {pretrained_policy!r} (expected one of {SUPPORTED_PRETRAINED_POLICIES})'
         )
+    if pretrained_policy == 'traj1':
+        if benchmark != 'libero_spatial':
+            raise ValueError('Pretrained policy traj1 requires --benchmark libero_spatial')
+        return 'policy_libero_spatial_traj1', 'libero_spatial-traj1-policy-checksums.json'
     if pretrained_policy == 'trajall':
         if benchmark != 'libero_10':
             raise ValueError('Pretrained policy trajall requires --benchmark libero_10')
@@ -67,3 +72,26 @@ def policy_asset_config(benchmark: str = DEFAULT_BENCHMARK, pretrained_policy: s
     if benchmark == DEFAULT_BENCHMARK:
         return 'policy', 'policy-checksums.json'
     return 'policy_libero_10', f'{benchmark}-policy-checksums.json'
+
+
+def policy_recipe(benchmark: str = DEFAULT_BENCHMARK, pretrained_policy: str = 'default') -> dict:
+    """Return the effective base-policy asset and input-contract recipe."""
+    spec = benchmark_spec(benchmark)
+    asset_key, checksum_file = policy_asset_config(benchmark, pretrained_policy)
+    if benchmark == DEFAULT_BENCHMARK and pretrained_policy == 'traj1':
+        return {
+            'asset_key': asset_key,
+            'checksum_file': checksum_file,
+            'num_images_in_input': 1,
+            'uses_distilled_checkpoint2': False,
+            'uses_spatial_reference_initial_policy': False,
+            'uses_legacy_spatial_default': False,
+        }
+    return {
+        'asset_key': asset_key,
+        'checksum_file': checksum_file,
+        'num_images_in_input': spec['default_num_images_in_input'],
+        'uses_distilled_checkpoint2': spec['uses_distilled_checkpoint2'],
+        'uses_spatial_reference_initial_policy': spec['uses_spatial_reference_initial_policy'],
+        'uses_legacy_spatial_default': benchmark == DEFAULT_BENCHMARK and pretrained_policy == 'default',
+    }
