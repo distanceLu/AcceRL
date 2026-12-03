@@ -1,0 +1,57 @@
+defaults:
+  - spatial_async_common
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config
+
+cluster:
+  component_placement:
+    env,rollout,actor: 0-3
+
+runner:
+  logger:
+    experiment_name: spatial10_public_traj1_async_colocated
+  # Default: 16 envs * 160 steps/rollout = 2560 nominal slots/step; 400 steps = 1,024,000.
+  max_steps: 400
+  save_interval: 50
+
+env:
+  train:
+    specific_reset_id: null
+    total_num_envs: 16
+    num_steps_wait: 10
+    reset_gripper_open: true
+    max_episode_steps: 220
+    max_steps_per_rollout_epoch: 160
+  eval:
+    specific_reset_id: null
+    total_num_envs: 16
+    num_steps_wait: 10
+    reset_gripper_open: true
+    max_episode_steps: 220
+    max_steps_per_rollout_epoch: 7168
+
+rollout:
+  model: ${actor.model}
+  sampling_params:
+    temperature_eval: 0.0
+
+actor:
+  # 16 envs * (160 / 8) = 320 chunks = 80 rows/rank (divisible by 2, 4, 8, 16, 20, 40).
+  micro_batch_size: 16
+  global_batch_size: 320
+  model:
+    model_path: ${oc.env:RLINF_SPATIAL_MODEL_DIR,/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero-spatial-traj1}
+    num_images_in_input: 1
+    use_proprio: false
+    is_lora: true
+    lora_rank: 32
+    lora_path: null
+  optim:
+    lr: 1.0e-4
+    value_lr: 3.0e-3
+    critic_warmup_steps: 10
+  fsdp_config:
+    gradient_checkpointing: false

@@ -1,0 +1,854 @@
+"""Run RLinf Spatial-10 public traj1 probes, speed sweeps, and 1M async training under the 4-GPU lease."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from weaver_run.reference_site.legacy_baseline import GPUS as GPU_UUIDS
+from weaver_run.reference_site import rlinf_task0_run as base_run
+
+RLINF_COMMIT = base_run.RLINF_COMMIT
+BASE = base_run.BASE
+SOURCE = base_run.SOURCE
+VENV = base_run.VENV
+TASK0_ACTOR = base_run.ACTOR
+CONFIG = base_run.CONFIG
+PUBLIC_MODEL = Path("/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-libero-spatial-traj1")
+PUBLIC_CONFIG_NAME = "spatial10_public_traj1_async_colocated"
+TASK0_CONFIG_NAME = "spatial_task0_async_colocated"
+WEAVER_PYTHON = Path("/mnt/data/lcx3/envs/merged-env/bin/python")
+TB_SPATIAL_DIR = Path("/mnt/data/lcx1/dong/AcceRL-scheduler/runs/Libero/libero_spatial")
+
+SPEED_SWEEP_ARMS = [
+    {
+        "name": "arm_a_gb304_m2_gc1",
+        "total_num_envs": 16,
+        "max_steps_per_rollout_epoch": 152,
+        "global_batch_size": 304,
+        "micro_batch_size": 2,
+        "gradient_checkpointing": True,
+    },
+    {
+        "name": "arm_b_gb304_m4_gc0",
+        "total_num_envs": 16,
+        "max_steps_per_rollout_epoch": 152,
+        "global_batch_size": 304,
+        "micro_batch_size": 4,
+        "gradient_checkpointing": False,
+    },
+    {
+        "name": "arm_c_gb320_m16_gc0",
+        "total_num_envs": 16,
+        "max_steps_per_rollout_epoch": 160,
+        "global_batch_size": 320,
+        "micro_batch_size": 16,
+        "gradient_checkpointing": False,
+        "fallback": {
+            "name": "arm_c_fallback_gb320_m8_gc0",
+            "total_num_envs": 16,
+            "max_steps_per_rollout_epoch": 160,
+            "global_batch_size": 320,
+            "micro_batch_size": 8,
+            "gradient_checkpointing": False,
+        },
+    },
+    {
+        "name": "arm_d_gb640_m32_gc0",
+        "total_num_envs": 32,
+        "max_steps_per_rollout_epoch": 160,
+        "global_batch_size": 640,
+        "micro_batch_size": 32,
+        "gradient_checkpointing": False,
+        "fallback": {
+            "name": "arm_d_fallback_gb640_m16_gc0",
+            "total_num_envs": 32,
+            "max_steps_per_rollout_epoch": 160,
+            "global_batch_size": 640,
+            "micro_batch_size": 16,
+            "gradient_checkpointing": False,
+        },
+    },
+]
+
+DEFAULT_FALLBACK_ARM = {
+    "name": "arm_c_gb320_m16_gc0",
+    "total_num_envs": 16,
+    "max_steps_per_rollout_epoch": 160,
+    "global_batch_size": 320,
+    "micro_batch_size": 16,
+    "gradient_checkpointing": False,
+}
+
+
+def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, lr=None, value_lr=None, staleness_threshold=None):
+    overrides = [
+        f"runner.max_steps={int(max_steps)}",
+        f"runner.save_interval={int(save_interval)}",
+        f"env.train.total_num_envs={int(arm['total_num_envs'])}",
+        f"env.train.max_steps_per_rollout_epoch={int(arm['max_steps_per_rollout_epoch'])}",
+        f"actor.global_batch_size={int(arm['global_batch_size'])}",
+        f"actor.micro_batch_size={int(arm['micro_batch_size'])}",
+        f"actor.fsdp_config.gradient_checkpointing={'true' if arm['gradient_checkpointing'] else 'false'}",
+        f"actor.optim.critic_warmup_steps={int(critic_warmup_steps)}",
+    ]
+    if lr is not None:
+        overrides.append(f"actor.optim.lr={lr}")
+    if value_lr is not None:
+        overrides.append(f"actor.optim.value_lr={value_lr}")
+    if staleness_threshold is not None:
+        overrides.append(f"algorithm.staleness_threshold={int(staleness_threshold)}")
+    return overrides
+
+
+def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=50):
+    slots_per_step = int(arm["total_num_envs"]) * int(arm["max_steps_per_rollout_epoch"])
+    if slots_per_step <= 0:
+        raise ValueError(f"Invalid slots_per_step for arm: {arm}")
+    raw_steps = max(1, round(target_env_steps / slots_per_step))
+    interval = max(1, min(int(save_interval), raw_steps))
+    # Round max_steps to an exact multiple of save_interval so RLinf always checkpoints the final step.
+    max_steps = max(interval, int(math.ceil(raw_steps / interval) * interval))
+    return {
+        "slots_per_step": slots_per_step,
+        "max_steps": max_steps,
+        "save_interval": interval,
+        "nominal_env_steps": max_steps * slots_per_step,
+    }
+
+
+def select_best_arm(arm_reports):
+    valid = [
+        r for r in arm_reports
+        if r.get("ok") and r.get("steady_nominal_env_steps_per_sec", 0.0) > 0.0 and r.get("grad_norm_finite", True)
+    ]
+    if not valid:
+        return None
+    return max(valid, key=lambda r: float(r["steady_nominal_env_steps_per_sec"]))
+
+
+def resolve_arm_from_sweep(speed_sweep_dir):
+    if speed_sweep_dir is not None:
+        summary_path = Path(speed_sweep_dir) / "speed_sweep_summary.json"
+        if summary_path.is_file():
+            summary = json.loads(summary_path.read_bytes())
+            winner = summary.get("winner")
+            if isinstance(winner, dict) and all(
+                k in winner for k in ("total_num_envs", "max_steps_per_rollout_epoch", "global_batch_size", "micro_batch_size", "gradient_checkpointing")
+            ):
+                return dict(winner), f"sweep:{summary_path}"
+    return dict(DEFAULT_FALLBACK_ARM), "default_fallback"
+
+
+def environment_for(root, gpu, *, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=None):
+    env = base_run.environment(root, gpu)
+    env["RLINF_SPATIAL_MODEL_DIR"] = str(model_dir)
+    if lora_dir is not None:
+        env["RLINF_SPATIAL_LORA_DIR"] = str(lora_dir)
+    else:
+        env.pop("RLINF_SPATIAL_LORA_DIR", None)
+    env["RLINF_SPATIAL_OUTPUT_DIR"] = str(output_dir or root)
+    return env
+
+
+class GpuTelemetryRecorder:
+    """Background 1 Hz nvidia-smi recorder on the host for GPU 4-7 util and VRAM peaks."""
+
+    def __init__(self, path: Path, interval: float = 1.0):
+        self.path = path
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = None
+        self.peaks_mib = {}
+        self.util_sum = {}
+        self.samples = 0
+
+    def start(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        with self.path.open("a", encoding="utf-8", buffering=1) as fh:
+            while not self._stop.is_set():
+                try:
+                    out = subprocess.check_output(
+                        [
+                            "nvidia-smi",
+                            "--query-gpu=index,utilization.gpu,memory.used,power.draw",
+                            "--format=csv,noheader,nounits",
+                            "-i", "4,5,6,7",
+                        ],
+                        text=True,
+                        timeout=5,
+                    )
+                    row = {"ts": round(time.time(), 2), "gpus": {}}
+                    for line in out.strip().splitlines():
+                        parts = [p.strip() for p in line.split(",")]
+                        if len(parts) >= 4:
+                            idx = parts[0]
+                            util = float(parts[1])
+                            mem = float(parts[2])
+                            try:
+                                pwr = float(parts[3])
+                            except ValueError:
+                                pwr = None
+                            row["gpus"][idx] = {"util": util, "mem_mib": mem, "power_w": pwr}
+                            self.peaks_mib[idx] = max(self.peaks_mib.get(idx, 0.0), mem)
+                            self.util_sum[idx] = self.util_sum.get(idx, 0.0) + util
+                    self.samples += 1
+                    fh.write(json.dumps(row) + "\n")
+                except Exception:
+                    pass
+                self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        mean_util = {
+            k: round(v / self.samples, 2) for k, v in self.util_sum.items()
+        } if self.samples else {}
+        return {
+            "samples": self.samples,
+            "peak_mem_mib": {k: round(v, 1) for k, v in sorted(self.peaks_mib.items())},
+            "mean_gpu_util_pct": dict(sorted(mean_util.items())),
+        }
+
+
+def merge_eval_shards(shard_paths, modes):
+    rows = []
+    identities = []
+    load_audits = []
+    for sp in shard_paths:
+        data = json.loads(Path(sp).read_bytes())
+        if not data.get("complete"):
+            raise ValueError(f"Incomplete evaluation shard: {sp}")
+        rows.extend(data["rows"])
+        identities.append(data.get("identity"))
+        if "load_audit" in data:
+            load_audits.append(data["load_audit"])
+    rows.sort(key=lambda r: (int(r.get("task_id", 0)), int(r["initial_state_id"]), r["mode"]))
+    by_mode = {}
+    per_task = {}
+    for mode in modes:
+        mrows = [r for r in rows if r["mode"] == mode]
+        succ = sum(1 for r in mrows if r["success"])
+        by_mode[mode] = {
+            "successes": succ,
+            "episodes": len(mrows),
+            "success_rate": round(succ / len(mrows), 6) if mrows else 0.0,
+        }
+    for tid in sorted({int(r.get("task_id", 0)) for r in rows}):
+        tentry = {}
+        for mode in modes:
+            trows = [r for r in rows if r["mode"] == mode and int(r.get("task_id", 0)) == tid]
+            succ = sum(1 for r in trows if r["success"])
+            tentry[mode] = {
+                "successes": succ,
+                "episodes": len(trows),
+                "success_rate": round(succ / len(trows), 6) if trows else 0.0,
+            }
+        per_task[str(tid)] = tentry
+    return {
+        "complete": True,
+        "total_episodes": len(rows),
+        "by_mode": by_mode,
+        "per_task": per_task,
+        "load_audits": load_audits,
+        "shard_count": len(shard_paths),
+        "rows": rows,
+    }
+
+
+def summarize_paired_ab(path_a, path_b):
+    a = json.loads(Path(path_a).read_bytes())
+    b = json.loads(Path(path_b).read_bytes())
+    map_a = {(int(r.get("task_id", 0)), int(r["initial_state_id"]), r["mode"]): r for r in a["rows"]}
+    map_b = {(int(r.get("task_id", 0)), int(r["initial_state_id"]), r["mode"]): r for r in b["rows"]}
+    keys = sorted(set(map_a) & set(map_b))
+    recovered, regressed, both_ok, both_fail = [], [], [], []
+    for k in keys:
+        sa, sb = bool(map_a[k]["success"]), bool(map_b[k]["success"])
+        sid = k[1]
+        if not sa and sb:
+            recovered.append(sid)
+        elif sa and not sb:
+            regressed.append(sid)
+        elif sa and sb:
+            both_ok.append(sid)
+        else:
+            both_fail.append(sid)
+    return {
+        "paired_episodes": len(keys),
+        "a_rlinf_native_successes": sum(bool(map_a[k]["success"]) for k in keys),
+        "b_weaver_preprocess_successes": sum(bool(map_b[k]["success"]) for k in keys),
+        "delta_b_minus_a": len(recovered) - len(regressed),
+        "recovered_initial_states": recovered,
+        "regressed_initial_states": regressed,
+        "both_success_count": len(both_ok),
+        "both_fail_count": len(both_fail),
+    }
+
+
+def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None):
+    import torch
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+    from ray._private.services import get_node_ip_address
+    from libero.libero.benchmark import get_benchmark_dict
+    from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor
+    from rlinf.workers.rollout.hf.async_huggingface_worker import AsyncMultiStepRolloutWorker
+
+    ray_address = get_node_ip_address()
+    base_run.verify_private_ray_address(ray_address)
+    rev = subprocess.check_output(["git", "-C", str(SOURCE), "rev-parse", "HEAD"], text=True).strip()
+    dirty = subprocess.check_output(["git", "-C", str(SOURCE), "status", "--porcelain"], text=True)
+    if rev != RLINF_COMMIT or dirty:
+        raise ValueError(f"Upstream RLinf checkout differs from {RLINF_COMMIT}")
+    if not PUBLIC_MODEL.is_dir() or not (PUBLIC_MODEL / "dataset_statistics.json").is_file():
+        raise FileNotFoundError(f"Missing public Spatial traj1 model: {PUBLIC_MODEL}")
+
+    checked_arms = []
+    arms_to_check = SPEED_SWEEP_ARMS if mode == "speed-sweep" else [DEFAULT_FALLBACK_ARM]
+    for arm in arms_to_check:
+        candidates = [arm] + ([arm["fallback"]] if "fallback" in arm else [])
+        for cand in candidates:
+            sched = compute_training_schedule(cand, target_env_steps=1_000_000, save_interval=50)
+            overrides = arm_hydra_overrides(
+                cand,
+                max_steps=10 if mode == "speed-sweep" else sched["max_steps"],
+                save_interval=-1 if mode == "speed-sweep" else sched["save_interval"],
+                critic_warmup_steps=1 if mode == "speed-sweep" else critic_warmup_steps,
+                lr=lr,
+                value_lr=value_lr,
+                staleness_threshold=staleness_threshold,
+            )
+            with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
+                cfg = compose(config_name=PUBLIC_CONFIG_NAME, overrides=overrides)
+                OmegaConf.resolve(cfg)
+            rows_per_rank = int(cfg.actor.global_batch_size) // 4
+            if (
+                int(cfg.actor.global_batch_size) % 4 != 0
+                or rows_per_rank % int(cfg.actor.micro_batch_size) != 0
+                or int(cfg.actor.model.num_images_in_input) != 1
+                or bool(cfg.actor.model.use_proprio)
+                or dict(cfg.cluster.component_placement) != {"env,rollout,actor": "0-3"}
+                or cfg.actor.enable_offload or cfg.rollout.enable_offload or cfg.env.enable_offload
+                or torch.cuda.is_initialized()
+            ):
+                raise ValueError(f"Invalid RLinf Spatial-10 config for {cand['name']}")
+            checked_arms.append(cand["name"])
+
+    if mode == "probe-ab-p0":
+        with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
+            t0_cfg = compose(config_name=TASK0_CONFIG_NAME)
+            OmegaConf.resolve(t0_cfg)
+        if list(t0_cfg.env.train.task_id_filter) != [0]:
+            raise ValueError("Task 0 config filter drifted")
+        if not WEAVER_PYTHON.is_file():
+            raise FileNotFoundError(f"Missing WEAVER python: {WEAVER_PYTHON}")
+        for helper in ("rlinf_spatial_eval.py", "weaver_spatial_p0_eval.py"):
+            if not Path(__file__).with_name(helper).is_file():
+                raise FileNotFoundError(f"Missing evaluator helper: {helper}")
+        if not (TASK0_ACTOR / "model").is_dir() or not (TASK0_ACTOR / "lora/adapter_model.safetensors").is_file():
+            raise FileNotFoundError(f"Missing exported Task 0 actor assets under {TASK0_ACTOR}")
+
+    suite = get_benchmark_dict()["libero_spatial"]()
+    if suite.n_tasks != 10 or any(len(suite.get_task_init_states(i)) != 50 for i in range(10)):
+        raise ValueError("Unexpected LIBERO-Spatial 10-task initial-state pool")
+    return {
+        "valid": True,
+        "mode": mode,
+        "rlinf_git_commit": rev,
+        "cuda_initialized": False,
+        "ray_node_address": ray_address,
+        "public_model": str(PUBLIC_MODEL),
+        "checked_arms": checked_arms,
+        "physical_gpu_uuids": list(GPU_UUIDS),
+    }
+
+
+def _verify_inside_gpus(root):
+    import torch
+    inventory = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], text=True
+    )
+    base_run.check_card_order(inventory)
+    if torch.cuda.device_count() != len(GPU_UUIDS):
+        raise ValueError("CUDA does not see the four reserved devices")
+    torch_uuids = [str(torch.cuda.get_device_properties(i).uuid) for i in range(4)]
+    if [x.lower().removeprefix("gpu-") for x in torch_uuids] != [
+        x.lower().removeprefix("gpu-") for x in GPU_UUIDS
+    ]:
+        raise ValueError(f"CUDA and NVML disagree on leased device order: {torch_uuids}")
+    base_run.write_result(root / "gpu_binding.json", {"inventory": inventory.splitlines(), "cuda_uuids": torch_uuids})
+
+
+def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, preprocess, modes, weights=None, policy_step=0):
+    evaluator = Path(__file__).with_name("rlinf_spatial_eval.py")
+    num_shards = 4 if all_spatial_tasks else 1
+
+    def run_shard(shard_idx):
+        gpu_uuid = GPU_UUIDS[shard_idx]
+        out_path = root / f"{tag}_shard{shard_idx}.json"
+        cmd = [
+            str(VENV / "bin/python"), "-Bu", str(evaluator),
+            "--weaver-root", str(REPO),
+            "--config-dir", str(CONFIG),
+            "--config-name", config_name,
+            "--preprocess", preprocess,
+            "--num-shards", str(num_shards),
+            "--shard-index", str(shard_idx),
+            "--policy-step", str(policy_step),
+            "--output", str(out_path),
+            "--modes", *modes,
+        ]
+        if all_spatial_tasks:
+            cmd.append("--all-spatial-tasks")
+        if weights is not None:
+            cmd.extend(["--weights", str(weights)])
+        env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=gpu_uuid,
+            ACCERL_EXPERIMENT_ROOT=str(root),
+            ACCERL_EVAL_RENDER_BACKEND="egl",
+        )
+        subprocess.run(cmd, env=env, check=True)
+        return out_path
+
+    with ThreadPoolExecutor(max_workers=num_shards) as pool:
+        shard_paths = list(pool.map(run_shard, range(num_shards)))
+    merged = merge_eval_shards(shard_paths, modes)
+    summary_only = {k: v for k, v in merged.items() if k != "rows"}
+    base_run.write_result(root / f"{tag}_full.json", merged)
+    base_run.write_result(root / f"{tag}_summary.json", summary_only)
+    return summary_only
+
+
+def _run_task0_ab_inside(root):
+    evaluator = Path(__file__).with_name("rlinf_spatial_eval.py")
+
+    def run_one(preprocess, gpu_uuid):
+        out_path = root / f"task0_p0_greedy_{preprocess}.json"
+        cmd = [
+            str(VENV / "bin/python"), "-Bu", str(evaluator),
+            "--weaver-root", str(REPO),
+            "--config-dir", str(CONFIG),
+            "--config-name", TASK0_CONFIG_NAME,
+            "--preprocess", preprocess,
+            "--num-shards", "1",
+            "--shard-index", "0",
+            "--policy-step", "0",
+            "--output", str(out_path),
+            "--modes", "greedy",
+        ]
+        env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=gpu_uuid,
+            ACCERL_EXPERIMENT_ROOT=str(root),
+            ACCERL_EVAL_RENDER_BACKEND="egl",
+        )
+        subprocess.run(cmd, env=env, check=True)
+        return out_path
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_a = pool.submit(run_one, "rlinf", GPU_UUIDS[0])
+        f_b = pool.submit(run_one, "weaver", GPU_UUIDS[1])
+        path_a, path_b = f_a.result(), f_b.result()
+    paired = summarize_paired_ab(path_a, path_b)
+    base_run.write_result(root / "task0_preprocess_ab_summary.json", paired)
+
+
+def _run_weaver_public_p0_host(root):
+    evaluator = Path(__file__).with_name("weaver_spatial_p0_eval.py")
+    modes = ["greedy", "stochastic"]
+    for name in ("tmp", "home", "cache/hf", "weaver-libero-config"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    host_libero_cfg = Path("/home/lcx1/.libero/config.yaml")
+    if host_libero_cfg.is_file():
+        shutil.copyfile(host_libero_cfg, root / "weaver-libero-config/config.yaml")
+    else:
+        shutil.copyfile(BASE / "libero-config/config.yaml", root / "weaver-libero-config/config.yaml")
+
+    def run_shard(shard_idx):
+        gpu_uuid = GPU_UUIDS[shard_idx]
+        out_path = root / f"public_p0_weaver_shard{shard_idx}.json"
+        shader_cache = root / "rendering" / "cache" / f"weaver-p0-shard{shard_idx}"
+        shader_cache.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(WEAVER_PYTHON), "-Bu", str(evaluator),
+            "--weaver-root", str(REPO),
+            "--pretrained-checkpoint", str(PUBLIC_MODEL),
+            "--num-images-in-input", "1",
+            "--all-spatial-tasks",
+            "--num-shards", "4",
+            "--shard-index", str(shard_idx),
+            "--output", str(out_path),
+            "--modes", *modes,
+        ]
+        env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=gpu_uuid,
+            ACCERL_EXPERIMENT_ROOT=str(root),
+            ACCERL_EVAL_RENDER_BACKEND="egl",
+            MUJOCO_GL="egl",
+            PYOPENGL_PLATFORM="egl",
+            HOME=str(root / "home"),
+            TMPDIR=str(root / "tmp"),
+            HF_HOME=str(root / "cache/hf"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            LIBERO_CONFIG_PATH=str(root / "weaver-libero-config"),
+            __GL_SHADER_DISK_CACHE="1",
+            __GL_SHADER_DISK_CACHE_PATH=str(shader_cache),
+            HF_HUB_OFFLINE="1",
+            TRANSFORMERS_OFFLINE="1",
+            TOKENIZERS_PARALLELISM="false",
+            PYTHONNOUSERSITE="1",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        subprocess.run(cmd, env=env, check=True)
+        return out_path
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        shard_paths = list(pool.map(run_shard, range(4)))
+    merged = merge_eval_shards(shard_paths, modes)
+    summary_only = {k: v for k, v in merged.items() if k != "rows"}
+    base_run.write_result(root / "public_p0_weaver_full.json", merged)
+    base_run.write_result(root / "public_p0_weaver_summary.json", summary_only)
+    return summary_only
+
+
+def _parse_arm_tb_metrics(arm_dir: Path, arm: dict):
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    tb_dir = arm_dir / "tensorboard"
+    if not tb_dir.is_dir():
+        return {"ok": False, "error": "missing tensorboard dir"}
+    ea = EventAccumulator(str(tb_dir), size_guidance={"scalars": 0})
+    ea.Reload()
+    tags = set(ea.Tags().get("scalars", []))
+
+    def last_vals(tag):
+        return [(e.step, float(e.value), float(e.wall_time)) for e in ea.Scalars(tag)] if tag in tags else []
+
+    step_times = last_vals("time/step")
+    actor_times = last_vals("time/actor_training")
+    rollout_times = last_vals("time/rollout/serve_step")
+    sync_times = last_vals("time/update_rollout_weights")
+    grad_norms = last_vals("train/actor/grad_norm")
+    ep_lens = last_vals("env/episode_len")
+    num_trajs = last_vals("num_trajectories")
+    success_once = last_vals("env/success_once")
+
+    if len(step_times) < 4:
+        return {"ok": False, "error": f"too few steps completed ({len(step_times)})"}
+    # Drop warmup steps 1..3 for steady-state throughput.
+    steady_steps = [v for s, v, _ in step_times if s >= 4]
+    steady_actor = [v for s, v, _ in actor_times if s >= 4]
+    steady_rollout = [v for s, v, _ in rollout_times if s >= 4]
+    steady_sync = [v for s, v, _ in sync_times if s >= 4]
+    mean_step = sum(steady_steps) / len(steady_steps)
+    slots_per_step = int(arm["total_num_envs"]) * int(arm["max_steps_per_rollout_epoch"])
+    finite_grads = all(math.isfinite(v) for _, v, _ in grad_norms)
+    return {
+        "ok": True,
+        "steps_logged": len(step_times),
+        "steady_step_seconds": round(mean_step, 3),
+        "steady_actor_seconds": round(sum(steady_actor) / len(steady_actor), 3) if steady_actor else None,
+        "steady_rollout_seconds": round(sum(steady_rollout) / len(steady_rollout), 3) if steady_rollout else None,
+        "steady_sync_seconds": round(sum(steady_sync) / len(steady_sync), 3) if steady_sync else None,
+        "slots_per_step": slots_per_step,
+        "steady_nominal_env_steps_per_sec": round(slots_per_step / mean_step, 3) if mean_step > 0 else 0.0,
+        "grad_norm_finite": finite_grads,
+        "last_grad_norm": round(grad_norms[-1][1], 4) if grad_norms else None,
+        "last_success_once": round(success_once[-1][1], 4) if success_once else None,
+        "mean_episode_len": round(sum(v for _, v, _ in ep_lens) / len(ep_lens), 2) if ep_lens else None,
+        "mean_num_trajectories": round(sum(v for _, v, _ in num_trajs) / len(num_trajs), 2) if num_trajs else None,
+    }
+
+
+def _invoke_inside(root, phase, extra_args=(), *, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=None, enable_gpu=True):
+    for name in ("tmp", "home", "cache", "libero-config"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(BASE / "libero-config/config.yaml", root / "libero-config/config.yaml")
+    cmd = [
+        *base_run.namespace_argv(root, enable_gpu=enable_gpu),
+        str(VENV / "bin/python"), "-Bu", str(Path(__file__).resolve()),
+        "--output", str(root), "--inside", phase, *extra_args,
+    ]
+    env = environment_for(root, enable_gpu, model_dir=model_dir, lora_dir=lora_dir, output_dir=output_dir or root)
+    subprocess.run(cmd, env=env, check=True)
+
+
+def _link_tensorboard(root):
+    try:
+        TB_SPATIAL_DIR.mkdir(parents=True, exist_ok=True)
+        link = TB_SPATIAL_DIR / root.name
+        target = root / "tensorboard"
+        target.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or not link.exists():
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target)
+    except Exception:
+        pass
+
+
+def inner(root, args):
+    phase = args.inside
+    if phase == "check":
+        print(json.dumps(cpu_admission(
+            args.mode,
+            lr=args.lr,
+            value_lr=args.value_lr,
+            critic_warmup_steps=args.critic_warmup_steps,
+            staleness_threshold=args.staleness_threshold,
+        )))
+        return
+    _verify_inside_gpus(root)
+    if phase == "task0-ab":
+        _run_task0_ab_inside(root)
+        return
+    if phase == "public-p0-rlinf":
+        _run_sharded_rlinf_eval(
+            root, "public_p0_rlinf_native",
+            config_name=PUBLIC_CONFIG_NAME, all_spatial_tasks=True,
+            preprocess="rlinf", modes=["greedy", "stochastic"],
+        )
+        _run_sharded_rlinf_eval(
+            root, "public_p0_rlinf_weaver_preprocess",
+            config_name=PUBLIC_CONFIG_NAME, all_spatial_tasks=True,
+            preprocess="weaver", modes=["greedy"],
+        )
+        return
+    if phase == "train-rlinf":
+        command = [
+            str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment/train_async.py"),
+            "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
+            *args.hydra_override,
+        ]
+        subprocess.run(command, check=True)
+        return
+    if phase == "eval-final-rlinf":
+        checkpoint = Path(args.weights)
+        if not checkpoint.is_file() or not checkpoint.stat().st_size:
+            raise FileNotFoundError(f"Missing final RLinf checkpoint: {checkpoint}")
+        _run_sharded_rlinf_eval(
+            root, "frozen_final_rlinf",
+            config_name=PUBLIC_CONFIG_NAME, all_spatial_tasks=True,
+            preprocess="rlinf", modes=["greedy", "stochastic"],
+            weights=checkpoint, policy_step=args.policy_step,
+        )
+        return
+    raise ValueError(f"Unknown inside phase: {phase!r}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mode", choices=("probe-ab-p0", "speed-sweep", "train-1m"), default="train-1m")
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "train-rlinf", "eval-final-rlinf"))
+    parser.add_argument("--speed-sweep-dir", type=Path)
+    parser.add_argument("--lr", type=float)
+    parser.add_argument("--value-lr", type=float)
+    parser.add_argument("--critic-warmup-steps", type=int, default=10)
+    parser.add_argument("--staleness-threshold", type=int)
+    parser.add_argument("--target-env-steps", type=int, default=1_000_000)
+    parser.add_argument("--save-interval", type=int, default=50)
+    parser.add_argument("--weights", type=Path)
+    parser.add_argument("--policy-step", type=int, default=0)
+    parser.add_argument("--hydra-override", action="append", default=[])
+    args = parser.parse_args()
+    root = args.output.resolve()
+
+    if args.inside:
+        inner(root, args)
+        return
+    if args.check_only:
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".rlinf-sp10-check-") as scratch:
+            extra = ["--mode", args.mode, "--critic-warmup-steps", str(args.critic_warmup_steps)]
+            if args.lr is not None:
+                extra += ["--lr", str(args.lr)]
+            if args.value_lr is not None:
+                extra += ["--value-lr", str(args.value_lr)]
+            if args.staleness_threshold is not None:
+                extra += ["--staleness-threshold", str(args.staleness_threshold)]
+            _invoke_inside(
+                Path(scratch), "check", extra,
+                model_dir=PUBLIC_MODEL, lora_dir=TASK0_ACTOR / "lora", enable_gpu=False,
+            )
+        return
+
+    if os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") != list(GPU_UUIDS):
+        raise ValueError("Run through the original GPU 4-7 dispatcher")
+
+    start = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    timings = {}
+    phase = "init"
+    try:
+        def mark(p):
+            nonlocal phase
+            phase = p
+            base_run.write_result(root / "worker_result.json", {
+                "started": start, "mode": args.mode, "state": "running", "phase": phase,
+                "elapsed_seconds_by_phase": timings,
+            })
+
+        if args.mode == "probe-ab-p0":
+            mark("task0-ab")
+            t0 = time.monotonic()
+            _invoke_inside(root, "task0-ab", model_dir=TASK0_ACTOR / "model", lora_dir=TASK0_ACTOR / "lora", enable_gpu=True)
+            timings["task0-ab"] = round(time.monotonic() - t0, 2)
+
+            mark("public-p0-rlinf")
+            t0 = time.monotonic()
+            _invoke_inside(root, "public-p0-rlinf", model_dir=PUBLIC_MODEL, lora_dir=None, enable_gpu=True)
+            timings["public-p0-rlinf"] = round(time.monotonic() - t0, 2)
+
+            mark("public-p0-weaver")
+            t0 = time.monotonic()
+            _run_weaver_public_p0_host(root)
+            timings["public-p0-weaver"] = round(time.monotonic() - t0, 2)
+
+        elif args.mode == "speed-sweep":
+            reports = []
+            for arm in SPEED_SWEEP_ARMS:
+                candidates = [arm]
+                if "fallback" in arm:
+                    candidates.append(arm["fallback"])
+                for idx, cand in enumerate(candidates):
+                    arm_name = cand["name"]
+                    mark(f"sweep:{arm_name}")
+                    arm_dir = root / "arms" / arm_name
+                    arm_dir.mkdir(parents=True, exist_ok=True)
+                    # Clear shared bwrap /tmp before each arm so stale Ray session files never collide.
+                    tmp_dir = root / "tmp"
+                    if tmp_dir.exists():
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    print(f"[speed-sweep] starting {arm_name}: {cand}", flush=True)
+                    overrides = arm_hydra_overrides(
+                        cand, max_steps=10, save_interval=-1, critic_warmup_steps=1,
+                        lr=args.lr, value_lr=args.value_lr, staleness_threshold=args.staleness_threshold,
+                    )
+                    extra = [arg for ov in overrides for arg in ("--hydra-override", ov)]
+                    telemetry = GpuTelemetryRecorder(arm_dir / "gpu_telemetry.jsonl")
+                    telemetry.start()
+                    t0 = time.monotonic()
+                    err_msg = None
+                    try:
+                        _invoke_inside(
+                            root, "train-rlinf", extra,
+                            model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=arm_dir, enable_gpu=True,
+                        )
+                    except BaseException as exc:
+                        err_msg = str(exc)
+                    elapsed = round(time.monotonic() - t0, 2)
+                    hw_summary = telemetry.stop()
+                    timings[arm_name] = elapsed
+                    if err_msg is None:
+                        metrics = _parse_arm_tb_metrics(arm_dir, cand)
+                    else:
+                        metrics = {"ok": False, "error": err_msg}
+                    rep = {**{k: v for k, v in cand.items() if k != "fallback"}, **metrics, "elapsed_seconds": elapsed, "hardware": hw_summary}
+                    reports.append(rep)
+                    base_run.write_result(root / "speed_sweep_partial.json", {"arms": reports})
+                    print(
+                        f"[speed-sweep] finished {arm_name}: ok={rep.get('ok')} "
+                        f"step_s={rep.get('steady_step_seconds')} "
+                        f"env_steps_per_s={rep.get('steady_nominal_env_steps_per_sec')} "
+                        f"peak_mib={hw_summary.get('peak_mem_mib')}",
+                        flush=True,
+                    )
+                    if rep.get("ok"):
+                        break  # Do not run fallback if primary succeeded.
+            winner = select_best_arm(reports)
+            base_run.write_result(root / "speed_sweep_summary.json", {
+                "arms": reports,
+                "winner": winner or DEFAULT_FALLBACK_ARM,
+                "winner_selected_by_measurement": winner is not None,
+            })
+            if winner is None:
+                raise RuntimeError("All speed-sweep arms failed; inspect speed_sweep_summary.json")
+
+        elif args.mode == "train-1m":
+            arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
+            sched = compute_training_schedule(arm, target_env_steps=args.target_env_steps, save_interval=args.save_interval)
+            overrides = arm_hydra_overrides(
+                arm,
+                max_steps=sched["max_steps"],
+                save_interval=sched["save_interval"],
+                critic_warmup_steps=args.critic_warmup_steps,
+                lr=args.lr,
+                value_lr=args.value_lr,
+                staleness_threshold=args.staleness_threshold,
+            )
+            base_run.write_result(root / "resolved_training_plan.json", {
+                "arm": arm,
+                "arm_source": arm_source,
+                "schedule": sched,
+                "overrides": overrides,
+            })
+            _link_tensorboard(root)
+            mark("train-rlinf")
+            extra = [arg for ov in overrides for arg in ("--hydra-override", ov)]
+            telemetry = GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
+            telemetry.start()
+            t0 = time.monotonic()
+            try:
+                _invoke_inside(root, "train-rlinf", extra, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True)
+            finally:
+                hw_summary = telemetry.stop()
+                timings["train-rlinf"] = round(time.monotonic() - t0, 2)
+                base_run.write_result(root / "hardware_summary.json", hw_summary)
+
+            final_ckpt = (
+                root / PUBLIC_CONFIG_NAME / f"checkpoints/global_step_{sched['max_steps']}/actor/model_state_dict/full_weights.pt"
+            )
+            if not final_ckpt.is_file():
+                # Fall back to latest available full_weights.pt (sorted numerically by global_step).
+                found = sorted(
+                    (root / PUBLIC_CONFIG_NAME / "checkpoints").glob("global_step_*/actor/model_state_dict/full_weights.pt"),
+                    key=lambda p: int(p.parents[2].name.removeprefix("global_step_")),
+                )
+                if not found:
+                    raise FileNotFoundError(f"Missing final RLinf full_weights.pt under {root / PUBLIC_CONFIG_NAME}")
+                final_ckpt = found[-1]
+            step_num = int(final_ckpt.parents[2].name.removeprefix("global_step_"))
+            base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
+
+            mark("eval-final-rlinf")
+            t0 = time.monotonic()
+            _invoke_inside(
+                root, "eval-final-rlinf",
+                ["--weights", str(final_ckpt), "--policy-step", str(step_num)],
+                model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True,
+            )
+            timings["eval-final-rlinf"] = round(time.monotonic() - t0, 2)
+
+        base_run.write_result(root / "worker_result.json", {
+            "started": start, "mode": args.mode, "state": "completed",
+            "elapsed_seconds_by_phase": timings,
+        })
+    except BaseException as err:
+        base_run.write_result(root / "worker_result.json", {
+            "started": start, "mode": args.mode, "state": "failed", "phase": phase,
+            "elapsed_seconds_by_phase": timings, "error": str(err),
+        })
+        raise
+
+
+if __name__ == "__main__":
+    main()
