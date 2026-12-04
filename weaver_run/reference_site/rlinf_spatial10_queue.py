@@ -3,10 +3,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import MODES
+from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES
 
 
 PROFILE = "rlinf_spatial10"
 TIMEOUT_BY_MODE = {
+    "fair-short-batch": BATCH_SECONDS,
+    "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
     **{mode: 24 * 60 * 60 for mode in MODES},
     "probe-ab-p0": 3 * 60 * 60,
     "task5-p0-mj337": 60 * 60,
@@ -117,7 +120,11 @@ def submit(
     if staleness_threshold is not None:
         argv += ["--staleness-threshold", str(staleness_threshold)]
 
-    output = cli.cpu([*argv, "--check-only"], cwd=runtime, timeout=300).strip().splitlines()
+    if mode in FAIR_MODES:
+        runner = runtime / "weaver_run/reference_site/spatial_fair.py"
+        argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root)]
+    output = cli.cpu([*argv, "--check-only"], cwd=runtime,
+                     timeout=1200 if mode == "fair-short-batch" else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
     cli.require(

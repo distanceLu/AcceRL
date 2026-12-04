@@ -562,9 +562,10 @@ def main():
     if sys.argv[1:2] == ['rlinf-spatial10']:
         sys.path.insert(0, str(CHECKOUT))
         from weaver_run.reference_site.rlinf_spatial_modes import MODES
+        from weaver_run.reference_site.spatial_fair import FAIR_MODES
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *MODES), required=True)
+        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *MODES, *FAIR_MODES), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)
