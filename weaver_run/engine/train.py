@@ -918,6 +918,7 @@ class ReplayBufferActor:
         else:
             validated = {}
         self.fresh_store.commit(token, sample_ids)
+        import os
         if os.environ.get('ACCERL_POLICY_ACTION_BUDGET'):
             from spatial_action_comparison import consumed_sample_counts
             self.telemetry.event('spatial_training_consumed', actual_batch=len(sample_ids),
