@@ -105,7 +105,7 @@ def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=Non
     if model_free_parity:
         from .model_free_cuda_parity import diagnostic_plan
         plan = diagnostic_plan(commit, runtime, root, sid)
-        filename = "model_free_cuda_parity.py"
+        filename = "model_free_inference_abba.py"
         timeout = plan["queue_seconds"]
     else:
         plan = make_plan(commit, runtime, root, sid, reuse_panels_dir=reuse_panels_dir,
