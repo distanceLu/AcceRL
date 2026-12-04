@@ -1070,6 +1070,9 @@ def run(args):
                'stop_authorization': 'user authorized new JIT GPU training; manual stop with no automatic date or duration',
                'measurement': {'anchor': 'manual_stop', 'four_hour_cutoff_enabled': False, 'stop_at_ns': None},
                'stop_trigger': None, 'run_id': None, 'last_synchronized_epochs': 0}
+    if getattr(args, 'comparison_deadline_unix', None):
+        receipt.update(stop_authorization='one million executed policy actions or 24h from queue start',
+                       comparison_deadline_unix=args.comparison_deadline_unix)
     if getattr(args,'stop_control',None) is not None:
         receipt['stop_authorization']='explicit user calendar stop; see bound stop_control and revision history'
     atomic_json(receipt_path, receipt)
@@ -1120,6 +1123,8 @@ def run(args):
                                       monotonic_now=now,job_id=job_id)
             else:
                 measurement_due = False  # No automatic training duration in this deployment.
+            cutoff = getattr(args, 'comparison_deadline_unix', None)
+            wall_stop = cutoff is not None and time.time() >= cutoff - args.post_stop_grace_seconds - 120
             cause = (('exact_user_stop_flag' if stop_evidence['kind'] == 'manual'
                       else stop_evidence['kind']) if stop_evidence else
                      'runner_error_state' if runner_failed else

@@ -162,6 +162,9 @@ An uninitialized pool is unknown, never a zero-sized exhausted budget.
         stopped=owner.get('stopped', False), failure=owner.get('failure'),
         conservative_unknown_env_steps=scheduler.get('conservative_unknown_env_steps', 0),
         episodes_cancelled=scheduler.get('episodes_cancelled', 0))
+    if 'policy_action_budget' in scheduler:
+        result.update(policy_action_budget=scheduler['policy_action_budget'], known_action_steps=scheduler['known_action_steps'],
+                      known_reset_steps=scheduler['known_reset_steps'])
     if scheduler.get('train_task_id') is not None:
         result['train_task_scope'] = dict(task_id=scheduler['train_task_id'],
             registered_states=scheduler['state_count'], pool_sha256=scheduler['state_asset_sha256'],

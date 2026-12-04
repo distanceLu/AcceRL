@@ -78,7 +78,7 @@ class InitialStateScheduler:
                  max_env_steps: int = 11000, checkpoint_path: str | Path | None = None,
                  state_asset_sha256: str | None = None, *, snapshot: dict | None = None,
                  action_horizons_by_state: list[int] | None = None,
-                 train_task_id: int | None = None,
+                 train_task_id: int | None = None, policy_action_budget: int | None = None,
                  wal_compact_interval_seconds: float = 0.0):
         _integer("state_count", state_count, 1)
         _integer("seed", seed)
@@ -94,6 +94,9 @@ class InitialStateScheduler:
                 raise ValueError("state_asset_sha256 must be a lowercase SHA256 hex digest")
         self.config = dict(state_count=state_count, seed=seed, max_env_steps=max_env_steps,
                            state_asset_sha256=state_asset_sha256)
+        if policy_action_budget is not None:
+            _integer("policy_action_budget", policy_action_budget, 1)
+            self.config["policy_action_budget"] = policy_action_budget
         self._eligible = range(state_count)
         if train_task_id is not None:
             if type(train_task_id) is not int or not 0 <= train_task_id < 10 or state_count != 500:
@@ -440,6 +443,9 @@ class InitialStateScheduler:
         used = self._known_action_steps + self._known_reset_steps + self._unknown_env_steps
         available = self.config["max_env_steps"] - used - self._reserved_env_steps
         action_limit = min(max_action_steps, available - reset_steps)
+        if "policy_action_budget" in self.config:
+            reserved_actions = sum(lease["max_action_steps"] for lease in self._inflight.values())
+            action_limit = min(action_limit, self.config["policy_action_budget"] - self._known_action_steps - reserved_actions)
         if action_limit <= 0:
             self._last_block_reason = ("inflight_reservations" if self._inflight
                                        else "insufficient_budget_for_reset_and_one_action")

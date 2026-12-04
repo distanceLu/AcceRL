@@ -63,7 +63,11 @@ class ModelFreeRuntime:
         success = self.rollout_success()
         if self.requested_stop():
             return 'requested_stop'
-        if '99' in success['crossings']:
+        if 'policy_action_budget' in self.last_budget:
+            if (self.last_budget['known_action_steps'] == self.last_budget['policy_action_budget']
+                    and self.last_budget['active_real'] == 0 and self.last_budget['episodes_inflight'] == 0):
+                return 'policy_action_budget_exhausted'
+        elif '99' in success['crossings']:
             return 'rollout_success_target_reached'
         if self.max_policy_updates is not None and policy_step is not None and policy_step >= self.max_policy_updates:
             return 'policy_update_cap_reached'

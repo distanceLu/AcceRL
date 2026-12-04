@@ -3,7 +3,7 @@
 ROLLOUT_TARGET_REASON = 'rollout_success_target_reached'
 POLICY_UPDATE_CAP_REASON = 'policy_update_cap_reached'
 LEGACY_VALIDATION_REASONS = ('fixed_validation_plateau', 'fixed_validation_target_reached')
-AUTOMATIC_REASONS = ('real_budget_exhausted', ROLLOUT_TARGET_REASON, POLICY_UPDATE_CAP_REASON, *LEGACY_VALIDATION_REASONS)
+AUTOMATIC_REASONS = ('real_budget_exhausted', 'policy_action_budget_exhausted', ROLLOUT_TARGET_REASON, POLICY_UPDATE_CAP_REASON, *LEGACY_VALIDATION_REASONS)
 
 
 def rollout_target_config():
@@ -95,10 +95,17 @@ def validate_automatic_completion(details, state, stop_flag=None):
                 'rollout statistics belong to a different run')
         require(snapshot['total_env_steps'] + snapshot['total_episodes_processed'] * budget['reset_steps']
                 <= budget['consumed_env_steps'], 'rollout actions and resets exceed consumed budget')
-        require(('99' in snapshot['crossings']) == (reason == ROLLOUT_TARGET_REASON),
+        require(('policy_action_budget' in budget or ('99' in snapshot['crossings']) == (reason == ROLLOUT_TARGET_REASON)),
                 'rollout crossing disagrees with stop decision')
         require(natural(details.get('global_step')), 'missing final Policy step')
         receipt['model_free_success'] = snapshot
+    if reason == 'policy_action_budget_exhausted' or 'policy_action_budget' in budget:
+        from spatial_action_comparison import ACTION_BUDGET, PHYSICAL_LIMIT
+        require(reason == 'policy_action_budget_exhausted' and state.get('spatial_comparison') is True
+                and budget.get('policy_action_budget') == budget.get('known_action_steps') == ACTION_BUDGET
+                and natural(budget.get('known_reset_steps')) and budget['max_env_steps'] == PHYSICAL_LIMIT
+                and budget['known_action_steps'] + budget['known_reset_steps'] == budget['consumed_env_steps'],
+                'executed action budget and physical steps disagree')
     if reason == 'real_budget_exhausted':
         require(budget.get('budget_exhausted') is True
                 and budget['available_env_steps'] <= budget['reset_steps'], 'budget is not exhausted')

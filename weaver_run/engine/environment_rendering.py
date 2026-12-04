@@ -125,6 +125,11 @@ def render_worker_options(render_bindings, replica, worker_label, *, environ=Non
              'PYOPENGL_PLATFORM': backend, 'CUDA_VISIBLE_DEVICES': '',
              'RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES': '1',
              'ACCERL_RENDER_WORKER': worker_label}
+    if 'ACCERL_POLICY_ACTION_BUDGET' in env:
+        if backend != 'egl':
+            raise RuntimeError('Spatial comparison requires EGL')
+        child.update(ACCERL_POLICY_ACTION_BUDGET=env['ACCERL_POLICY_ACTION_BUDGET'],
+                     PYTHONPATH=env['PYTHONPATH'])
     if backend == 'egl':
         if type(replica) is not int or not 0 <= replica < len(render_bindings):
             raise ValueError('Renderer must follow an allocated Policy inference replica')
@@ -183,6 +188,9 @@ def verify_environment_renderer():
     receipt = dict(backend=backend, physics='cpu', pid=os.getpid(), time_ns=time.time_ns(),
                    worker=os.environ.get('ACCERL_RENDER_WORKER'), requested=binding, actual=actual,
                    cuda_visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'))
+    if 'ACCERL_POLICY_ACTION_BUDGET' in os.environ:
+        from spatial_action_comparison import mapped_engine
+        receipt['physics_engine'] = mapped_engine()
     root = os.environ.get('ACCERL_EXPERIMENT_ROOT')
     if root and receipt['worker']:
         directory = Path(root)/'rendering'

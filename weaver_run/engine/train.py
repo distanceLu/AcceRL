@@ -918,6 +918,20 @@ class ReplayBufferActor:
         else:
             validated = {}
         self.fresh_store.commit(token, sample_ids)
+        if os.environ.get('ACCERL_POLICY_ACTION_BUDGET'):
+            from collections import Counter
+            ages, uses = Counter(), Counter()
+            valid_tokens = 0
+            version = self.fresh_store.versions[0]
+            for sid in sample_ids:
+                sample = self.fresh_store.samples[sid]
+                segment = self.fresh_store.segments[sample['segment_id']]
+                ages[version - records[sid]['generation_policy_version']] += 1
+                uses[sample['uses']] += 1
+                valid_tokens += int(segment.action_mask[sample['index']].sum())
+            self.telemetry.event('spatial_training_consumed', actual_batch=len(sample_ids),
+                details=dict(policy_version=version, policy_lag_histogram=dict(ages),
+                             successful_use_histogram=dict(uses), valid_action_tokens=valid_tokens))
         for sample_id in sample_ids:
             record = records.pop(sample_id)
             if validated:
@@ -5183,6 +5197,10 @@ def main(args):
                 result = ray.get(trainer_group[0].save_parallel_snapshot.remote(
                     snapshot_dir, reason, metadata))
             print("[Active-model checkpoint] " + json.dumps(result, ensure_ascii=False), flush=True)
+    pending_action_milestones = []
+    if os.environ.get("ACCERL_POLICY_ACTION_BUDGET"):
+        from spatial_action_comparison import MILESTONES, preserve_milestone
+        pending_action_milestones = list(MILESTONES[:-1])
     publish_snapshot("initial")
     if snapshot_dir and pipeline_config.initial_state_enabled:
         from checkpoint_evaluation import preserve_initial_checkpoint
@@ -5365,6 +5383,11 @@ def main(args):
         if model_free_runtime is not None:
             boundary_reason = model_free_runtime.before_update(global_step,
                 prepare_update=autotune_runtime.before_update if autotune_runtime is not None else None)
+            while (pending_action_milestones and model_free_runtime.last_budget.get("known_action_steps", 0)
+                   >= pending_action_milestones[0]):
+                threshold = pending_action_milestones.pop(0)
+                publish_snapshot("action_milestone")
+                preserve_milestone(snapshot_dir, threshold)
             if boundary_reason is not None:
                 automatic_completion_reason = boundary_reason
                 break
@@ -5828,6 +5851,8 @@ def main(args):
         ray.get([replay.stop_inventory_refill.remote() for replay in replay_buffers])
     completion_reason, completion_fields = finish_collection(completion_reason, global_step, completed_epochs)
     publish_snapshot("final", completion_fields)
+    if completion_reason == 'policy_action_budget_exhausted':
+        preserve_milestone(snapshot_dir, MILESTONES[-1])
     experiment.event("experiment_completed", details={"global_step": global_step,
                      "completed_epochs": completed_epochs,
                      "service_plan": service_plan.to_dict(), "world_backend_config": world_config.to_dict(),

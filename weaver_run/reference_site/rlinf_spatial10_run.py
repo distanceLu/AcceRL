@@ -532,9 +532,10 @@ def _isolated_engine_path(root):
     return os.pathsep.join(filter(None, (str(directory), os.environ.get("PYTHONPATH"))))
 
 
-def _run_weaver_public_p0_host(root, *, task5=False, suite337=False):
+def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
+                               greedy_only=False, deadline_unix=None):
     evaluator = Path(__file__).with_name("weaver_spatial_p0_eval.py")
-    modes = ["greedy"] if task5 else ["greedy", "stochastic"]
+    modes = ["greedy"] if task5 or greedy_only else ["greedy", "stochastic"]
     reference = _stage1c_reference(all_cases=suite337) if task5 or suite337 else {}
     engine_path = _isolated_engine_path(root) if reference else None
     for name in ("tmp", "home", "cache/hf", "weaver-libero-config"):
@@ -585,14 +586,33 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False):
             PYTHONDONTWRITEBYTECODE="1",
         )
         if reference:
-            cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name), "--mujoco-337-package", str(MUJOCO_337)]
+            if not greedy_only:
+                cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name)]
+            cmd += ["--mujoco-337-package", str(MUJOCO_337)]
             env["PYTHONPATH"] = engine_path
-        subprocess.run(cmd, env=env, check=True)
+        if weights is not None:
+            cmd += ["--weights", str(weights), "--policy-step", str(policy_step)]
+        timeout = None
+        if deadline_unix is not None:
+            timeout = int(deadline_unix - time.time())
+            if timeout <= 0:
+                raise TimeoutError("Comparison reached its wall-clock limit before evaluator launch")
+            cmd += ["--timeout-seconds", str(timeout)]
+        subprocess.run(cmd, env=env, check=True, timeout=timeout)
         return out_path
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         shard_paths = list(pool.map(run_shard, reference or range(4)))
     merged = merge_eval_shards(shard_paths, modes)
+    if weights is not None:
+        wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes}
+        rows = merged["rows"]
+        if len(rows) != 500 * len(modes) or {row["pair_id"] for row in rows} != set(wanted):
+            raise RuntimeError("Frozen comparison panel has duplicated or missing cases")
+        for row in rows:
+            if any(row[field] != wanted[row["pair_id"]][field] for field in
+                   ("initial_state_hash", "task_id", "initial_state_id", "env_seed", "action_seed", "mode")):
+                raise RuntimeError(f"Frozen comparison identity changed for {row['pair_id']}")
     if task5:
         originals = {r["pair_id"]:r for cases in reference.values() for r in cases}
         rows = merged["rows"]

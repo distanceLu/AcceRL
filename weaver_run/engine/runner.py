@@ -354,6 +354,12 @@ def formal_environment(state, data, pre):
         env['ACCERL_PIPELINE_CONFIG'] = state['pipeline_config_path']
     if state.get('experiment_root'):
         env['ACCERL_EXPERIMENT_ROOT'] = state['experiment_root']
+    if state.get('spatial_comparison'):
+        from spatial_action_comparison import ACTION_BUDGET, engine_overlay
+        overlay = engine_overlay(Path(state['experiment_root']))
+        env.update(ACCERL_POLICY_ACTION_BUDGET=str(ACTION_BUDGET), ACCERL_ENV_RENDER_BACKEND='egl',
+                   MUJOCO_GL='egl', PYOPENGL_PLATFORM='egl')
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(overlay), env.get('PYTHONPATH'))))
     env.update(cost_scheduler_environment_configuration(state, data))
     env['ACCERL_BATCH_AUTOTUNE']=str(int(state.get('batch_autotune',False)))
     env['ACCERL_TRAJECTORY_JIT']=str(int(state.get('trajectory_jit',False)))
@@ -470,6 +476,9 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
              'git_commit':revision(ROOT)}
     state.update(candidate='weaver_integrated_v1', experiment_root=str(safe.MASTER), source_path=str(SOURCE))
     state.update(selected)
+    record_path = safe.MASTER / 'experiment.json'
+    if record_path.is_file() and json.loads(record_path.read_bytes()).get('spatial_comparison'):
+        state['spatial_comparison'] = True
     if trainer_mps_percent != 100:
         state['mps_active_thread_caps'] = {'policy_trainer':trainer_mps_percent, 'policy_infer':100}
     state['fixed_validation_config']=validation

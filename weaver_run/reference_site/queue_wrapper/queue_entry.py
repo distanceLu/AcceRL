@@ -152,6 +152,19 @@ def run(args):
     for relative in ('policy_eval', 'training_queue_receipt.json'):
         if os.path.lexists(args.root / relative):
             raise ValueError('Existing evaluation output cannot be reused: ' + relative)
+    comparison = getattr(args, 'spatial_comparison', False)
+    if comparison:
+        if not training.read_json(args.root / 'experiment.json').get('spatial_comparison'):
+            raise ValueError('Missing pinned Spatial comparison experiment')
+        sys.path.insert(0, str(args.source))
+        from spatial_action_comparison import engine_overlay
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=args.root) as temp:
+            overlay = engine_overlay(Path(temp))
+            verification_env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(overlay), str(args.source))),
+                                    CUDA_VISIBLE_DEVICES='', MUJOCO_GL='egl', PYOPENGL_PLATFORM='egl')
+            subprocess.run([sys.executable, '-Bc', 'from spatial_action_comparison import mapped_engine; print(mapped_engine())'],
+                           env=verification_env, check=True, timeout=60)
     if args.validate_only:
         verified = training.validate(args.source, args.root, args.git_commit,**training.mode_kwargs(args))
         if workers_per_gpu != 1:
@@ -162,6 +175,8 @@ def run(args):
                      valid=True, outputs_created=False)
         return 0
     started = time.monotonic()
+    if comparison:
+        args.comparison_deadline_unix = time.time() + 24 * 3600
     training_exit = training.run(args)
     receipt_path = args.root / 'queue_receipt.json'
     receipt = training.read_json(receipt_path)
@@ -176,6 +191,8 @@ def run(args):
         training.atomic_json(receipt_path, receipt)
         return 1
 
+    if comparison:
+        return run_comparison_evaluation(args, receipt, receipt_path)
     if getattr(args, 'skip_final_evaluation', False):
         receipt.update(state='succeeded', all_owned_exited=True,
             evaluation={'skipped':True,'reason':'user_requested_no_final_evaluation_for_infra_trials',
@@ -278,8 +295,46 @@ def run(args):
     return 0 if receipt['state'] == 'succeeded' else 1
 
 
+def run_comparison_evaluation(args, receipt, receipt_path):
+    deadline = args.comparison_deadline_unix
+    evaluator = Path(__file__).resolve().parents[1] / "weaver_spatial_campaign_eval.py"
+    command = [sys.executable, "-Bu", str(evaluator), "--root", str(args.root), "--deadline", str(deadline)]
+    receipt.update(state="evaluating", evaluation={"argv": command, "wall_deadline_unix": deadline})
+    training.atomic_json(receipt_path, receipt)
+    child = None
+    signals = []
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda number, frame: signals.append(number))
+        if time.time() >= deadline - 10:
+            raise TimeoutError("No time left for the paired frozen panel")
+        child = subprocess.Popen(command, cwd=args.source, start_new_session=True)
+        while child.poll() is None:
+            if signals or time.time() >= deadline - 10:
+                raise TimeoutError("Comparison stopped by request or wall limit")
+            time.sleep(1)
+        if child.returncode or not training.read_json(args.root / "spatial_comparison.json").get("complete"):
+            raise RuntimeError(f"Frozen milestone evaluation did not complete: {child.returncode}")
+        receipt.update(state="succeeded", all_owned_exited=True)
+        receipt["evaluation"]["completed_episode_records"] = 2500
+        return 0
+    except Exception as error:
+        receipt.update(state="failed", evaluation_error=repr(error))
+        return 1
+    finally:
+        if child is not None and child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        training.atomic_json(receipt_path, receipt)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--spatial-comparison', action='store_true')
     parser.add_argument('--skip-final-evaluation',action='store_true')
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--root', '--experiment-root', dest='root', type=Path, required=True)

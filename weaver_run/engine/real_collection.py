@@ -107,6 +107,8 @@ class RealCollectionCoordinator:
                 max_env_steps=self.pipeline_config.real_env_step_budget,
                 checkpoint_path=checkpoint, state_asset_sha256=pool['sha256'],
                 action_horizons_by_state=state_horizons,
+                policy_action_budget=int(os.environ["ACCERL_POLICY_ACTION_BUDGET"])
+                                    if "ACCERL_POLICY_ACTION_BUDGET" in os.environ else None,
                 train_task_id=self.pipeline_config.train_task_id,
                 wal_compact_interval_seconds=15.0)
             self.initial_state_pool = copied_pool
