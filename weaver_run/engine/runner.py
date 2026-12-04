@@ -357,6 +357,8 @@ def formal_environment(state, data, pre):
     if state.get('spatial_comparison'):
         from spatial_action_comparison import ACTION_BUDGET, engine_overlay
         overlay = engine_overlay(Path(state['experiment_root']))
+        if state.get('spatial_short_run'):
+            env['ACCERL_SPATIAL_SHORT_RUN'] = '1'
         env.update(ACCERL_POLICY_ACTION_BUDGET=str(ACTION_BUDGET), ACCERL_ENV_RENDER_BACKEND='egl',
                    MUJOCO_GL='egl', PYOPENGL_PLATFORM='egl')
         env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(overlay), env.get('PYTHONPATH'))))
@@ -477,8 +479,12 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     state.update(candidate='weaver_integrated_v1', experiment_root=str(safe.MASTER), source_path=str(SOURCE))
     state.update(selected)
     record_path = safe.MASTER / 'experiment.json'
-    if record_path.is_file() and json.loads(record_path.read_bytes()).get('spatial_comparison'):
-        state['spatial_comparison'] = True
+    if record_path.is_file():
+        record = json.loads(record_path.read_bytes())
+        if record.get('spatial_comparison'):
+            state['spatial_comparison'] = True
+            if record.get('spatial_short_run'):
+                state['spatial_short_run'] = True
     if trainer_mps_percent != 100:
         state['mps_active_thread_caps'] = {'policy_trainer':trainer_mps_percent, 'policy_infer':100}
     state['fixed_validation_config']=validation

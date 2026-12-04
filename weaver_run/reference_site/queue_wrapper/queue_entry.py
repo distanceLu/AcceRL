@@ -154,9 +154,17 @@ def run(args):
         if os.path.lexists(args.root / relative):
             raise ValueError('Existing evaluation output cannot be reused: ' + relative)
     comparison = getattr(args, 'spatial_comparison', False)
+    short_run = getattr(args, 'spatial_short_run', False)
+    if short_run and not comparison:
+        raise ValueError('Spatial short runs require the isolated comparison setup')
     if comparison:
-        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=86400)
-        if not training.read_json(args.root / 'experiment.json').get('spatial_comparison'):
+        sys.path.insert(0, str(args.source))
+        from spatial_short_run import HARD_LIMIT_SECONDS
+        comparison_limit = HARD_LIMIT_SECONDS if short_run else 86400
+        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=comparison_limit)
+        record = training.read_json(args.root / 'experiment.json')
+        if (not record.get('spatial_comparison') or record.get('spatial_short_run', False) != short_run
+                or record.get('wall_limit_seconds') != comparison_limit):
             raise ValueError('Missing pinned Spatial comparison experiment')
         sys.path.insert(0, str(args.source))
         from spatial_action_comparison import engine_overlay
@@ -183,7 +191,7 @@ def run(args):
         return 0
     started = time.monotonic()
     if comparison:
-        args.comparison_deadline_unix = started_wall + 24 * 3600 - 30
+        args.comparison_deadline_unix = started_wall + comparison_limit - 30
     training_exit = training.run(args)
     receipt_path = args.root / 'queue_receipt.json'
     receipt = training.read_json(receipt_path)
@@ -198,6 +206,17 @@ def run(args):
         training.atomic_json(receipt_path, receipt)
         return 1
 
+    if short_run:
+        from spatial_short_run import build_report
+        report = build_report(args.root, receipt)
+        report.update(precision=record['training_precision'], git_commit=record['git_commit'],
+                      real_training_action_horizons_by_task=record['real_training_action_horizons_by_task'])
+        training.atomic_json(args.root/'spatial_short_run.json', report)
+        receipt.update(state='succeeded', ordered_phases=['training', 'final_checkpoint_cpu_audit', 'short_run_report'],
+                       evaluation_budget_seconds=0, evaluation={'skipped': True, 'reason':'separately_scheduled_frozen_panel'},
+                       short_run_report=str(args.root/'spatial_short_run.json'))
+        training.atomic_json(receipt_path, receipt)
+        return 0
     if comparison:
         return run_comparison_evaluation(args, receipt, receipt_path)
     if getattr(args, 'skip_final_evaluation', False):
@@ -342,6 +361,7 @@ def run_comparison_evaluation(args, receipt, receipt_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spatial-comparison', action='store_true')
+    parser.add_argument('--spatial-short-run', action='store_true')
     parser.add_argument('--skip-final-evaluation',action='store_true')
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--root', '--experiment-root', dest='root', type=Path, required=True)

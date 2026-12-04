@@ -1,0 +1,119 @@
+"""Clock, immutable checkpoint identities and sampled GPU evidence for Spatial short runs."""
+from collections import Counter, defaultdict
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+HARD_LIMIT_SECONDS = 1680
+STEADY_SECONDS = 720
+WARMUP_UPDATES = 8
+SAVE_RESERVE_SECONDS = 300
+
+
+def connect(data):
+    return sqlite3.connect((data / 'collection.sqlite').resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+
+
+def publication_rows(db, run_id):
+    rows = db.execute("SELECT model_version, details_json FROM events WHERE run_id=? AND workload IS NULL "
+                      "AND kind='weight_publication_committed' ORDER BY ts_ns", (run_id,))
+    out = {}
+    for step, raw in rows:
+        event = json.loads(raw)
+        if event['kind'] == 'policy':
+            out[int(step)] = event['ack_completed_ns']
+    return out
+
+
+def measurement_due(receipt, directory, now_ns):
+    measurement = receipt['short_measurement']
+    if 'start_ns' not in measurement:
+        if not receipt.get('run_id') or receipt['last_synchronized_epochs'] < WARMUP_UPDATES:
+            return False
+        autotune = directory / 'batch_autotune.json'
+        if not autotune.is_file():
+            return False
+        calibration = json.loads(autotune.read_bytes())
+        if not calibration['decision']['frozen']:
+            return False
+        # The first observation can lag one update. Bind to an acknowledged version
+        # at or after calibration instead of backdating to an unverified warm-up.
+        step = max(WARMUP_UPDATES, calibration['policy_step'])
+        with closing(connect(directory)) as db:
+            anchor = publication_rows(db, receipt['run_id']).get(step)
+        if anchor is None:
+            return False
+        measurement.update(start_ns=anchor, policy_step=step, steady_seconds=STEADY_SECONDS)
+    return now_ns >= measurement['start_ns'] + STEADY_SECONDS * 10**9
+
+
+def weights(directory, run_id, reason):
+    manifest = directory / 'manifest.json'
+    info = json.loads(manifest.read_bytes())
+    path = directory / 'latest_weights.pt'
+    step = info['steps']['policy']
+    if (info['reason'] != reason or info['metadata']['run_id'] != run_id or
+            (reason == 'initial' and step != 0) or (reason == 'final' and step <= 0)
+            or info['weights_bytes'] != path.stat().st_size):
+        raise ValueError(f'Unexpected short-run checkpoint: {directory}')
+    hasher = hashlib.sha256()
+    with path.open('rb') as handle:
+        for block in iter(lambda: handle.read(4*1024*1024), b''):
+            hasher.update(block)
+    return dict(path=str(path), manifest=str(manifest), policy_step=step, sha256=hasher.hexdigest(),
+                bytes=info['weights_bytes'], budget=info['metadata'].get('budget_status'))
+
+
+def build_report(root, receipt):
+    data = root / 'formal_v3/training'
+    run_id = receipt['run_id']
+    initial = weights(data / 'checkpoints_initial', run_id, 'initial')
+    final = weights(data / 'checkpoints', run_id, 'final')
+    window = receipt['short_measurement']
+    report = dict(run_id=run_id, initial=initial, final=final, source_sqlite=str(data/'collection.sqlite'),
+                  gpu={}, steady_window={'complete':False}, stop_trigger=receipt.get('stop_trigger'))
+    with closing(connect(data)) as db:
+        bind = db.execute("SELECT details_json FROM events WHERE run_id=? AND workload IS NULL AND kind='trainer_mps_verified' LIMIT 1",
+                          (run_id,)).fetchone()
+        report['mps'] = json.loads(bind[0]) if bind else None
+        if 'start_ns' not in window:
+            return report
+        start, first = window['start_ns'], window['policy_step']
+        publications = publication_rows(db, run_id)
+        target = start + STEADY_SECONDS * 10**9
+        last = next((s for s,t in publications.items() if t >= target), final['policy_step'])
+        end = publications[last]
+        report['steady_window'] = dict(first_policy_step_exclusive=first,last_policy_step_inclusive=last,
+            start_ack_ns=start,end_ack_ns=end,elapsed_seconds=(end-start)/1e9,complete=end >= target,
+            updates=last-first,updates_per_minute=(last-first)*60e9/(end-start) if end > start else 0)
+        by_card = defaultdict(list)
+        for raw, in db.execute("SELECT payload_json FROM system_samples WHERE run_id=? AND ts_ns>? AND ts_ns<=?", (run_id,start,end)):
+            for gpu in json.loads(raw)['gpus']:
+                by_card[str(gpu['physical_gpu'])].append(gpu)
+        for card, rows in by_card.items():
+            summary = {'samples':len(rows)}
+            for out, key in [('mean_power_w','power_watts'),('mean_gpu_busy_percent','gpu_busy_percent'),
+                             ('mean_memory_controller_busy_percent','memory_controller_busy_percent')]:
+                values = [row[key] for row in rows if isinstance(row.get(key), (int,float))]
+                summary[out] = sum(values)/len(values) if values else None
+            report['gpu'][card] = summary
+        totals, lags = Counter(), Counter()
+        for raw, in db.execute("SELECT details_json FROM events WHERE run_id=? AND workload IS NULL "
+                               "AND kind='spatial_training_consumed' AND ts_ns>? AND ts_ns<=?", (run_id,start,end)):
+            item = json.loads(raw)
+            for field in ('unique_valid_actions','consumed_valid_actions','valid_action_tokens'):
+                totals[field] += item[field]
+            lags.update(item['policy_lag_histogram'])
+        report['learner'] = dict(**totals, policy_lag_histogram=dict(lags))
+        selected = {'Train/Learning_Rate/Policy','Loss/Policy','Loss/Value','Metrics/KL_Divergence','Metrics/Entropy'}
+        training_metrics = defaultdict(list)
+        for raw, in db.execute("SELECT details_json FROM events WHERE run_id=? AND workload IS NULL "
+                               "AND kind='metric' AND ts_ns>? AND ts_ns<=?", (run_id,start,end)):
+            row = json.loads(raw)
+            if row.get('tag') in selected:
+                training_metrics[row['tag']].append(row['value'])
+        report['training_metrics'] = {k:dict(count=len(v), first=v[0],last=v[-1],minimum=min(v),maximum=max(v))
+                                      for k,v in training_metrics.items()}
+    return report

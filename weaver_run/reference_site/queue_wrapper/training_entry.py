@@ -1058,8 +1058,10 @@ def run(args):
     if (os.environ.get('CUDA_VISIBLE_DEVICES') != ','.join(GPUS)
             or os.environ.get('CUDA_MPS_PIPE_DIRECTORY') != PIPE):
         raise ValueError('Queue GPU/MPS environment does not match the validated receipt')
+    short_run = getattr(args, 'spatial_short_run', False)
     if getattr(args, 'spatial_comparison', False):
-        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=86400)
+        from spatial_short_run import HARD_LIMIT_SECONDS, SAVE_RESERVE_SECONDS, measurement_due as short_measurement_due
+        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=HARD_LIMIT_SECONDS if short_run else 86400)
     expected_mode = '1' if budgets['expected_queue_manual'] else '0'
     if (os.environ.get('EXPERIMENT_QUEUE_MANUAL') != expected_mode
             or os.environ.get('EXPERIMENT_QUEUE_TIMEOUT_SECONDS') != str(budgets['expected_queue_timeout_seconds'])):
@@ -1078,6 +1080,9 @@ def run(args):
                'stop_trigger': None, 'run_id': None, 'last_synchronized_epochs': 0}
     if getattr(args, 'comparison_deadline_unix', None):
         receipt.update(stop_authorization='one million executed policy actions or 24h from queue start',
+                       comparison_deadline_unix=args.comparison_deadline_unix)
+    if short_run:
+        receipt.update(short_measurement={}, stop_authorization='short-run publication window with reserved checkpoint time',
                        comparison_deadline_unix=args.comparison_deadline_unix)
     if getattr(args,'stop_control',None) is not None:
         receipt['stop_authorization']='explicit user calendar stop; see bound stop_control and revision history'
@@ -1130,10 +1135,13 @@ def run(args):
             else:
                 measurement_due = False  # No automatic training duration in this deployment.
             cutoff = getattr(args, 'comparison_deadline_unix', None)
-            wall_stop = cutoff is not None and time.time() >= cutoff - args.post_stop_grace_seconds - 120
+            save_reserve = SAVE_RESERVE_SECONDS if short_run else args.post_stop_grace_seconds + 120
+            wall_stop = cutoff is not None and time.time() >= cutoff - save_reserve
+            short_done = short_run and short_measurement_due(receipt, data/'training', time.time_ns())
             cause = (('exact_user_stop_flag' if stop_evidence['kind'] == 'manual'
                       else stop_evidence['kind']) if stop_evidence else
                      'runner_error_state' if runner_failed else
+                     'short_steady_window_elapsed' if short_done else
                      'spatial_comparison_wall_limit' if wall_stop else
                      ('user_authorized_calendar_stop' if calendar else 'user_authorized_measurement_complete') if measurement_due else
                      stop_cause(signal_number=received[0] if received else None))

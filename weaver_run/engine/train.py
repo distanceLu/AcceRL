@@ -5189,7 +5189,7 @@ def main(args):
                     snapshot_dir, reason, metadata))
             print("[Active-model checkpoint] " + json.dumps(result, ensure_ascii=False), flush=True)
     pending_action_milestones = []
-    if os.environ.get("ACCERL_POLICY_ACTION_BUDGET"):
+    if os.environ.get("ACCERL_POLICY_ACTION_BUDGET") and not os.environ.get('ACCERL_SPATIAL_SHORT_RUN'):
         from spatial_action_comparison import MILESTONES, preserve_milestone
         pending_action_milestones = list(MILESTONES[:-1])
     publish_snapshot("initial")
@@ -5842,7 +5842,7 @@ def main(args):
         ray.get([replay.stop_inventory_refill.remote() for replay in replay_buffers])
     completion_reason, completion_fields = finish_collection(completion_reason, global_step, completed_epochs)
     publish_snapshot("final", completion_fields)
-    if completion_reason == 'policy_action_budget_exhausted':
+    if completion_reason == 'policy_action_budget_exhausted' and not os.environ.get('ACCERL_SPATIAL_SHORT_RUN'):
         preserve_milestone(snapshot_dir, MILESTONES[-1])
     experiment.event("experiment_completed", details={"global_step": global_step,
                      "completed_epochs": completed_epochs,

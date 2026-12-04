@@ -1,0 +1,44 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from spatial_short_run import measurement_due, build_report
+
+
+class ShortRunTest(unittest.TestCase):
+    def test_idle_autotune_and_p8_warmup_are_excluded_and_checkpoints_survive(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            data = root/'formal_v3/training'
+            data.mkdir(parents=True)
+            clock=1_000_000_000
+            db=sqlite3.connect(data/'collection.sqlite')
+            db.execute("create table events(run_id,workload,kind,model_version,ts_ns,details_json)")
+            db.execute("create table system_samples(run_id,ts_ns,payload_json)")
+            for step in range(32):
+                t=(500+step*40)*clock
+                db.execute("insert into events values(?,null,?,?,?,?)",('mine','weight_publication_committed',str(step),t,json.dumps({'kind':'policy','ack_completed_ns':t})))
+            gpus=[{'physical_gpu':i,'power_watts':300+i,'gpu_busy_percent':92,'memory_controller_busy_percent':13,'memory_used_bytes':700} for i in range(4,8)]
+            db.execute("insert into system_samples values(?,?,?)",('mine',1000*clock,json.dumps({'gpus':gpus})))
+            db.commit();db.close()
+            record={'run_id':'mine','last_synchronized_epochs':7,'short_measurement':{}}
+            self.assertFalse(measurement_due(record,data,1000*clock))
+            record['last_synchronized_epochs']=8
+            self.assertFalse(measurement_due(record,data,1000*clock))
+            (data/'batch_autotune.json').write_text(json.dumps({'decision':{'frozen':True},'policy_step':8}))
+            self.assertFalse(measurement_due(record,data,1000*clock))
+            self.assertTrue(measurement_due(record,data,1540*clock))
+            for name,step,reason in [('checkpoints_initial',0,'initial'),('checkpoints',31,'final')]:
+                folder=data/name;folder.mkdir()
+                (folder/'latest_weights.pt').write_bytes(bytes([step]))
+                (folder/'manifest.json').write_text(json.dumps({'reason':reason,'steps':{'policy':step},'weights_bytes':1,
+                    'metadata':{'run_id':'mine','budget_status':{'known_action_steps':205},'args':{}}}))
+            report=build_report(root,record)
+            self.assertTrue(report['steady_window']['complete'])
+            self.assertEqual(report['steady_window']['first_policy_step_exclusive'],8)
+            self.assertEqual(report['steady_window']['last_policy_step_inclusive'],26)
+            self.assertEqual(report['final']['policy_step'],31)
+            self.assertEqual(report['gpu']['4']['mean_power_w'],304)
+            self.assertNotEqual(report['initial']['sha256'],report['final']['sha256'])
