@@ -126,7 +126,26 @@ def role_coverage(records, actors, rollouts):
             "by_gpu_host_pids": devices}
 
 
-def clients_by_device(snapshot, server, owned, gpu_uuids):
+def control(command, auth, retries):
+    """Retry a transient control socket send, keeping the authorized daemon identity fixed."""
+    for attempt, delay in enumerate((0, .5, 1.5, 3), 1):
+        if delay:
+            time.sleep(delay)
+            if mps_agent.mps_authorization(MPS_AUTH) != auth:
+                raise ValueError("MPS identity changed between control attempts")
+        try:
+            return mps_agent.query(["nvidia-cuda-mps-control"], command + "\n")
+        except RuntimeError as exc:
+            if str(exc).strip() != "Cannot send command to MPS control daemon process":
+                raise
+            retries.append(dict(command=command, attempt=attempt, time_ns=time.time_ns(), error=str(exc)))
+            if mps_agent.mps_authorization(MPS_AUTH) != auth:
+                raise ValueError("MPS identity changed during a transient query failure") from exc
+            if attempt == 4:
+                raise
+
+
+def clients_by_device(snapshot, server, owned, gpu_uuids, roles=None):
     """Resolve each registered CUDA context against the four leased UUIDs."""
     records = set()
     for line in snapshot.splitlines():
@@ -143,14 +162,26 @@ def clients_by_device(snapshot, server, owned, gpu_uuids):
         if not prefix.startswith("gpu-") or len(matches) != 1:
             raise ValueError(f"MPS device {fields[3]} did not identify a unique leased GPU")
         records.add((pid, owned[pid], matches[0]))
+        if roles is not None and len(fields) == 6:
+            name = fields[5].split(".", 1)[0]
+            if name in ("ray::EmbodiedFSDPActor", "ray::AsyncPPOEmbodiedFSDPActor"):
+                roles["actor"].add(owned[pid])
+            elif name in ("ray::MultiStepRolloutWorker", "ray::AsyncMultiStepRolloutWorker"):
+                roles["rollout"].add(owned[pid])
     return records
 
 
-def candidate_clients(root, server, *, probe=False):
+def candidate_clients(root, server, *, probe=False, auth=None, retries=None, roles=None):
     """Match active host MPS clients to this candidate and their CUDA device."""
     marker = (f"ACCERL_SHORT_PROBE={root}" if probe else
               f"ACCERL_ROLLOUT_COUNTER_DIR={root / 'rollout_counters'}").encode()
-    live = mps_agent.query(["nvidia-cuda-mps-control"], f"get_client_list {server}\n")
+    if auth is None:
+        auth = mps_agent.mps_authorization(MPS_AUTH)
+    if auth["server"]["pid"] != server:
+        raise ValueError("Unexpected MPS server identity")
+    if retries is None:
+        retries = []
+    live = control(f"get_client_list {server}", auth, retries)
     owned = {}
     for pid in map(int, live.split()):
         proc = Path("/proc") / str(pid)
@@ -166,8 +197,8 @@ def candidate_clients(root, server, *, probe=False):
     if owned and not probe:
         # NVML attributes peer memory mappings to multiple cards. The MPS server
         # reports the registered context's device in its own ps DEVICE column.
-        snapshot = mps_agent.query(["nvidia-cuda-mps-control"], f"ps -p {server}\n")
-        records = clients_by_device(snapshot, server, owned, sp.GPU_UUIDS)
+        snapshot = control(f"ps -p {server}", auth, retries)
+        records = clients_by_device(snapshot, server, owned, sp.GPU_UUIDS, roles)
     return owned, records
 
 
@@ -194,7 +225,7 @@ def prepare(root):
     shutil.copyfile(sp.BASE / "libero-config/config.yaml", root / "libero-config/config.yaml")
 
 
-def probe_ipc(root, server):
+def probe_ipc(root, auth, retries):
     """Choose the least shared mount that actually serves this CUDA context."""
     code = ("import torch,time; x=torch.ones(1,device='cuda:0'); torch.cuda.synchronize(); "
             "print('MPS context probe ready',flush=True); time.sleep(4)")
@@ -205,10 +236,10 @@ def probe_ipc(root, server):
             deadline = time.monotonic() + 18
             try:
                 while child.poll() is None and time.monotonic() < deadline:
-                    owned, _ = candidate_clients(root, server, probe=True)
+                    owned, _ = candidate_clients(root, auth["server"]["pid"], probe=True, auth=auth, retries=retries)
                     if owned:
                         return ipc
-                    time.sleep(.3)
+                    time.sleep(1)
             finally:
                 if child.poll() is None:
                     child.terminate()
@@ -234,6 +265,29 @@ def worker_pids(directory):
     return actors, rollouts
 
 
+def worker_mps_settings(entries):
+    valid_cap = b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100" in entries
+    valid_pipe = b"CUDA_MPS_PIPE_DIRECTORY=" + mps_agent.PIPE.encode() in entries
+    if not valid_cap or not valid_pipe:
+        raise ValueError("Unexpected worker MPS cap or pipe")
+    return dict(client_cap_pct=100, authorized_pipe_matches=True)
+
+
+def record_workers(root, filename, coverage, owned, ipc, server):
+    """Persist the first complete simultaneous registration, retaining only the two MPS settings."""
+    rows = []
+    for gpu, roles in coverage["by_gpu_host_pids"].items():
+        for role, (pid,) in roles.items():
+            proc = Path("/proc") / str(pid)
+            settings = worker_mps_settings((proc / "environ").read_bytes().split(b"\0"))
+            rows.append(dict(gpu_index=int(gpu), role=role, host_pid=pid, namespace_pid=owned[pid],
+                             pid_namespace=os.readlink(proc / "ns/pid"), **settings))
+    receipt = dict(time_ns=time.time_ns(), server=server, ipc=ipc, authorized_pipe=mps_agent.PIPE,
+                   host_pid_namespace=os.readlink("/proc/self/ns/pid"), workers=rows, **coverage)
+    sp.base_run.write_result(root / filename, receipt)
+    return receipt
+
+
 def train(root, spec):
     if os.getenv("CUDA_VISIBLE_DEVICES", "").split(",") != list(sp.GPU_UUIDS):
         raise ValueError("Training must run inside the four-card queue lease")
@@ -241,15 +295,16 @@ def train(root, spec):
         raise FileExistsError(f"Candidate output already used: {root}")
     prepare(root)
     sp.base_run.write_result(root / "short_plan.json", spec)
-    result = dict(spec, ok=False)
+    retries = []
+    result = dict(spec, ok=False, mps_control_retries=retries)
     telemetry = sp.GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
     try:
         auth = mps_agent.mps_authorization(MPS_AUTH)
         server = auth["server"]["pid"]
-        if (float(mps_agent.query(["nvidia-cuda-mps-control"], f"get_active_thread_percentage {server}\n")) != 100
-                or float(mps_agent.query(["nvidia-cuda-mps-control"], "get_default_active_thread_percentage\n")) != 100):
+        if (float(control(f"get_active_thread_percentage {server}", auth, retries)) != 100
+                or float(control("get_default_active_thread_percentage", auth, retries)) != 100):
             raise ValueError("Authorized MPS server cap changed")
-        ipc = probe_ipc(root, server) if spec["mps"] == "on" else "private"
+        ipc = probe_ipc(root, auth, retries) if spec["mps"] == "on" else "private"
         ns, env = sandbox(root, gpu=True, ipc=ipc)
         command = [*ns, str(sp.VENV / "bin/python"), "-Bu", str(Path(sp.__file__).resolve()),
                    "--output", str(root), "--inside", "train-rlinf", "--mode", spec["mode"]]
@@ -259,29 +314,42 @@ def train(root, spec):
         records, seen = set(), set()
         directory = root / "rollout_counters"
         mps_missed = 0
-        simultaneous = None
+        registration = simultaneous = None
         with subprocess.Popen(command, env=env) as child:
             try:
                 while child.poll() is None:
-                    owned, devices = candidate_clients(root, server)
+                    if simultaneous:
+                        # Both the MPS registration and the native GPU work are now proven.
+                        # Do not put continuous daemon traffic on the measured training window.
+                        child.wait()
+                        break
+                    roles = {"actor": set(), "rollout": set()}
+                    owned, devices = candidate_clients(root, server, auth=auth, retries=retries, roles=roles)
                     seen.update(owned)
                     records.update(devices)
                     if seen and spec["mps"] == "off":
                         raise RuntimeError("Off candidate attached an unexpected MPS client")
                     if spec["mps"] == "on":
+                        named = role_coverage(devices, roles["actor"], roles["rollout"])
+                        if named["complete"] and registration is None:
+                            registration = record_workers(root, "mps_registered_workers.json", named, owned, ipc, server)
                         actors, rollouts = worker_pids(directory)
                         current = role_coverage(devices, actors, rollouts)
                         if current["complete"] and simultaneous is None:
-                            simultaneous = dict(time_ns=time.time_ns(), **current)
+                            simultaneous = record_workers(root, "mps_active_workers.json", current, owned, ipc, server)
                         result["mps_observation"] = dict(ipc=ipc, server=server,
-                                                           observed_client_pids=sorted(seen), **current)
+                                                         registration=registration, simultaneous=simultaneous,
+                                                         observed_client_pids=sorted(seen), **current)
                         if len(actors) == 4 and len(rollouts) == 4 and not current["complete"]:
                             mps_missed += 1
                             if mps_missed >= 3 and simultaneous is None:
                                 raise RuntimeError("MPS attachment incomplete after training began")
                         else:
                             mps_missed = 0
-                    time.sleep(2)
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 if child.returncode:
                     raise subprocess.CalledProcessError(child.returncode, command)
             finally:
@@ -290,7 +358,7 @@ def train(root, spec):
         actors, rollouts = worker_pids(directory)
         coverage = role_coverage(records, actors, rollouts)
         result["mps_observation"] = dict(ipc=ipc, server=server, observed_client_pids=sorted(seen),
-                                         simultaneous=simultaneous, **coverage)
+                                         registration=registration, simultaneous=simultaneous, **coverage)
         if len(actors) != 4 or len(rollouts) != 4:
             raise ValueError(f"Expected four training and four policy-image workers, found {actors}, {rollouts}")
         if spec["mps"] == "on" and not (coverage["complete"] and simultaneous):

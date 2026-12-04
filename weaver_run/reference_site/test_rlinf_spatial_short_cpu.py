@@ -82,6 +82,32 @@ class SpatialShortTests(unittest.TestCase):
             short.clients_by_device(line, 351921, owned, ["GPU-bbccddee-1"])
         self.assertFalse(short.clients_by_device(line, 351921, {}, short.sp.GPU_UUIDS))
 
+    def test_retry_only_transient_control_error_and_verify_daemon_birth(self):
+        auth = {"server": {"pid": 351921}}
+        transient = RuntimeError("Cannot send command to MPS control daemon process")
+        with patch.object(short.mps_agent, "query", side_effect=[transient, "351921\n"]) as query, \
+             patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short.time, "sleep"):
+            retries = []
+            self.assertEqual(short.control("get_server_list", auth, retries), "351921\n")
+            self.assertEqual(query.call_count, 2)
+            self.assertEqual(len(retries), 1)
+        with patch.object(short.mps_agent, "query", side_effect=transient), \
+             patch.object(short.mps_agent, "mps_authorization", return_value={}), \
+             self.assertRaisesRegex(ValueError, "identity"):
+            short.control("get_server_list", auth, [])
+        with patch.object(short.mps_agent, "query", side_effect=RuntimeError("Permission denied")) as query, \
+             self.assertRaisesRegex(RuntimeError, "Permission denied"):
+            short.control("get_server_list", auth, [])
+        self.assertEqual(query.call_count, 1)
+        with patch.object(short.mps_agent, "query", side_effect=transient) as query, \
+             patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short.time, "sleep"), self.assertRaisesRegex(RuntimeError, "Cannot send command"):
+            retries = []
+            short.control("get_server_list", auth, retries)
+        self.assertEqual(len(retries), query.call_count)
+        self.assertEqual(query.call_count, 4)
+
     def test_off_keeps_private_shm_and_pid_for_every_candidate(self):
         def sandbox(*args, **kwargs):
             return ["bwrap", "--unshare-pid", "--unshare-net", "--tmpfs", "/dev/shm"]
@@ -97,6 +123,40 @@ class SpatialShortTests(unittest.TestCase):
                 else:
                     self.assertEqual(env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"], "100")
                 self.assertEqual("--tmpfs" in cmd, ipc != "shared-shm")
+
+    def test_worker_limits_are_verified_and_other_environment_data_excluded(self):
+        env = [b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100",
+               ("CUDA_MPS_PIPE_DIRECTORY=" + short.mps_agent.PIPE).encode(), b"OTHER=private"]
+        self.assertEqual(short.worker_mps_settings(env), {"client_cap_pct": 100, "authorized_pipe_matches": True})
+        for wrong in (env[1:], [env[0], b"CUDA_MPS_PIPE_DIRECTORY=/tmp/wrong"], [env[1], b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=95"]):
+            with self.assertRaisesRegex(ValueError, "MPS cap or pipe"):
+                short.worker_mps_settings(wrong)
+
+    def test_live_worker_receipt_written_before_processes_exit(self):
+        actors, rollout = set(range(10, 14)), set(range(20, 24))
+        records = {(pid+100, pid, uuid) for group in (actors, rollout)
+                   for pid, uuid in zip(sorted(group), short.sp.GPU_UUIDS)}
+        coverage = short.role_coverage(records, actors, rollout)
+        env = ("UNRELATED=private\0CUDA_MPS_PIPE_DIRECTORY=" + short.mps_agent.PIPE +
+               "\0CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100\0").encode()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "read_bytes", return_value=env), \
+                patch.object(short.os, "readlink", return_value="pid:[99]"):
+            path = Path(tmp)
+            short.record_workers(path, "mps_active_workers.json", coverage,
+                                 {host: local for host, local, uuid in records}, "pipe-only", 123)
+            text = (path / "mps_active_workers.json").read_text()
+            self.assertEqual(len(json.loads(text)["workers"]), 8)
+            self.assertNotIn("private", text)
+
+    def test_probe_does_not_turn_transient_failure_into_an_empty_server(self):
+        auth = {"server": {"pid": 9}}
+        retries = []
+        with patch.object(short.mps_agent, "query", side_effect=[
+            RuntimeError("Cannot send command to MPS control daemon process"), ""]), \
+             patch.object(short.mps_agent, "mps_authorization", return_value=auth), patch.object(short.time, "sleep"):
+            self.assertEqual(short.candidate_clients(Path("/unused"), 9, probe=True, auth=auth, retries=retries),
+                             ({}, set()))
+            self.assertEqual(len(retries), 1)
 
     def test_worker_receipts_require_image_transform_and_four_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
