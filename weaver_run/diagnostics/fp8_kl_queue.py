@@ -61,14 +61,21 @@ def make_plan(
     }
 
 
-def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=None):
-    label = label or "fp8-kl-causal-20261202-a"
+def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=None, model_free_parity=False):
+    if model_free_parity:
+        cli.require(reuse_panels_dir is None and reuse_replay_dir is None,
+                    "ModelFree parity uses its fixed paired EGL panel and checkpoint")
+    label = label or ("model-free-cuda-parity-261204-a" if model_free_parity else "fp8-kl-causal-20261202-a")
     cli.require(cli.LABEL.fullmatch(label) is not None, "Invalid diagnostic label")
     root = cli.EXPERIMENTS / label
     sid = "weaver-fp8kl-" + label
     cli.require(len(sid) <= 64, "Submission ID is too long")
     found = cli.lookup(sid)
     if found or status:
+        if found and not status:
+            existing = json.loads((root / "plan.json").read_bytes())
+            cli.require((existing.get("protocol") == "accerl_mf_cuda_parity_v1") == model_free_parity,
+                        "Diagnostic label already belongs to another protocol")
         info = {
             "label": label,
             "submission_id": sid,
@@ -95,15 +102,17 @@ def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=Non
         "Diagnostic directory already exists without a queue receipt; review it before retrying",
     )
     root.mkdir(mode=0o700)
-    plan = make_plan(
-        commit,
-        runtime,
-        root,
-        sid,
-        reuse_panels_dir=reuse_panels_dir,
-        reuse_replay_dir=reuse_replay_dir,
-    )
-    runner = runtime / "weaver_run/diagnostics/fp8_kl_causal.py"
+    if model_free_parity:
+        from .model_free_cuda_parity import diagnostic_plan
+        plan = diagnostic_plan(commit, runtime, root, sid)
+        filename = "model_free_cuda_parity.py"
+        timeout = plan["queue_seconds"]
+    else:
+        plan = make_plan(commit, runtime, root, sid, reuse_panels_dir=reuse_panels_dir,
+                         reuse_replay_dir=reuse_replay_dir)
+        filename = "fp8_kl_causal.py"
+        timeout = plan["max_seconds"] + 180
+    runner = runtime / "weaver_run/diagnostics" / filename
     argv = [
         "/usr/bin/env",
         "PYTHONNOUSERSITE=1",
@@ -132,17 +141,17 @@ def submit(cli, label, status=False, reuse_panels_dir=None, reuse_replay_dir=Non
         cli.revision(runtime, commit)
         rows = cli.queue_rows("select id from jobs where state in ('running','queued','blocked')")
         job = {
-            "name": "WEAVER FP8-KL real-EGL causal probe " + label,
+            "name": ("WEAVER ModelFree CUDA parity " if model_free_parity else "WEAVER FP8-KL real-EGL causal probe ") + label,
             "submission_id": sid,
             "cwd": str(runtime),
             "argv": argv,
             "manual": False,
-            "timeout_seconds": plan["max_seconds"] + 180,
+            "timeout_seconds": timeout,
         }
         save(
             root / "experiment.json",
             {
-                "profile": "fp8_kl_causal_probe",
+                "profile": "model_free_cuda_parity" if model_free_parity else "fp8_kl_causal_probe",
                 "git_commit": commit,
                 "job": job,
                 "waiting_behind": [r["id"] for r in rows],
