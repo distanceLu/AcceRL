@@ -114,8 +114,9 @@ def lineage_frame_parent(frame_groups, frame_index):
     raise RuntimeError("Real observation frame lacks its action-request lineage")
 
 
-def _seed(role, actor_id):
-    base = int(os.environ.get("ACCERL_SEED", "20261010"))
+def _seed(role, actor_id, base=None):
+    if base is None:
+        base = int(os.environ.get("ACCERL_SEED", "20261010"))
     offset = int.from_bytes(hashlib.sha256(role.encode()).digest()[:4], "big") % 1000000
     try:
         actor_offset = int(actor_id)
@@ -130,6 +131,13 @@ def _seed(role, actor_id):
         torch.set_num_threads(int(os.environ["ACCERL_CPU_THREADS"]))
     torch.manual_seed(seed)
     return seed
+
+
+def seed_training_rng(role, actor_id):
+    root = os.environ.get("ACCERL_SPATIAL_TRAINING_SEED")
+    if root is not None:
+        return _seed(role, actor_id, base=int(root))
+    return None
 
 
 def _actor_identity(original, owner, args, kwargs):
@@ -542,6 +550,11 @@ def _init_wrapper(original, role):
                     gpu_uuid=self.gpu_binding['uuid'], physical_gpu=self.gpu_binding['physical_gpu'])
         if role in ("rollout", "evaluation"):
             _patch_envs(self)
+        if role in ("policy_infer", "policy_replay", "rollout"):
+            training_rng_seed = seed_training_rng(role, actor_id)
+            if training_rng_seed is not None:
+                self.telemetry.event("training_rng_seeded", details={"role": role, "actor_id": actor_id,
+                                                                     "seed": training_rng_seed})
     return init
 
 

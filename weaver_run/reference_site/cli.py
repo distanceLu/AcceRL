@@ -116,7 +116,7 @@ def handoff_verified():
                 "前序训练或 P0 回放队列记录不匹配")
 
 
-def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False):
+def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None):
     from launch import reference_default_eval_workers
     require(profile=="restore", "This branch manages the original training profile")
     if eval_workers_per_gpu is None:
@@ -153,7 +153,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         template=json.loads((checkout/"weaver_run/recipe/world_backend_config.json").read_bytes())
         config=expand(template,dict(settings(),weaver=str(checkout/"weaver_run/vendor/weaver")))
         json_write(stage/"git-world.json",config)
-    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison)
+    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison, training_seed=training_seed)
     json_write(stage/'git-pipeline.json',pipeline)
     json_write(stage/'visualization_config.json',json.loads((checkout/'weaver_run/recipe/visualization.json').read_bytes()))
     mps=(PARENT/"mps.json").read_bytes()
@@ -166,6 +166,8 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
           *fixed_validation_arguments(validation),*(['--batch-autotune'] if batch_autotune else []),*(['--trajectory-jit'] if trajectory_jit else []),*real_sampling_arguments(real_sampling),
           *rollout_arguments(**rollout),
           *(["--evaluation-modes", evaluation_modes] if evaluation_modes != 'greedy,stochastic' else [])]
+    if training_seed is not None:
+        argv += ['--training-seed', str(training_seed)]
     if spatial_comparison:
         argv.append('--spatial-comparison')
     if eval_workers_per_gpu != 1:
@@ -194,6 +196,8 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
                 training_horizon_failure_bootstrap=False,
                 stop_policy="explicit_user_stop_or_existing_budget_or_fault_guard",
                 git_branch=BRANCH,git_commit=commit,job=job)
+    if training_seed is not None:
+        record['training_seed'] = training_seed
     if spatial_comparison:
         record.update(spatial_comparison=True, policy_action_budget=1_000_000,
                       action_milestones=[250_000, 500_000, 750_000, 1_000_000], wall_limit_seconds=86400)
@@ -248,6 +252,8 @@ def check_record(record):
     require(validation.get('eval_workers_per_gpu', 1) == record.get('eval_workers_per_gpu', 1),
             'Validated evaluation worker count differs from the job')
     if record.get("spatial_comparison"):
+        require(validation.get('training_seed') == record.get('training_seed'),
+                'Validated training seed differs from the experiment')
         require(validation.get('real_training_action_horizons_by_task') == [220] * 10,
                 "Comparison requires all ten verified training horizons at 220 actions")
     if record.get("model_free"):
@@ -363,7 +369,7 @@ def save_submission(root, item):
         json_write(path,receipt)
 
 
-def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False):
+def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None):
     from launch import rollout_options, real_sampling_options, mode_options, fixed_validation_options, batch_autotune_options, trajectory_jit_options
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
@@ -378,6 +384,8 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     defaults = dict(model_free=False, batch_autotune=False, trajectory_jit=False, trainer_mps_percent=100,
                     num_eval_workers=3, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, fp8_base_linear=False, fp8_bf16_forward=False, real_episodes_per_minute=0.0, benchmark='libero_spatial', real_env_step_budget=None, train_task_id=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None)
     def same_mode(record):
+        if record.get('training_seed') != training_seed:
+            return False
         if record.get('spatial_startup_probe',False) != spatial_startup_probe:
             return False
         if record.get('model_free_opt') != model_free_opt:
@@ -450,7 +458,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".staging-") as staging:
             staged=Path(staging)/"output"
             staged.mkdir(mode=0o700)
-            r=make_spec(profile,label,root,staged,checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,spatial_short_run=spatial_short_run,spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt,**rollout)
+            r=make_spec(profile,label,root,staged,checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,spatial_short_run=spatial_short_run,spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt,training_seed=training_seed,**rollout)
             staged.rename(root)
     if not r.get("git_commit"):
         raise ValueError("Use a new label for a Git-backed experiment")
@@ -459,7 +467,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     require(source_revision(CHECKOUT, revision(CHECKOUT), source_commit)==revision(runtime,r["git_commit"]),
             "Prepared experiment belongs to another commit; use a fresh label")
     with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".verify-") as temp:
-        expected=make_spec(profile,label,root,Path(temp),checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,spatial_short_run=spatial_short_run,spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt,**rollout)
+        expected=make_spec(profile,label,root,Path(temp),checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,spatial_short_run=spatial_short_run,spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt,training_seed=training_seed,**rollout)
         if model_free:
             # 旧的已准备实验未记录此开关，默认关闭。
             r.setdefault('rollout_inventory_gate', False)
@@ -484,13 +492,13 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     return summary(r,item)
 
 
-def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False):
+def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None):
     with tempfile.TemporaryDirectory(prefix=".cpu-check-",dir=EXPERIMENTS) as d:
         temp=Path(d)
         root=temp/"output"
         root.mkdir()
         r=make_spec(profile,"validation-"+profile,root,root,checkout=CHECKOUT,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu, spatial_comparison=spatial_comparison, spatial_short_run=spatial_short_run, spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt)
+                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu, spatial_comparison=spatial_comparison, spatial_short_run=spatial_short_run, spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt, training_seed=training_seed)
         check_record(r)
         # Production agent.py is pinned to its live root. Exercise the same
         # QueueStore.create used by the create API in a private workerless DB.
@@ -504,6 +512,7 @@ def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_valid
         require(a["id"]==b["id"] and a["state"]=="queued" and all(a[k]==v for k,v in r["job"].items()),
                 "隔离队列提交或去重测试失败")
         return dict(profile=profile,cpu_admission="passed",isolated_queue="passed",production_submission=False,
+                    **({'training_seed': r['training_seed']} if training_seed is not None else {}),
                     eval_workers_per_gpu=r.get('eval_workers_per_gpu', 1))
 
 
@@ -670,6 +679,7 @@ def main():
     p.add_argument("--model-free-opt", choices=("throughput", "memory"),
                    help="Enable ModelFree optimizations; memory also recomputes selected MLP activations")
     p.add_argument("--model-free",action="store_true")
+    p.add_argument("--training-seed", type=int, help="Spatial training RNG root; evaluation and public policy initialization stay fixed")
     p.add_argument("--num-eval-workers",type=int)
     p.add_argument("--batch-autotune",action="store_true")
     p.add_argument("--trajectory-jit",action="store_true")
@@ -722,12 +732,12 @@ def main():
     require(EXPERIMENTS.resolve()==EXPERIMENTS and EXPERIMENTS.stat().st_uid==1004,"实验目录身份不符")
     if action=="check":
         for name in (PROFILES if profile=="all" else [profile]):
-            print(json.dumps(offline_check(name,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,spatial_comparison=opts.spatial_comparison,spatial_short_run=opts.spatial_short_run,spatial_startup_probe=opts.spatial_startup_probe, model_free_opt=opts.model_free_opt,**rollout),ensure_ascii=False),flush=True)
+            print(json.dumps(offline_check(name,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,spatial_comparison=opts.spatial_comparison,spatial_short_run=opts.spatial_short_run,spatial_startup_probe=opts.spatial_startup_probe, model_free_opt=opts.model_free_opt,training_seed=opts.training_seed,**rollout),ensure_ascii=False),flush=True)
         return
     if action=="start":
         with (EXPERIMENTS/".launch.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            result=start(profile,opts.label,source_commit=opts.source_commit,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,spatial_comparison=opts.spatial_comparison,spatial_short_run=opts.spatial_short_run,spatial_startup_probe=opts.spatial_startup_probe, model_free_opt=opts.model_free_opt,**rollout)
+            result=start(profile,opts.label,source_commit=opts.source_commit,model_free=opts.model_free,num_eval_workers=opts.num_eval_workers,fixed_validation=validation,batch_autotune=opts.batch_autotune,trajectory_jit=opts.trajectory_jit,real_sampling=opts.real_sampling,evaluation_modes=opts.evaluation_modes,eval_workers_per_gpu=opts.eval_workers_per_gpu,spatial_comparison=opts.spatial_comparison,spatial_short_run=opts.spatial_short_run,spatial_startup_probe=opts.spatial_startup_probe, model_free_opt=opts.model_free_opt,training_seed=opts.training_seed,**rollout)
     else:
         label=opts.label or latest()
         if not label and action=="status":

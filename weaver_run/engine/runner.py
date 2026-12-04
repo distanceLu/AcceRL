@@ -363,6 +363,8 @@ def formal_environment(state, data, pre):
     if state.get('spatial_comparison'):
         from spatial_action_comparison import ACTION_BUDGET, engine_overlay
         overlay = engine_overlay(Path(state['experiment_root']))
+        if state.get('training_seed') is not None:
+            env['ACCERL_SPATIAL_TRAINING_SEED'] = str(state['training_seed'])
         if state.get('spatial_short_run'):
             env['ACCERL_SPATIAL_SHORT_RUN'] = '1'
         env.update(ACCERL_POLICY_ACTION_BUDGET=str(ACTION_BUDGET), ACCERL_ENV_RENDER_BACKEND='egl',
@@ -491,6 +493,10 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
             state['model_free_opt'] = record['model_free_opt']
         if record.get('spatial_comparison'):
             state['spatial_comparison'] = True
+            if record.get('training_seed') is not None:
+                if record['training_seed'] != budget.initial_state_seed:
+                    raise ValueError('Training seed does not match the frozen initial-state scheduler')
+                state['training_seed'] = record['training_seed']
             if record.get('spatial_short_run'):
                 state['spatial_short_run'] = True
     if trainer_mps_percent != 100:

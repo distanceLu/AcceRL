@@ -23,7 +23,7 @@ import numpy as np
 import ray
 import torch
 from capture_telemetry import Telemetry, now_ns, new_id
-from capture_hooks import (install_hooks, profile_rpc, batch_begin, batch_end, stage_begin, stage_end,
+from capture_hooks import (seed_training_rng, install_hooks, profile_rpc, batch_begin, batch_end, stage_begin, stage_end,
                            lineage_begin, lineage_end, lineage_sample, lineage_frame_parent,
                            current_request_metadata)
 from capture_training import install_training_hooks, micro_begin, micro_end
@@ -3351,6 +3351,11 @@ class TrainerActor(TrainerActorCom):
 
             # 启动数据获取循环。The training body below is synchronous and occupies
 
+        # Seed after model and optimizer construction so every replicate starts from the same P0.
+        training_rng_seed = seed_training_rng("trainer", self.rank)
+        if training_rng_seed is not None:
+            self.telemetry.event("training_rng_seeded", details={"role": "trainer", "rank": self.rank,
+                                                                 "seed": training_rng_seed})
         # Each split actor owns one model and one bounded preparation slot.
         self._prep_executor = ThreadPoolExecutor(
             max_workers=2 if self.training_role == "combined" else 1,
@@ -5974,6 +5979,7 @@ if os.environ.get("ACCERL_TELEMETRY_DB"):
     install_training_hooks(globals())
 
 if __name__ == "__main__":
+    seed_training_rng("driver", 0)
     args = parse_args()
     print("=" * 80)
     print("命令行参数:")

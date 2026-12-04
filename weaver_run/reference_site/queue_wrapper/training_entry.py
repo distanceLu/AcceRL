@@ -219,7 +219,7 @@ def check_cost_scheduler_state(state, source, root):
                                       all_spatial_tasks=state.get('all_spatial_tasks',False),
                                       benchmark=state.get('benchmark','libero_spatial'),
                                       train_task_id=state.get('train_task_id'), real_env_step_budget=state.get('real_env_step_budget'),
-                                      spatial_comparison=state.get('spatial_comparison', False))
+                                      spatial_comparison=state.get('spatial_comparison', False), training_seed=state.get('training_seed'))
         if (state.get('cost_scheduler') is not None or state.get('pipeline_config') != expected
                 or state.get('pipeline_config_path') != str(root / 'formal_v3/pipeline_config.json')):
             raise ValueError('Model-free runner real rollout pipeline or cost scheduler differs from the request')
@@ -295,9 +295,13 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
         from launch import effective_pipeline, mode_options
         mode_options(True,num_eval_workers)
         record_path = root / 'experiment.json'
-        comparison = record_path.is_file() and read_json(record_path).get('spatial_comparison') is True
-        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=comparison):
+        record = read_json(record_path) if record_path.is_file() else {}
+        comparison = record.get('spatial_comparison') is True
+        training_seed = record.get('training_seed')
+        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=comparison, training_seed=training_seed):
             raise ValueError('Frozen model-free pipeline differs from source')
+        if training_seed is not None:
+            evidence['training_seed'] = training_seed
         backend = {'backend':'model_free','world_trainable':False,'reward_provider':'environment'}
         admission = {'skipped':True,'reason':'model_free_has_no_world_assets'}
         import tempfile
@@ -306,7 +310,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             work=Path(temp)
             command,environment,resources=prepare(work,['4','5','6','7'],'weaverintegrated_cpu_check',
                 model_free=True,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                spatial_comparison=comparison, **rollout)
+                spatial_comparison=comparison, training_seed=training_seed, **rollout)
             check(work,command,environment,resources)
     else:
         backend = read_json(root / BACKEND_CONFIG)

@@ -447,7 +447,10 @@ def trainer_cache_environment(trajectory_jit, no_micro_cache_trim, env):
     }
 
 
-def effective_pipeline(model_free=False, real_workers=4, *, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, train_task_id=None, spatial_comparison=False):
+def effective_pipeline(model_free=False, real_workers=4, *, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, train_task_id=None, spatial_comparison=False, training_seed=None):
+    if training_seed is not None:
+        require(spatial_comparison and model_free, 'Training seed requires the model-free Spatial comparison')
+        require(type(training_seed) is int and 0 <= training_seed < 2**31, 'Training seed must be a 31-bit integer')
     if not model_free:
         return read(RECIPE/'pipeline_config.json')
     sys.path.insert(0,str(ENGINE))
@@ -461,6 +464,8 @@ def effective_pipeline(model_free=False, real_workers=4, *, all_spatial_tasks=Fa
                 "Comparison training requires all ten LIBERO-Spatial tasks")
         horizon = benchmark_spec(benchmark)['benchmark_action_horizon']
         values.update(real_training_action_horizon=horizon, real_training_action_horizons_by_task=[horizon] * 10)
+        if training_seed is not None:
+            values["initial_state_seed"] = training_seed
     return values
 
 
@@ -548,7 +553,7 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
                     trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -570,7 +575,7 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
                 agent=str(ROOT/"envs/config/agent.yaml"),trainer=str(ROOT/"envs/config/trainer.yaml"))
     if model_free:
         values['pipeline']=str(work/'pipeline_config.json')
-        put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison))
+        put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison, training_seed=training_seed))
     else:
         put(work/"world.json", expand(read(RECIPE/"world_backend_config.json"),values))
     argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget,pretrained_policy=pretrained_policy,policy_train_start_step=policy_train_start_step)
@@ -598,6 +603,8 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         from spatial_action_comparison import ACTION_BUDGET, engine_overlay
         pythonpath.insert(0, str(engine_overlay(work)))
         env['ACCERL_POLICY_ACTION_BUDGET'] = str(ACTION_BUDGET)
+        if training_seed is not None:
+            env['ACCERL_SPATIAL_TRAINING_SEED'] = str(training_seed)
     env.update(PYTHONPATH=os.pathsep.join(pythonpath),PYTHONDONTWRITEBYTECODE="1",HF_HUB_OFFLINE="1",
                ACCERL_RUN_ID=run_id,ACCERL_ALLOCATED_GPU_IDS=values["ids"],ACCERL_RUN_STARTED_NS=str(time.time_ns()),
                ACCERL_EXPERIMENT_ROOT=str(work),ACCERL_DATA_DIR=str(work),ACCERL_FINAL_CHECKPOINT=values["checkpoints"],

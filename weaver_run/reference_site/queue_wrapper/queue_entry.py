@@ -161,6 +161,9 @@ def run(args):
     if short_run and not comparison:
         raise ValueError('Spatial short runs require the isolated comparison setup')
     root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
+    training_seed = getattr(args, 'training_seed', None)
+    if training_seed != root_record.get('training_seed') or (training_seed is not None and not comparison):
+        raise ValueError('Training seed differs from the Spatial comparison manifest')
     mode = getattr(args, 'model_free_opt', None)
     if root_record.get('model_free_opt') != mode or (mode and not (args.model_free and args.trajectory_jit)):
         raise ValueError('ModelFree optimization differs from the experiment manifest')
@@ -384,6 +387,7 @@ def run_comparison_evaluation(args, receipt, receipt_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spatial-comparison', action='store_true')
+    parser.add_argument('--training-seed', type=int)
     parser.add_argument('--spatial-short-run', action='store_true')
     parser.add_argument('--spatial-startup-probe', action='store_true')
     parser.add_argument('--model-free-opt', choices=('throughput', 'memory'))

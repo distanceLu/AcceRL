@@ -77,16 +77,18 @@ def ray_init_options(bindings, layout=DUAL_LAYOUT, active_kinds=None, inference_
     if layout != SPLIT_LAYOUT and kinds != DEFAULT_MODEL_KINDS:
         raise ValueError("Optional model roles require the split trainer layout")
     capacity = float(len(kinds) + len(infer)) if layout in (FOUR_LAYOUT, SPLIT_LAYOUT) else 1.0
-    import_path = {}
+    worker_env = {}
     if layout == SPLIT_LAYOUT:
         from policy_source import training_pythonpath
-        import_path["PYTHONPATH"] = training_pythonpath(os.environ.get("PYTHONPATH", ""))
+        worker_env["PYTHONPATH"] = training_pythonpath(os.environ.get("PYTHONPATH", ""))
+    if "ACCERL_SPATIAL_TRAINING_SEED" in os.environ:
+        worker_env["ACCERL_SPATIAL_TRAINING_SEED"] = os.environ["ACCERL_SPATIAL_TRAINING_SEED"]
     return {
         "num_gpus": 0,
         "resources": {binding["resource"]: capacity for binding in bindings},
         "runtime_env": {"env_vars": {
             **_mps_runtime_env(),
-            **import_path,
+            **worker_env,
             **{key: os.environ[key] for key in ("ACCERL_MODEL_FREE_OPT", "ACCERL_MF_H2D_PREFETCH",
                                                  "ACCERL_MF_MLP_RECOMPUTE")
                if kinds == ("policy",) and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1" and key in os.environ},
