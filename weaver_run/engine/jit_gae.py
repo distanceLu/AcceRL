@@ -1,6 +1,7 @@
 """Detached reverse-time GAE on the trainer device; no host scalar reads."""
 from __future__ import annotations
 
+import math
 import torch
 
 
@@ -35,6 +36,20 @@ class ReverseGAE:
                 torch.stack([returns[i] for i in bundle.selected]))
 
 
+def gipo_weight(log_ratio):
+    """Compute ratio times its detached Gaussian gate without exponentiating the ratio."""
+    gate_log_ratio = log_ratio.detach().clamp_min(math.log(1e-9))
+    return (log_ratio - 0.5 * gate_log_ratio.square()).exp()
+
+
+def categorical_forward_kl(old, current):
+    """KL(old || current) from normalized logits, including finite log-probability tails."""
+    # A finite current log-probability may round to zero after exp(). Only
+    # zero mass in the behavior distribution can discard a term in this sum.
+    log_difference = (old.logits - current.logits).masked_fill(old.probs == 0, 0.)
+    return (old.probs * log_difference).sum(dim=-1)
+
+
 def masked_policy_loss(logits, value, actions, old_logits, advantages, targets,
                        masks, token_weights, *, vf_coef, ent_coef, kl_coef,
                        clip_mode, clip_eps, actor_enabled=True, action_tokens_checked=False):
@@ -57,14 +72,15 @@ def masked_policy_loss(logits, value, actions, old_logits, advantages, targets,
         raise ValueError('Current and stored action distributions must share geometry')
     dist = torch.distributions.Categorical(logits=logits, validate_args=validate)
     old = torch.distributions.Categorical(logits=old_logits.detach(), validate_args=validate)
-    ratio = (dist.log_prob(actions)-old.log_prob(actions)).exp()
+    log_ratio = dist.log_prob(actions) - old.log_prob(actions)
     adv = advantages.detach()[:, None, None]
     if clip_mode == 'gipo':
-        coeff = (-.5*ratio.detach().clamp_min(1e-9).log().square()).exp()
-        surrogate = ratio*adv*coeff
+        surrogate = gipo_weight(log_ratio) * adv
     elif clip_mode == 'ppo':
+        ratio = log_ratio.exp()
         surrogate = torch.minimum(ratio*adv, ratio.clamp(1-clip_eps, 1+clip_eps)*adv)
     elif clip_mode == 'sapo':
+        ratio = log_ratio.exp()
         tau = torch.where(adv > 0, 1., 2.)
         surrogate = (tau*(ratio.clamp(1e-6, 1e6)-1)).sigmoid()*(4/tau)*adv
     else:
@@ -72,7 +88,7 @@ def masked_policy_loss(logits, value, actions, old_logits, advantages, targets,
     weight = masks.to(logits.dtype)*token_weights[:, None, None]
     ploss = -(surrogate*weight).sum()
     entropy = (dist.entropy()*weight).sum()
-    divergence = (torch.distributions.kl_divergence(old, dist)*weight).sum()
+    divergence = (categorical_forward_kl(old, dist)*weight).sum()
     eloss, kloss = -ent_coef*entropy, kl_coef*divergence
     loss = ploss+vloss+eloss+kloss
     return loss, torch.stack([t.detach() for t in (loss,ploss,vloss,eloss,kloss,entropy,divergence)])

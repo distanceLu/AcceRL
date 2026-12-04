@@ -32,7 +32,7 @@ from fresh_policy_replay import PolicySegment, SegmentReplay, FreshReplayNotRead
 from fresh_signal import record_signal
 import torch.nn as nn
 import torch.distributions
-from torch.distributions import kl
+from jit_gae import categorical_forward_kl, gipo_weight
 import deepspeed
 from fsdp_engine import PolicyFSDPEngine
 from cuda_ipc_weights import CudaIPCWeightExporter, apply_cuda_ipc_weights
@@ -3437,20 +3437,17 @@ class TrainerActor(TrainerActorCom):
                         dist_old = torch.distributions.Categorical(logits=mini_logits_old)
                         logp_old = dist_old.log_prob(mini_act_token)
 
-                    kl_div_tensor = kl.kl_divergence(dist_old, dist)
+                    kl_div_tensor = categorical_forward_kl(dist_old, dist)
                     kl_div = token_mean(kl_div_tensor).item()
                     kl_loss = self.kl_coef * token_mean(kl_div_tensor)
-                    ratio = torch.exp(logp - logp_old)
+                    log_ratio = logp - logp_old
                     adv_unsqueezed = normalized_adv.unsqueeze(dim=-1).unsqueeze(dim=-1)
-                    surr1 = ratio * adv_unsqueezed
                     if self.clip_mode == "gipo":
-                        eps = 1e-9
-                        sigma = 1.0
-                        r_detach = ratio.clamp_min(eps).detach()
-                        coeff = torch.exp(-0.5 * (torch.log(r_detach) / sigma) ** 2)
-                        surr_soft = surr1 * coeff
+                        surr_soft = gipo_weight(log_ratio) * adv_unsqueezed
                         policy_loss = -token_mean(surr_soft)
                     elif self.clip_mode == "ppo":
+                        ratio = log_ratio.exp()
+                        surr1 = ratio * adv_unsqueezed
                         surr2 = torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps) * adv_unsqueezed
                         policy_loss = -token_mean(torch.min(surr1, surr2))
                     elif self.clip_mode == "sapo":
@@ -3460,7 +3457,7 @@ class TrainerActor(TrainerActorCom):
                             raise ValueError(f"tau_pos/tau_neg must be > 0, got {tau_pos}, {tau_neg}")
                         ratio_min = 1e-6
                         ratio_max = 1e6
-                        r = ratio.clamp(ratio_min, ratio_max)
+                        r = log_ratio.exp().clamp(ratio_min, ratio_max)
                         tau_pos_t = torch.full_like(adv_unsqueezed, tau_pos)
                         tau_neg_t = torch.full_like(adv_unsqueezed, tau_neg)
                         tau = torch.where(adv_unsqueezed > 0, tau_pos_t, tau_neg_t)

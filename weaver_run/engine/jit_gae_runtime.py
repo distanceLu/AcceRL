@@ -29,7 +29,7 @@ def _sum(tensor):
     return tensor
 
 
-def _checked(fn, device, valid=None, probe=None, timings=None):
+def _checked(fn, device, valid=None, probe=None, timings=None, forward_context=None):
     """All ranks reach the same failure vote before a backward collective.
 
 This does not promise recovery from a broken CUDA context/NCCL process. Such a
@@ -55,7 +55,23 @@ failure remains a failed job; no further optimizer window is admitted.
     if probe is not None:
         probe.vote_complete(voted)
     if failure:
-        raise RuntimeError('JIT rank preparation/forward failed or nonfinite; stop the rank group') from error
+        message = 'JIT rank preparation/forward failed or nonfinite; stop the rank group'
+        if forward_context is not None:
+            rank, step, micro = forward_context
+            message += f' (rank={rank}, step={step}, micro={micro})'
+            if error is None:
+                loss, metric, advantage, target = result
+                labels = ('loss', 'policy_loss', 'value_loss', 'entropy_loss', 'kl_loss',
+                          'entropy', 'kl_div', 'advantage', 'target')
+                finite = torch.cat((torch.isfinite(loss.detach()).reshape(1),
+                                    torch.isfinite(metric[1:]),
+                                    torch.stack((torch.isfinite(advantage).all(), torch.isfinite(target).all()))))
+                bad = [name for name, ok in zip(labels, finite.tolist()) if not ok]
+                if bad:
+                    message += ' nonfinite=' + ','.join(bad)
+                else:
+                    message += ' local forward finite, peer failed'
+        raise RuntimeError(message) from error
     return result
 
 
@@ -339,7 +355,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             else:
                 loss,metric,advantage,target = _checked(forward, device,
                     valid=lambda rows:torch.stack([torch.isfinite(t).all() for t in rows]).all(), probe=probe,
-                    timings=owner._jit_times)
+                    timings=owner._jit_times, forward_context=(owner.rank, version + 1, number))
             sums += raw_sums(advantage)
             metrics.append(metric)
             receipt_tensors.append(torch.stack((advantage,target),dim=1))

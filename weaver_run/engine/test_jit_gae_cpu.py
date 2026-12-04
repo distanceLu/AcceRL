@@ -13,7 +13,7 @@ from fresh_config import FreshConfig
 from fresh_policy_replay import SegmentReplay, generalized_advantages
 from jit_gae import ReverseGAE, masked_policy_loss
 from jit_gae_plan import build_plan
-from jit_gae_runtime import run_jit_policy_update
+from jit_gae_runtime import _checked, run_jit_policy_update
 from jit_replay import validate_receipts
 from test_fresh_policy_replay_cpu import segment, runtime_replay_class, Ledger, Writer
 
@@ -95,6 +95,37 @@ def execute(owner,batch):
 
 
 class MathTests(unittest.TestCase):
+    def test_gipo_extreme_logits_match_fp64_loss_and_gradient(self):
+        # First row has a finite, overflowing ratio; second has an unsampled
+        # tail whose current probability rounds to zero in float32.
+        for current, behavior, selected in [
+            ([0., 0.], [-92., 0.], 0),
+            ([0., -120.], [0., -80.], 0),
+            ([0., -8.], [0., -7.], 1),
+        ]:
+            with self.subTest(current=current, behavior=behavior):
+                logits = torch.tensor(current).reshape(1, 1, 1, 2).requires_grad_()
+                old = torch.tensor(behavior).reshape_as(logits)
+                actions = torch.full((1, 1, 1), selected)
+                adv = torch.tensor([-1.5])
+                loss, metrics = masked_policy_loss(
+                    logits, torch.zeros(1), actions, old, adv, torch.zeros(1),
+                    torch.ones_like(actions, dtype=torch.bool), torch.ones(1),
+                    vf_coef=.5, ent_coef=.01, kl_coef=.1, clip_mode='gipo', clip_eps=.2)
+                reference = logits.detach().double().requires_grad_()
+                p = torch.distributions.Categorical(logits=reference)
+                q = torch.distributions.Categorical(logits=old.double())
+                ratio = (p.log_prob(actions) - q.log_prob(actions)).exp()
+                coeff = (-.5 * ratio.detach().clamp_min(1e-9).log().square()).exp()
+                kl = torch.distributions.kl_divergence(q, p).sum()
+                expected = -(ratio * coeff * adv).sum() - .01 * p.entropy().sum() + .1 * kl
+                self.assertTrue(torch.isfinite(metrics).all())
+                torch.testing.assert_close(loss, expected.float(), atol=1e-7, rtol=1e-5)
+                torch.testing.assert_close(metrics[-1], kl.float(), atol=1e-37, rtol=2e-4)
+                grad, = torch.autograd.grad(loss, logits)
+                ref_grad, = torch.autograd.grad(expected, reference)
+                torch.testing.assert_close(grad, ref_grad.float(), atol=1e-7, rtol=1e-5)
+
     def test_reverse_suffix_matches_full_gae_and_bootstrap(self):
         replay,batch,_,ids=cohort()
         segments,bundles=build_plan(batch[0],2,5)
@@ -165,6 +196,13 @@ class MathTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_failed_forward_vote_identifies_nonfinite_components(self):
+        metrics = torch.tensor([float('inf'), 0., 0., 0., float('inf'), 1., float('inf')])
+        rows = (metrics[0], metrics, torch.ones(2), torch.zeros(2))
+        with self.assertRaisesRegex(RuntimeError, r'rank=2.*step=626.*micro=3.*loss.*kl_loss.*kl_div'):
+            _checked(lambda: rows, 'cpu', valid=lambda result: torch.isfinite(result[1]).all(),
+                     forward_context=(2, 626, 3))
+
     def test_actual_capture_hooks_keep_completed_step_and_selected_identities(self):
         from capture_training import micro_begin, micro_end
         from contextlib import AbstractContextManager
