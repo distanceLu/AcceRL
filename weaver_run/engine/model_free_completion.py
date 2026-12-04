@@ -102,6 +102,7 @@ def validate_automatic_completion(details, state, stop_flag=None):
     if reason == 'policy_action_budget_exhausted' or 'policy_action_budget' in budget:
         from spatial_action_comparison import ACTION_BUDGET, PHYSICAL_LIMIT
         require(reason == 'policy_action_budget_exhausted' and state.get('spatial_comparison') is True
+                and state.get('pipeline_config', {}).get('real_training_action_horizons_by_task') == [220] * 10
                 and budget.get('policy_action_budget') == budget.get('known_action_steps') == ACTION_BUDGET
                 and natural(budget.get('known_reset_steps')) and budget['max_env_steps'] == PHYSICAL_LIMIT
                 and budget['known_action_steps'] + budget['known_reset_steps'] == budget['consumed_env_steps'],

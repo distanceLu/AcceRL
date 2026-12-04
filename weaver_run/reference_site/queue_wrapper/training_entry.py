@@ -293,7 +293,9 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
         sys.path.insert(0,str(source.parent))
         from launch import effective_pipeline, mode_options
         mode_options(True,num_eval_workers)
-        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget):
+        record_path = root / 'experiment.json'
+        comparison = record_path.is_file() and read_json(record_path).get('spatial_comparison') is True
+        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=comparison):
             raise ValueError('Frozen model-free pipeline differs from source')
         backend = {'backend':'model_free','world_trainable':False,'reward_provider':'environment'}
         admission = {'skipped':True,'reason':'model_free_has_no_world_assets'}
@@ -303,7 +305,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             work=Path(temp)
             command,environment,resources=prepare(work,['4','5','6','7'],'weaverintegrated_cpu_check',
                 model_free=True,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                **rollout)
+                spatial_comparison=comparison, **rollout)
             check(work,command,environment,resources)
     else:
         backend = read_json(root / BACKEND_CONFIG)

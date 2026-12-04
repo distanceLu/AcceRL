@@ -76,12 +76,32 @@ def active_jobs():
     return queue_rows("select id,state,submission_id from jobs where state in ('queued','running','blocked')")
 
 
-def ready():
+def ready(*, allow_waiting=False):
     state=json.loads((QUEUE/"state.json").read_bytes())
     require(not state.get("error") and 0 <= time.time_ns()-state["observed_ns"] < 90_000_000_000,
             "队列遥测已过期或有错误，请稍后再试")
+    if allow_waiting:
+        return
     require(not active_jobs() and not state["external_process_count"] and not state["mps"]["clients"],
             "GPU4–7 或队列正被占用，本次没有提交")
+
+
+def runtime_for(commit, spatial_comparison):
+    if not spatial_comparison:
+        return RUNTIME
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid Spatial runtime revision")
+    return HOME / "library" / "weaver-spatial-code" / commit
+
+
+def prepare_runtime(commit, spatial_comparison):
+    runtime = runtime_for(commit, spatial_comparison)
+    if spatial_comparison:
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        if runtime.exists():
+            revision(runtime, commit)
+            return runtime
+    pin_worktree(CHECKOUT, runtime, commit)
+    return runtime
 
 
 def handoff_verified():
@@ -128,7 +148,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         template=json.loads((checkout/"weaver_run/recipe/world_backend_config.json").read_bytes())
         config=expand(template,dict(settings(),weaver=str(checkout/"weaver_run/vendor/weaver")))
         json_write(stage/"git-world.json",config)
-    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget)
+    pipeline=effective_pipeline(model_free,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison)
     json_write(stage/'git-pipeline.json',pipeline)
     json_write(stage/'visualization_config.json',json.loads((checkout/'weaver_run/recipe/visualization.json').read_bytes()))
     mps=(PARENT/"mps.json").read_bytes()
@@ -201,6 +221,9 @@ def check_record(record):
             and validation["git_commit"]==record["git_commit"], "Queue CPU admission failed")
     require(validation.get('eval_workers_per_gpu', 1) == record.get('eval_workers_per_gpu', 1),
             'Validated evaluation worker count differs from the job')
+    if record.get("spatial_comparison"):
+        require(validation.get('real_training_action_horizons_by_task') == [220] * 10,
+                "Comparison requires all ten verified training horizons at 220 actions")
     if record.get("model_free"):
         require(validation.get('all_spatial_tasks', False) == record.get('all_spatial_tasks', False),
                 'Validated LIBERO task scope differs from the job')
@@ -383,27 +406,28 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         if source_commit is not None and eval_workers_per_gpu is None:
             eval_workers_per_gpu = 1
         require(lookup("weaver-run-"+label) is None,"该提交编号已有其他记录")
-        ready()
+        ready(allow_waiting=spatial_comparison)
         require(CHECKOUT==(HOME/"code").resolve(), "Start new runs from the maintained WEAVER/code checkout.")
         branch_head = published(CHECKOUT) if source_commit else revision(CHECKOUT)
-        pin_worktree(CHECKOUT, RUNTIME, source_revision(CHECKOUT, branch_head, source_commit))
+        runtime = prepare_runtime(source_revision(CHECKOUT, branch_head, source_commit), spatial_comparison)
         if train_task_id is not None:
-            wrapper = RUNTIME / 'weaver_run/reference_site/queue_wrapper/queue_entry.py'
-            help_text = cpu([PYTHON, str(wrapper), '--help'], cwd=RUNTIME)
+            wrapper = runtime / 'weaver_run/reference_site/queue_wrapper/queue_entry.py'
+            help_text = cpu([PYTHON, str(wrapper), '--help'], cwd=runtime)
             require(re.search(r'^\s*--train-task-id(?:\s|$)', help_text, re.MULTILINE),
                     'Selected Git revision does not support --train-task-id')
         with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".staging-") as staging:
             staged=Path(staging)/"output"
             staged.mkdir(mode=0o700)
-            r=make_spec(profile,label,root,staged,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,**rollout)
+            r=make_spec(profile,label,root,staged,checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,**rollout)
             staged.rename(root)
     if not r.get("git_commit"):
         raise ValueError("Use a new label for a Git-backed experiment")
-    ready()
-    require(source_revision(CHECKOUT, revision(CHECKOUT), source_commit)==revision(RUNTIME,r["git_commit"]),
+    ready(allow_waiting=spatial_comparison)
+    runtime = runtime_for(r["git_commit"], spatial_comparison)
+    require(source_revision(CHECKOUT, revision(CHECKOUT), source_commit)==revision(runtime,r["git_commit"]),
             "Prepared experiment belongs to another commit; use a fresh label")
     with tempfile.TemporaryDirectory(dir=EXPERIMENTS,prefix=".verify-") as temp:
-        expected=make_spec(profile,label,root,Path(temp),model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,**rollout)
+        expected=make_spec(profile,label,root,Path(temp),checkout=runtime,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,evaluation_modes=evaluation_modes,eval_workers_per_gpu=eval_workers_per_gpu,spatial_comparison=spatial_comparison,**rollout)
         if model_free:
             # 旧的已准备实验未记录此开关，默认关闭。
             r.setdefault('rollout_inventory_gate', False)
@@ -414,14 +438,14 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
                 and (root/"git-pipeline.json").read_bytes()==(Path(temp)/"git-pipeline.json").read_bytes()
                 and digest((root/"mps.json").read_bytes())==PROFILES[profile]["mps_receipt"],
                 "准备记录与冻结配置不一致")
-    ready()
+    ready(allow_waiting=spatial_comparison)
     handoff_verified()
     print(f"正在校验 {profile}，实验名 {label}，输出 {root}",file=sys.stderr,flush=True)
     check_record(r)
-    ready()
+    ready(allow_waiting=spatial_comparison)
     require(source_revision(CHECKOUT, published(CHECKOUT, push=True), source_commit)==r["git_commit"], "Published branch moved during admission")
-    revision(RUNTIME,r["git_commit"])
-    ready()
+    revision(runtime,r["git_commit"])
+    ready(allow_waiting=spatial_comparison)
     json_write(EXPERIMENTS/".last.json",label)
     item=create(r["job"],QUEUE)
     save_submission(root,item)
@@ -463,8 +487,9 @@ def stop(record,job):
         stat=(proc/"stat").read_text().rsplit(")",1)[1].split()
         require(proc.stat().st_uid==ident["uid"]==1004 and int(stat[19])==ident["birth_ticks"] and stat[0] not in ("X","Z"),"PID/UID/启动标识不符")
     require(all(receipt["supervisor"][k]==state["supervisor"][k] for k in ("pid","uid","birth_ticks")),"主管身份不符")
-    source=RUNTIME/"weaver_run/engine"
-    require(str(source)==record["source"] and revision(RUNTIME,record["git_commit"])==state["git_commit"],
+    runtime=runtime_for(record["git_commit"], record.get("spatial_comparison", False))
+    source=runtime/"weaver_run/engine"
+    require(str(source)==record["source"] and revision(runtime,record["git_commit"])==state["git_commit"],
             "Running Git revision differs from the stop request")
     return json.loads(cpu([PYTHON,str(source/"request_stop.py"),"--data",str(root/"formal_v3"),"--run-id",state["run_id"]],
                           cwd=source,env={"ACCERL_EXPERIMENT_ROOT":str(root)}))
@@ -670,9 +695,10 @@ def main():
             r=recorded(label)
             if not r.get("git_commit"):
                 os.execv(PYTHON,[PYTHON,"-I","-B",str(LEGACY_CLI),action,"--id",label])
-            if action=="stop" and CHECKOUT!=RUNTIME:
-                pinned=RUNTIME/"weaver_run/reference_site/cli.py"
-                revision(RUNTIME,r["git_commit"])
+            runtime=runtime_for(r["git_commit"], r.get("spatial_comparison", False))
+            if action=="stop" and CHECKOUT!=runtime:
+                pinned=runtime/"weaver_run/reference_site/cli.py"
+                revision(runtime,r["git_commit"])
                 os.execv(PYTHON,[PYTHON,"-I","-B",str(pinned),action,"--id",label])
             j=lookup(r["job"]["submission_id"])
             result=stop(r,j) if action=="stop" else summary(r,j)

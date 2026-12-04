@@ -169,6 +169,11 @@ def run(args):
                            env=verification_env, check=True, timeout=60)
     if args.validate_only:
         verified = training.validate(args.source, args.root, args.git_commit,**training.mode_kwargs(args))
+        if comparison:
+            observed = training.read_json(args.root / 'git-pipeline.json')['real_training_action_horizons_by_task']
+            if observed != [220] * 10:
+                raise ValueError("Unexpected Spatial comparison training horizons")
+            verified['real_training_action_horizons_by_task'] = observed
         if workers_per_gpu != 1:
             verified['eval_workers_per_gpu'] = workers_per_gpu
         training.log(validation=verified, budgets=budgets,

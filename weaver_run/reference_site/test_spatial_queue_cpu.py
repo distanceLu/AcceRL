@@ -1,0 +1,51 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+if sys.platform == 'win32':
+    sys.modules.setdefault('fcntl', types.SimpleNamespace())
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from weaver_run.reference_site import cli
+from launch import ENGINE, effective_pipeline
+sys.path.insert(0, str(ENGINE))
+
+
+class SpatialQueueTest(unittest.TestCase):
+    def test_healthy_busy_queue_allows_comparison_and_only_comparison(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(cli, 'QUEUE', Path(folder)), patch.object(cli, 'active_jobs', return_value=[{'state':'running'}]):
+            state = {'observed_ns':time.time_ns(), 'error':None, 'external_process_count':3, 'mps':{'clients':2}}
+            (Path(folder)/'state.json').write_text(json.dumps(state))
+            cli.ready(allow_waiting=True)
+            with self.assertRaises(ValueError):
+                cli.ready()
+            state['error'] = 'broken'
+            (Path(folder)/'state.json').write_text(json.dumps(state))
+            with self.assertRaises(ValueError):
+                cli.ready(allow_waiting=True)
+
+    def test_existing_published_comparison_checkout_is_never_repinned(self):
+        sha = '0'*40
+        with tempfile.TemporaryDirectory() as folder, patch.object(cli, 'HOME', Path(folder)), patch.object(cli, 'revision') as verify, patch.object(cli, 'pin_worktree') as pin:
+            runtime = cli.runtime_for(sha, True)
+            runtime.mkdir(parents=True)
+            cli.prepare_runtime(sha, True)
+            verify.assert_called_once_with(runtime, sha)
+            pin.assert_not_called()
+            self.assertNotEqual(runtime, cli.RUNTIME)
+
+    def test_frozen_spatial_pipeline_keeps_ten_matching_worker_horizons(self):
+        from types import SimpleNamespace
+        from model_free_mode import pipeline_configuration
+        for compared, expected in ((False,[150]+[220]*9), (True,[220]*10)):
+            frozen = effective_pipeline(True,real_workers=12,all_spatial_tasks=True,
+                                        real_env_step_budget=11_000_000,spatial_comparison=compared)
+            self.assertEqual(frozen['real_training_action_horizons_by_task'], expected)
+            runtime = pipeline_configuration(SimpleNamespace(model_free=True,pipeline_config=frozen),
+                                            real_workers=12,all_spatial_tasks=True)
+            self.assertEqual(list(runtime.real_training_action_horizons_by_task), expected)
+            self.assertEqual(runtime.real_training_action_horizon, expected[0])

@@ -447,15 +447,21 @@ def trainer_cache_environment(trajectory_jit, no_micro_cache_trim, env):
     }
 
 
-def effective_pipeline(model_free=False, real_workers=4, *, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, train_task_id=None):
+def effective_pipeline(model_free=False, real_workers=4, *, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, train_task_id=None, spatial_comparison=False):
     if not model_free:
         return read(RECIPE/'pipeline_config.json')
     sys.path.insert(0,str(ENGINE))
     from types import SimpleNamespace
     from model_free_mode import pipeline_configuration
-    return pipeline_configuration(SimpleNamespace(model_free=True,pipeline_config=RECIPE/'pipeline_config.json', benchmark=benchmark),
+    values = pipeline_configuration(SimpleNamespace(model_free=True,pipeline_config=RECIPE/'pipeline_config.json', benchmark=benchmark),
                                   real_workers=real_workers, all_spatial_tasks=all_spatial_tasks,
                                   benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget).to_dict()
+    if spatial_comparison:
+        require(model_free and all_spatial_tasks and benchmark == DEFAULT_BENCHMARK,
+                "Comparison training requires all ten LIBERO-Spatial tasks")
+        horizon = benchmark_spec(benchmark)['benchmark_action_horizon']
+        values.update(real_training_action_horizon=horizon, real_training_action_horizons_by_task=[horizon] * 10)
+    return values
 
 
 def exec_managed_driver(overrides=()):
@@ -542,7 +548,7 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
                     trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -564,7 +570,7 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
                 agent=str(ROOT/"envs/config/agent.yaml"),trainer=str(ROOT/"envs/config/trainer.yaml"))
     if model_free:
         values['pipeline']=str(work/'pipeline_config.json')
-        put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget))
+        put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison))
     else:
         put(work/"world.json", expand(read(RECIPE/"world_backend_config.json"),values))
     argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget,pretrained_policy=pretrained_policy,policy_train_start_step=policy_train_start_step)
