@@ -112,12 +112,15 @@ def request_actions(model, observation, description, case):
     return actions[0], tokens[0]
 
 
-def run_case(env, model, case, deadline, device="cuda"):
+def run_case(env, model, case, deadline, device="cuda", *, action_fn=request_actions, expected_state_hash=None):
     import numpy as np
     import torch
     from initial_state_env import reset_with_initial_state
 
     observation, reset_info = reset_with_initial_state(env, case["initial_state_id"], case["env_seed"])
+    if reset_info["reset_env_steps"] != 10 or (
+            expected_state_hash is not None and reset_info["initial_state_hash"] != expected_state_hash):
+        raise ValueError(f"Reset differs from the paired evaluation protocol: {case['pair_id']}")
     torch.manual_seed(case["action_seed"])
     if device == "cuda":
         torch.cuda.manual_seed_all(case["action_seed"])
@@ -127,7 +130,7 @@ def run_case(env, model, case, deadline, device="cuda"):
     while steps < 220:
         if time.monotonic() >= deadline:
             raise TimeoutError("Frozen evaluation timed out")
-        actions, tokens = request_actions(model, observation, env.task_description, case)
+        actions, tokens = action_fn(model, observation, env.task_description, case)
         chunks += 1
         token_hash.update(np.ascontiguousarray(tokens).tobytes())
         for action in actions:

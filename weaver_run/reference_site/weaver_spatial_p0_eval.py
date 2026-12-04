@@ -93,7 +93,11 @@ def main():
     parser.add_argument("--timeout-seconds", type=int, default=7200)
     parser.add_argument("--stage1c-reference", type=Path)
     parser.add_argument("--mujoco-337-package", type=Path)
+    parser.add_argument("--weights", type=Path, help="Optional immutable WEAVER training policy snapshot")
+    parser.add_argument("--policy-step", type=int, default=0)
     args = parser.parse_args()
+    if (args.weights is None) != (args.policy_step == 0) or args.policy_step < 0:
+        parser.error("Supply --weights and a positive --policy-step together for a trained policy")
 
     weaver_root = args.weaver_root.resolve()
     sys.path.insert(0, str(weaver_root))
@@ -104,7 +108,7 @@ def main():
     if os.environ.get("ACCERL_EVAL_RENDER_BACKEND", "egl") != "egl":
         raise ValueError("WEAVER P0 evaluator requires EGL")
 
-    from frozen_policy_eval import atomic_json, digest, make_plan, verify_single_gpu
+    from frozen_policy_eval import atomic_json, digest, load_snapshot, make_plan, restore_policy, verify_single_gpu
     os.environ["CUDA_VISIBLE_DEVICES"] = select_eval_device(
         os.environ.get("CUDA_VISIBLE_DEVICES", ""), args.lease_device_index
     )
@@ -120,11 +124,12 @@ def main():
     import torch
     from environment_rendering import verify_environment_renderer
     from experiments.robot.libero.libero_utils import GenerateConfig
-    from initial_state_env import initial_state_pool_metadata, reset_with_initial_state
+    from initial_state_env import initial_state_pool_metadata
     from prismatic.vla.constants import NUM_ACTIONS_CHUNK
     from rl.actor_critic_model_discrete import ActorCritic
     from rl.libero_env import LiberoEnvWrapper
     from rl.utils import prepare_one_obs
+    from weaver_run.reference_site.rlinf_spatial_eval import run_case
 
     descriptors = [
         {"name": n, "sha256": "0" * 64, "metadata": {}, "path": "case-template"}
@@ -171,6 +176,20 @@ def main():
                         stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),
                         task_id=5 if args.modes == ["greedy"] else None, center_crop=True, use_proprio=False, checkpoint2=None,
                         inference_batch_size=1)
+    if engine:
+        identity["engine"] = engine
+    payload = None
+    if args.weights:
+        load_deadline = time.time() + args.timeout_seconds
+        payload, descriptor = load_snapshot(args.weights, load_deadline)
+        metadata = descriptor["metadata"]
+        recipe = metadata["args"]
+        if (Path(recipe["pretrained_checkpoint"]).resolve() != ckpt_dir or recipe["benchmark"] != "libero_spatial"
+                or recipe["num_images_in_input"] != 1 or recipe["use_proprio"] or recipe["checkpoint2"] is not None
+                or not recipe["use_bf16"] or metadata["policy_step"] != args.policy_step):
+            raise ValueError("Training snapshot differs from the public Spatial single-camera BF16 policy recipe")
+        identity.update(weights_path=descriptor["path"], weights_sha256=descriptor["sha256"],
+                        policy_step=args.policy_step, training_run_id=metadata["training_run_id"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = dict(identity=identity, gpu=gpu, complete=False, rows=[])
     if args.output.exists():
@@ -178,29 +197,46 @@ def main():
         if result["identity"] != identity:
             raise ValueError("Existing WEAVER P0 shard differs from requested identity")
     rows = result["rows"]
+    if (len(rows) > len(cases) or any(any(row.get(k) != v for k, v in case.items())
+                                     for row, case in zip(rows, cases))
+            or result["complete"] and len(rows) != len(cases)):
+        raise ValueError("Saved cases differ from the requested ordered Spatial evaluation")
     if result["complete"]:
         return
 
-    cfg = GenerateConfig(
-        pretrained_checkpoint=str(ckpt_dir),
-        use_l1_regression=False,
-        use_diffusion=False,
-        use_film=False,
-        num_images_in_input=args.num_images_in_input,
-        use_proprio=False,
-        load_in_8bit=False,
-        load_in_4bit=False,
-        center_crop=True,
-        num_open_loop_steps=NUM_ACTIONS_CHUNK,
-        unnorm_key="libero_spatial_no_noops",
-        checkpoint2=None,
-    )
-    torch.manual_seed(0)
-    dtype = torch.bfloat16
-    model = ActorCritic(cfg, torch_dtype=dtype).cuda().eval()
-    model.requires_grad_(False)
+    if payload is not None:
+        model, cfg, dtype = restore_policy(payload, load_deadline)
+        del payload
+    else:
+        cfg = GenerateConfig(
+            pretrained_checkpoint=str(ckpt_dir),
+            use_l1_regression=False,
+            use_diffusion=False,
+            use_film=False,
+            num_images_in_input=args.num_images_in_input,
+            use_proprio=False,
+            load_in_8bit=False,
+            load_in_4bit=False,
+            center_crop=True,
+            num_open_loop_steps=NUM_ACTIONS_CHUNK,
+            unnorm_key="libero_spatial_no_noops",
+            checkpoint2=None,
+        )
+        torch.manual_seed(0)
+        dtype = torch.bfloat16
+        model = ActorCritic(cfg, torch_dtype=dtype).cuda().eval()
+        model.requires_grad_(False)
     if cfg.unnorm_key not in model.vla.norm_stats:
         raise ValueError(f"Pretrained base model lacks norm_stats for {cfg.unnorm_key!r}")
+
+    def action_chunk(policy, observation, description, case):
+        inputs = prepare_one_obs(cfg, policy.processor, observation, description, dtype)
+        with torch.inference_mode():
+            batch = policy.prepare_inputs_batch([inputs])
+            logits, _ = policy(batch)
+            _, tokens, actions = policy.post_process(logits, deterministic=[case["deterministic"]])
+            actions_env = policy.vla._unnormalize_actions(actions[0], cfg.unnorm_key).astype(np.float32)
+            return actions_env, tokens.detach().cpu().contiguous().numpy()
 
     envs = {}
     verified_renderer = False
@@ -217,63 +253,14 @@ def main():
                 if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
                     raise ValueError(f"Simulator or initial states differ for task {tid}")
                 envs[tid] = env
-            env = envs[tid]
-            obs, reset_info = reset_with_initial_state(env, case["initial_state_id"], case["env_seed"])
-            if reference_by_id and (reset_info["initial_state_hash"] != reference_by_id[case["pair_id"]]["initial_state_hash"]
-                                    or reset_info["reset_env_steps"] != 10):
-                raise ValueError(f"Initial state differs from Stage 1C: {case['pair_id']}")
-            torch.manual_seed(case["action_seed"])
-            torch.cuda.manual_seed_all(case["action_seed"])
-            steps = chunks = 0
-            total_return = 0.0
-            token_hash = hashlib.sha256()
-            while steps < 220:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("WEAVER P0 evaluation timed out")
-                inputs = prepare_one_obs(cfg, model.processor, obs, env.task_description, dtype)
-                with torch.inference_mode():
-                    batch = model.prepare_inputs_batch([inputs])
-                    logits, _ = model(batch)
-                    _, tokens, actions = model.post_process(logits, deterministic=[case["deterministic"]])
-                    actions_env = model.vla._unnormalize_actions(actions[0], cfg.unnorm_key).astype(np.float32)
-                    token_hash.update(tokens.detach().cpu().contiguous().numpy().tobytes())
-                chunks += 1
-                for action in actions_env:
-                    obs, reward, terminated, truncated, info = env.step(action)
-                    steps += 1
-                    total_return += float(reward)
-                    if not np.isfinite(total_return):
-                        raise ValueError("Nonfinite evaluation return")
-                    if terminated or truncated:
-                        if truncated and not terminated and steps != 220:
-                            raise ValueError(f"Unexpected early truncation at step {steps}")
-                        success = bool(info.get("is_success", False))
-                        row = dict(
-                            case,
-                            initial_state_hash=reset_info["initial_state_hash"],
-                            reset_env_steps=reset_info["reset_env_steps"],
-                            steps=steps,
-                            action_chunks=chunks,
-                            action_tokens_sha256=token_hash.hexdigest(),
-                            episode_return=total_return,
-                            success=success,
-                            termination="success" if success else "horizon" if truncated else "terminated",
-                        )
-                        rows.append(row)
-                        atomic_json(args.output, result)
-                        if len(rows) % 10 == 0 or len(rows) == len(cases):
-                            print(
-                                f"[weaver-p0 shard {args.shard_index}/{args.num_shards}] "
-                                f"{len(rows)}/{len(cases)} T{tid} {case['pair_id']} "
-                                f"success={success} steps={steps}",
-                                flush=True,
-                            )
-                        break
-                    if steps == 220:
-                        raise ValueError("Spatial environment did not truncate at action 220")
-                else:
-                    continue
-                break
+            reference = reference_by_id.get(case["pair_id"])
+            row = run_case(envs[tid], model, case, deadline, action_fn=action_chunk,
+                           expected_state_hash=reference["initial_state_hash"] if reference else None)
+            rows.append(row)
+            atomic_json(args.output, result)
+            if len(rows) % 10 == 0 or len(rows) == len(cases):
+                print(f"[weaver-p0 shard {args.shard_index}/{args.num_shards}] {len(rows)}/{len(cases)} "
+                      f"T{tid} {case['pair_id']} success={row['success']} steps={row['steps']}", flush=True)
         result["complete"] = True
         by_mode, per_task = summarize_rows(rows, args.modes)
         result["by_mode"] = by_mode
