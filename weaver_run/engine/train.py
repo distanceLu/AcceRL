@@ -1366,6 +1366,20 @@ class RolloutWorkerActor(BaseWorkerActor):
         self.wm_replay_buffer = wm_replay_buffer
         self.real_traj_collect_interval = real_traj_collect_interval
 
+    def action_graph_requests(self, train_task_id):
+        from libero.libero import benchmark
+        from policy_graph_warmup import make_warmup_requests
+
+        suite = benchmark.get_benchmark_dict()[self.benchmark_name]()
+        if self.spatial_tasks is None:
+            task_ids = [env.task_id for env in self.envs]
+            image_size = self.envs[0].image_size
+        else:
+            task_ids = [train_task_id] if train_task_id is not None else range(suite.n_tasks)
+            image_size = self.spatial_tasks.env.image_size
+        return make_warmup_requests(self.cfg, self.processor, self.torch_dtype, suite,
+                                    task_ids, image_size, prepare_one_obs)
+
     def _reset_and_select_env(self, seed=None, initial_state=None):
         if getattr(self, 'spatial_tasks', None) is not None:
             if initial_state is None:
@@ -1945,6 +1959,14 @@ class InferenceActor(ColocatedInferenceMixin, InferenceActorCom):
         answer = await fut
         finish_action(token)
         return answer
+
+    def prewarm_action_graphs(self, requests):
+        if self.compiled_actions is None:
+            return {"rank": self.actor_id, "retained_shapes": 0, "reason": "graph_disabled"}
+        details = self.compiled_actions.prewarm(requests, self.capture_model_version)
+        details.update(rank=self.actor_id, version=self.capture_model_version)
+        self._record_compiled_event("compiled_policy_prewarm", details)
+        return details
 
     def configure_batch_autotune(self, policy_step, refresh_micro):
         from batch_autotune_runtime import configure_inference
@@ -5160,6 +5182,14 @@ def main(args):
     ray.get(forward_test_tasks)
     print("Actor 推理器前向测试完成 (广播后)。")
 
+    graph_warmup = []
+    if (model_free and split_training and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1"
+            and os.environ.get("ACCERL_COMPILE_ACTION_INFERENCE") == "1" and not cfg.use_proprio):
+        # Let the CPU collector prepare the same B=1 request layout as live rollouts.
+        # Each existing rank captures locally while the driver saves the initial snapshot.
+        requests = rollout_workers[0].action_graph_requests.remote(pipeline_config.train_task_id)
+        graph_warmup = [actor.prewarm_action_graphs.remote(requests) for actor in inference_pool]
+
     snapshot_dir = os.environ.get("ACCERL_FINAL_CHECKPOINT") if fixed_layout else None
     periodic_writer = None
     if snapshot_dir and model_free and split_training and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1":
@@ -5220,6 +5250,9 @@ def main(args):
         from checkpoint_evaluation import preserve_initial_checkpoint
         preserve_initial_checkpoint(snapshot_dir)
 
+    if graph_warmup:
+        experiment.event("policy_graph_warmup_complete", details={"ranks": ray.get(graph_warmup)})
+        del requests, graph_warmup
     print("\n--- 步骤 4: 启动 Rollout Workers 进行数据收集 ---")
     experiment.event("training_stop_policy", details={**run_policy.metadata(),
                      "train_iters_lr_horizon": args.train_iters})

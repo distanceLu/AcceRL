@@ -119,6 +119,7 @@ class CompiledPolicyInference:
         self.emit = emit
         self.max_graphs = max_graphs
         self.graphs = OrderedDict()
+        self.awaiting_live_check = set()
         self.graph = self.geometry = self.storage = None
         self.seen_version = self.retry_at = None
         self.validated = []
@@ -130,6 +131,7 @@ class CompiledPolicyInference:
 
     def _clear_graphs(self):
         self.graphs.clear()
+        self.awaiting_live_check.clear()
         self.graph = self.geometry = self.storage = None
 
     def summary(self):
@@ -172,11 +174,12 @@ class CompiledPolicyInference:
     def _capture(self, batch):
         return _CapturedForward(self.model, batch, self._scope, self._mask_mode)
 
-    def _failure(self, exc, batch, version, *, geometry=None, clear_all=False):
+    def _failure(self, exc, batch, version, *, geometry=None, clear_all=False, prewarm=False):
         if clear_all:
             self._clear_graphs()
         elif geometry is not None:
             self.graphs.pop(geometry, None)
+            self.awaiting_live_check.discard(geometry)
             if self.graphs:
                 self.geometry, self.graph = next(reversed(self.graphs.items()))
             else:
@@ -185,7 +188,7 @@ class CompiledPolicyInference:
             self._clear_graphs()
         self.capture_failures += 1
         self.last_failure = f'{type(exc).__name__}: {exc}'[:600]
-        self.emit('compiled_policy_capture_failed', dict(version=version, scope=self._scope, mask_mode=self._mask_mode,
+        self.emit('compiled_policy_capture_failed', dict(version=version, scope=self._scope, mask_mode=self._mask_mode, prewarm=prewarm,
                   error=self.last_failure))
         device = batch['pixel_values'].device
         if device.type == 'cuda':
@@ -193,7 +196,45 @@ class CompiledPolicyInference:
             torch.cuda.synchronize(device)
             torch.cuda.empty_cache()
 
-    def __call__(self, batch, published_version, *, original=None):
+    def prewarm(self, requests, version):
+        """Prepare bounded B=1 captures without sampling or authorizing a synthetic live check."""
+        device = self.model.device
+        devices = [device] if device.type == "cuda" else []
+        attempted = set()
+        started = time.monotonic()
+        with torch.inference_mode(), torch.random.fork_rng(devices=devices):
+            for original in requests:
+                if len(self.graphs) >= self.max_graphs:
+                    break
+                if device.type == "cuda":
+                    free, reserve = _headroom(device)
+                    if free < reserve + 2**30:
+                        self.emit("compiled_policy_prewarm_skipped", {"reason": "memory_reserve"})
+                        break
+                try:
+                    batch = self.model.prepare_inputs_batch([original])
+                    geometry = _geometry(batch)
+                    if geometry in attempted or geometry in self.graphs:
+                        continue
+                    attempted.add(geometry)
+                    unsupported = self._unsupported(batch, original)
+                    if unsupported:
+                        self.emit("compiled_policy_prewarm_skipped", {"reason": unsupported})
+                        continue
+                    self(batch, version, original=original, prewarm=True)
+                    if geometry in self.graphs:
+                        self.awaiting_live_check.add(geometry)
+                    else:
+                        # A synthetic failure must not defer a retry on real observations.
+                        self.retry_at = None
+                        break
+                except (torch.cuda.OutOfMemoryError, MemoryError) as exc:
+                    self.emit("compiled_policy_prewarm_skipped", {"reason": type(exc).__name__})
+                    break
+        return dict(attempted_shapes=len(attempted), retained_shapes=len(self.awaiting_live_check),
+                    elapsed_s=time.monotonic()-started)
+
+    def __call__(self, batch, published_version, *, original=None, prewarm=False):
         version = int(published_version)
         reason = self._unsupported(batch, original)
         if reason:
@@ -207,7 +248,7 @@ class CompiledPolicyInference:
         active = self.graphs.get(geometry)
         if active is None and self.retry_at is not None and version < self.retry_at:
             return self._fallback(batch, version, 'retry_deferred')
-        check = active is None or (new_version and
+        check = active is None or geometry in self.awaiting_live_check or (new_version and
                 (len(self.validated) < 2 or version // 32 > self.validated[-1] // 32))
         if not check:
             try:
@@ -250,7 +291,7 @@ class CompiledPolicyInference:
                         self.graph, self.geometry = captured, geometry
                         self.storage = _storage(self.model)
                         self.emit('compiled_policy_capture', dict(version=version, backend='cuda_graph',
-                                  scope=scope, mask_mode=mask_mode, shape=list(batch['pixel_values'].shape),
+                                  scope=scope, mask_mode=mask_mode, prewarm=prewarm, shape=list(batch['pixel_values'].shape),
                                   sequence_length=batch['input_ids'].shape[1], elapsed_s=time.monotonic()-started,
                                   captured_shapes=len(self.graphs),
                                   free_before_bytes=getattr(captured, 'free_before', None),
@@ -261,7 +302,7 @@ class CompiledPolicyInference:
                     matched = all(a.shape == b.shape and a.dtype == b.dtype and torch.equal(a, b)
                                   and bool(torch.isfinite(b).all()) for a, b in zip(reference, output))
                     unchanged_rng = _same_rng(previous_rng, device)
-                    self.emit('compiled_policy_validation', dict(version=version, scope=scope, mask_mode=mask_mode,
+                    self.emit('compiled_policy_validation', dict(version=version, scope=scope, mask_mode=mask_mode, prewarm=prewarm,
                               matched=(matched and unchanged_rng), unchanged_rng=unchanged_rng,
                               max_abs_logits=float((reference[0].float()-output[0].float()).abs().max()),
                               max_abs_value=float((reference[1].float()-output[1].float()).abs().max())))
@@ -270,16 +311,19 @@ class CompiledPolicyInference:
                     if not unchanged_rng:
                         raise ValueError('graph capture/replay consumed RNG')
                 except (RuntimeError, MemoryError, ValueError) as exc:
-                    self._failure(exc, batch, version, geometry=geometry, clear_all=isinstance(exc, ValueError))
+                    self._failure(exc, batch, version, geometry=geometry, clear_all=isinstance(exc, ValueError),
+                                  prewarm=prewarm)
                     if isinstance(exc, (torch.cuda.OutOfMemoryError, MemoryError)):
                         break
                     continue
                 self.graphs.move_to_end(geometry)
                 self.graph, self.geometry = captured, geometry
-                if version not in self.validated:
-                    self.validated.append(version)
+                if not prewarm:
+                    self.awaiting_live_check.discard(geometry)
+                    if version not in self.validated:
+                        self.validated.append(version)
+                    self.replays[getattr(captured, 'scope', scope)] += 1
                 self.retry_at = None
-                self.replays[getattr(captured, 'scope', scope)] += 1
                 return output
         self.retry_at = version + 32
         return self._fallback(batch, version, 'no_verified_graph', reference)

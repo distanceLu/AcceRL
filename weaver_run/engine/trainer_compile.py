@@ -9,8 +9,13 @@ compiled graphs stay specialized for fixed training micro-batches.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
+import importlib.metadata
+import json
 import os
 from pathlib import Path
+import platform
+import sys
 import tempfile
 
 import torch
@@ -27,7 +32,44 @@ def compile_trainer_enabled(env=None) -> bool:
     return environ.get("ACCERL_FAST_JIT_BOUNDARIES") == "1"
 
 
-def configure_compile_cache(env=None, *, rank=None) -> dict:
+def _compile_device():
+    if not torch.cuda.is_available():
+        return ("cpu", platform.machine(), torch.backends.cpu.get_cpu_capability())
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    driver = Path("/proc/driver/nvidia/version")
+    return (props.name, props.major, props.minor, props.multi_processor_count,
+            props.total_memory, driver.read_text() if driver.is_file() else None)
+
+
+def _shared_compile_dir(cache_root, environ, compile_recipe):
+    import torch._inductor.config as config
+
+    if config.freezing or config.fx_graph_remote_cache or config.force_disable_caches:
+        return None
+    try:
+        triton_version = importlib.metadata.version("triton")
+    except importlib.metadata.PackageNotFoundError:
+        triton_version = None
+    switches = ("ACCERL_FP8_BASE_LINEAR", "ACCERL_FP8_BF16_FORWARD", "ACCERL_BENCHMARK",
+                "ACCERL_PRETRAINED_POLICY", "ACCERL_MF_MLP_RECOMPUTE", "ACCERL_MF_H2D_PREFETCH",
+                "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")
+    signature = (sys.implementation.cache_tag, platform.machine(), str(torch.__version__),
+                 torch.version.git_version, torch.version.cuda, triton_version, _compile_device(),
+                 compile_recipe, bool(torch.backends.cuda.matmul.allow_tf32),
+                 tuple((k, environ.get(k)) for k in switches))
+    key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    # Native Inductor/Triton build caches contain executable code. Only this user
+    # may reuse it; the compilers retain their graph guards, file locks and atomic writes.
+    scope = cache_root / "private-model-free-v1"
+    for directory in (scope, scope/key):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stat = directory.stat()
+        if directory.is_symlink() or (os.name == "posix" and (stat.st_uid != os.getuid() or stat.st_mode & 0o077)):
+            raise PermissionError(f"Unsafe ownership or access on compile cache: {directory}")
+    return scope/key
+
+
+def configure_compile_cache(env=None, *, rank=None, compile_recipe=None) -> dict:
     """Place Inductor and Triton caches on the data disk, never /home."""
     environ = os.environ if env is None else env
     managed_site = _SITE_CACHE_ROOT.parent.is_dir() and bool(environ.get("ACCERL_RUN_ID"))
@@ -35,6 +77,8 @@ def configure_compile_cache(env=None, *, rank=None) -> dict:
         cache_root = _SITE_CACHE_ROOT
     elif environ.get("TORCHINDUCTOR_CACHE_DIR") and environ.get("TRITON_CACHE_DIR"):
         cache_root = Path(environ["TORCHINDUCTOR_CACHE_DIR"]).parent
+        if cache_root.parent.name == "private-model-free-v1":
+            cache_root = cache_root.parent.parent
     elif _SITE_CACHE_ROOT.parent.is_dir():
         cache_root = _SITE_CACHE_ROOT
     elif environ.get("ACCERL_EXPERIMENT_ROOT"):
@@ -43,7 +87,12 @@ def configure_compile_cache(env=None, *, rank=None) -> dict:
         cache_root = Path(tempfile.gettempdir()) / "accerl_torch_cache"
 
     scoped_root = cache_root / f"rank_{rank}" if rank is not None else cache_root
-    if managed_site:
+    shared = None
+    if environ.get("ACCERL_MODEL_FREE") == "1" and environ.get("ACCERL_MODEL_FREE_OPT") == "1":
+        shared = _shared_compile_dir(cache_root, environ, compile_recipe)
+    if shared is not None:
+        scoped_root = shared
+    if managed_site or shared is not None:
         # The submission shell may have set one shared (or home-directory) cache.
         environ["TORCHINDUCTOR_CACHE_DIR"] = str(scoped_root / "inductor")
         environ["TRITON_CACHE_DIR"] = str(scoped_root / "triton")
@@ -53,6 +102,7 @@ def configure_compile_cache(env=None, *, rank=None) -> dict:
     for directory in (inductor_dir, triton_dir):
         directory.mkdir(parents=True, exist_ok=True)
     return {
+        "shared": shared is not None,
         "inductor_cache_dir": str(inductor_dir),
         "triton_cache_dir": str(triton_dir),
         "fx_graph_cache": environ.get("TORCHINDUCTOR_FX_GRAPH_CACHE", ""),
@@ -140,7 +190,9 @@ def compile_policy_trainer(base_model, *, enabled=None, backend="inductor", mode
         receipt["reason"] = "missing_vla"
         return receipt
 
-    receipt.update(configure_compile_cache(rank=rank))
+    receipt.update(configure_compile_cache(rank=rank, compile_recipe=(
+        backend, mode, dynamic, str(getattr(base_model, "model_dtype", None)),
+        getattr(getattr(base_model, "cfg", None), "num_images_in_input", None))))
     try:
         import torch._dynamo as dynamo
         if getattr(dynamo.config, "cache_size_limit", 8) < 32:
