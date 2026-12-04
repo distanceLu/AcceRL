@@ -1055,9 +1055,12 @@ def run(args):
     if (os.environ.get('CUDA_VISIBLE_DEVICES') != ','.join(GPUS)
             or os.environ.get('CUDA_MPS_PIPE_DIRECTORY') != PIPE):
         raise ValueError('Queue GPU/MPS environment does not match the validated receipt')
-    if (os.environ.get('EXPERIMENT_QUEUE_MANUAL') != '1'
-            or os.environ.get('EXPERIMENT_QUEUE_TIMEOUT_SECONDS') != '0'):
-        raise ValueError('Manual training requires an explicitly unlimited manual queue reservation')
+    if getattr(args, 'spatial_comparison', False):
+        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=86400)
+    expected_mode = '1' if budgets['expected_queue_manual'] else '0'
+    if (os.environ.get('EXPERIMENT_QUEUE_MANUAL') != expected_mode
+            or os.environ.get('EXPERIMENT_QUEUE_TIMEOUT_SECONDS') != str(budgets['expected_queue_timeout_seconds'])):
+        raise ValueError('Queue mode and timeout must match the admitted training profile')
     with (root / 'queue_entry.lock').open('x', encoding='utf-8') as lock:
         lock.write(job_id + '\n')
     data = root / 'formal_v3'

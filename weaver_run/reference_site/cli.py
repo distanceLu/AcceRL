@@ -146,7 +146,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
     if eval_workers_per_gpu != 1:
         argv += ['--eval-workers-per-gpu', str(eval_workers_per_gpu)]
     job=dict(name="WEAVER "+profile+" "+label,submission_id="weaver-run-"+label,
-             cwd=str(source),argv=argv,manual=True,timeout_seconds=0)
+             cwd=str(source),argv=argv,manual=not spatial_comparison,timeout_seconds=86400 if spatial_comparison else 0)
     record=dict(schema=2,profile=profile,label=label,root=str(root),source=str(source),
                 recipe_baseline="1793355532",**selected,pipeline=pipeline,fixed_validation_config=validation,
                 cost_scheduler_enabled=not model_free, real_collection_action_limit=None,

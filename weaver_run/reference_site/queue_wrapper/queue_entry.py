@@ -145,6 +145,7 @@ def evaluation_acceptance(root, exit_code, remaining, *, modes='greedy,stochasti
 
 
 def run(args):
+    started_wall = time.time()
     budgets = validate_budgets(args)
     workers_per_gpu = getattr(args, 'eval_workers_per_gpu', 1)
     if not getattr(args,'model_free',False) and getattr(args, 'native_gpu_preflight', False) is not True:
@@ -154,6 +155,7 @@ def run(args):
             raise ValueError('Existing evaluation output cannot be reused: ' + relative)
     comparison = getattr(args, 'spatial_comparison', False)
     if comparison:
+        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=86400)
         if not training.read_json(args.root / 'experiment.json').get('spatial_comparison'):
             raise ValueError('Missing pinned Spatial comparison experiment')
         sys.path.insert(0, str(args.source))
@@ -176,7 +178,7 @@ def run(args):
         return 0
     started = time.monotonic()
     if comparison:
-        args.comparison_deadline_unix = time.time() + 24 * 3600
+        args.comparison_deadline_unix = started_wall + 24 * 3600 - 30
     training_exit = training.run(args)
     receipt_path = args.root / 'queue_receipt.json'
     receipt = training.read_json(receipt_path)
