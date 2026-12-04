@@ -230,6 +230,8 @@ def main():
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--weights", type=Path, help="Optional RLinf actor full_weights.pt for endpoint")
+    parser.add_argument("--mujoco-337-package", type=Path)
+    parser.add_argument("--paired-stage1c-shard", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--modes", nargs="+", choices=["greedy", "stochastic"], default=["greedy"])
     parser.add_argument("--override", action="append", default=[], help="Extra Hydra override(s)")
@@ -252,6 +254,8 @@ def main():
     from environment_rendering import verify_environment_renderer
     from initial_state_env import initial_state_pool_metadata
     LiberoEnvWrapper = wire_native_and_weaver(weaver_root)
+    from weaver_run.reference_site.weaver_spatial_p0_eval import engine_identity, read_stage1c_reference
+    engine = engine_identity(args.mujoco_337_package) if args.mujoco_337_package else None
 
     preprocess_mode = args.preprocess
 
@@ -287,6 +291,18 @@ def main():
         weights_sha256=file_sha(args.weights) if args.weights else None,
         policy_step=args.policy_step,
     )
+    reference = {}
+    if engine:
+        identity["engine"] = engine
+    if args.paired_stage1c_shard:
+        if not engine or args.modes != ["greedy", "stochastic"] or args.preprocess != "weaver":
+            raise ValueError("Full paired Spatial evaluation requires both modes, matched images, and MuJoCo 3.3.7")
+        previous = read_stage1c_reference(args.paired_stage1c_shard, gpu, args.shard_index, model_path, all_cases=True)
+        if len(cases) != len(previous) or any(
+                any(old[key] != val for key, val in case.items()) for case, old in zip(cases, previous)):
+            raise ValueError("RLinf cases differ from the ordered WEAVER seeds and IDs")
+        reference = {r["pair_id"]: r["initial_state_hash"] for r in previous}
+        identity["paired_stage1c_sha256"] = file_sha(args.paired_stage1c_shard)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = dict(identity=identity, gpu=gpu, load_audit=load_audit, complete=False, rows=[])
     if args.output.exists():
@@ -320,7 +336,7 @@ def main():
                 if tid == 0 and not args.all_spatial_tasks and pool["sha256"] != TASK0_POOL_SHA:
                     raise ValueError("Task 0 initial-state pool SHA differs from reference")
                 envs[tid] = env
-            row = run_case(envs[tid], model, case, deadline)
+            row = run_case(envs[tid], model, case, deadline, expected_state_hash=reference.get(case["pair_id"]))
             rows.append(row)
             atomic_json(args.output, result)
             if len(rows) % 10 == 0 or len(rows) == len(cases):

@@ -329,6 +329,12 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
     if not PUBLIC_MODEL.is_dir() or not (PUBLIC_MODEL / "dataset_statistics.json").is_file():
         raise FileNotFoundError(f"Missing public Spatial traj1 model: {PUBLIC_MODEL}")
 
+    paired_engine = None
+    if mode == "rlinf-suite-p0-mj337":
+        from weaver_run.reference_site.weaver_spatial_p0_eval import engine_identity
+        paired_engine = engine_identity(MUJOCO_337)
+        _stage1c_reference(all_cases=True)
+
     checked_arms = []
     arms_to_check = SPEED_SWEEP_ARMS if mode == "speed-sweep" else [DEFAULT_FALLBACK_ARM]
     if mode in MODES:
@@ -399,6 +405,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         "checked_arms": checked_arms,
         **({"entry": cand["entry"], "resolved_overrides": overrides,
             "mujoco_version": mujoco.__version__, "schedule": sched} if mode in MODES else {}),
+        **({"engine": paired_engine, "episodes": 1000, "preprocess": "weaver"} if paired_engine else {}),
         "physical_gpu_uuids": list(GPU_UUIDS),
     }
 
@@ -440,6 +447,10 @@ def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, prepro
         ]
         if all_spatial_tasks:
             cmd.append("--all-spatial-tasks")
+        if tag == "paired_public_rlinf" or (weights is not None and preprocess == "weaver" and all_spatial_tasks):
+            cmd += ["--mujoco-337-package", str(MUJOCO_337)]
+            if list(modes) == ["greedy", "stochastic"]:
+                cmd += ["--paired-stage1c-shard", str(STAGE1C_ROOT / f"public_p0_weaver_shard{shard_idx}.json")]
         if weights is not None:
             cmd.extend(["--weights", str(weights)])
         env = dict(
@@ -693,6 +704,10 @@ def inner(root, args):
     if phase == "task0-ab":
         _run_task0_ab_inside(root)
         return
+    if phase == "paired-public-rlinf":
+        _run_sharded_rlinf_eval(root, "paired_public_rlinf", config_name=PUBLIC_CONFIG_NAME,
+                              all_spatial_tasks=True, preprocess="weaver", modes=["greedy", "stochastic"])
+        return
     if phase == "public-p0-rlinf":
         _run_sharded_rlinf_eval(
             root, "public_p0_rlinf_native",
@@ -742,9 +757,9 @@ def inner(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "speed-sweep", "train-1m", *MODES), default="train-1m")
+    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "rlinf-suite-p0-mj337", "speed-sweep", "train-1m", *MODES), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
-    parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "train-rlinf", "eval-final-rlinf"))
+    parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "paired-public-rlinf", "train-rlinf", "eval-final-rlinf"))
     parser.add_argument("--speed-sweep-dir", type=Path)
     parser.add_argument("--lr", type=float)
     parser.add_argument("--value-lr", type=float)
@@ -820,6 +835,12 @@ def main():
             mark(phase)
             t0 = time.monotonic()
             _run_weaver_public_p0_host(root, task5=args.mode == "task5-p0-mj337", suite337=args.mode == "suite-p0-mj337")
+            timings[phase] = round(time.monotonic() - t0, 2)
+        elif args.mode == "rlinf-suite-p0-mj337":
+            phase = "paired-public-rlinf"
+            mark(phase)
+            t0 = time.monotonic()
+            _invoke_inside(root, phase)
             timings[phase] = round(time.monotonic() - t0, 2)
         elif args.mode == "probe-ab-p0":
             mark("task0-ab")
