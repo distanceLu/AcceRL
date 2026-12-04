@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from weaver_run.reference_site.legacy_baseline import GPUS as GPU_UUIDS
 from weaver_run.reference_site import rlinf_task0_run as base_run
+from weaver_run.reference_site.rlinf_spatial_modes import MODES, exact_checkpoint, reference_arm, reference_checkpoints
 
 RLINF_COMMIT = base_run.RLINF_COMMIT
 BASE = base_run.BASE
@@ -104,6 +105,12 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         f"actor.fsdp_config.gradient_checkpointing={'true' if arm['gradient_checkpointing'] else 'false'}",
         f"actor.optim.critic_warmup_steps={int(critic_warmup_steps)}",
     ]
+    if arm["name"] in MODES:
+        overrides.extend([
+            "env.train.auto_reset=" + str(arm["auto_reset"]).lower(),
+            "env.train.ignore_terminations=false",
+            "algorithm.loss_type=" + arm["loss_type"],
+        ])
     if lr is not None:
         overrides.append(f"actor.optim.lr={lr}")
     if value_lr is not None:
@@ -303,7 +310,8 @@ def summarize_paired_ab(path_a, path_b):
     }
 
 
-def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None):
+def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None,
+                  target_env_steps=1_000_000, save_interval=50):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -323,10 +331,15 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
 
     checked_arms = []
     arms_to_check = SPEED_SWEEP_ARMS if mode == "speed-sweep" else [DEFAULT_FALLBACK_ARM]
+    if mode in MODES:
+        import mujoco
+        if mujoco.__version__ != "3.3.7":
+            raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
+        arms_to_check = [reference_arm(mode)]
     for arm in arms_to_check:
         candidates = [arm] + ([arm["fallback"]] if "fallback" in arm else [])
         for cand in candidates:
-            sched = compute_training_schedule(cand, target_env_steps=1_000_000, save_interval=50)
+            sched = compute_training_schedule(cand, target_env_steps=target_env_steps, save_interval=save_interval)
             overrides = arm_hydra_overrides(
                 cand,
                 max_steps=10 if mode == "speed-sweep" else sched["max_steps"],
@@ -351,6 +364,13 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
             ):
                 raise ValueError(f"Invalid RLinf Spatial-10 config for {cand['name']}")
             checked_arms.append(cand["name"])
+            if mode in MODES:
+                if (cfg.algorithm.loss_type != cand["loss_type"]
+                    or cfg.env.train.auto_reset != cand["auto_reset"] or cfg.env.train.ignore_terminations
+                    or cfg.env.train.max_episode_steps != 220 or cfg.env.train.num_steps_wait != 10
+                    or int(cfg.actor.model.num_action_chunks) != 8 or cfg.actor.seed != 1234 or cfg.env.train.seed != 0
+                    or not (SOURCE / "examples/embodiment" / cand["entry"]).is_file()):
+                    raise ValueError(f"Native PPO settings differ from the admitted mode {mode}")
 
     if mode == "probe-ab-p0":
         with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
@@ -377,6 +397,8 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         "ray_node_address": ray_address,
         "public_model": str(PUBLIC_MODEL),
         "checked_arms": checked_arms,
+        **({"entry": cand["entry"], "resolved_overrides": overrides,
+            "mujoco_version": mujoco.__version__, "schedule": sched} if mode in MODES else {}),
         "physical_gpu_uuids": list(GPU_UUIDS),
     }
 
@@ -664,6 +686,7 @@ def inner(root, args):
             value_lr=args.value_lr,
             critic_warmup_steps=args.critic_warmup_steps,
             staleness_threshold=args.staleness_threshold,
+            target_env_steps=args.target_env_steps, save_interval=args.save_interval,
         )))
         return
     _verify_inside_gpus(root)
@@ -683,21 +706,33 @@ def inner(root, args):
         )
         return
     if phase == "train-rlinf":
+        env = dict(os.environ)
+        entry = "train_async.py"
+        if args.mode in MODES:
+            entry = reference_arm(args.mode)["entry"]
+            counter_path = Path(__file__).with_name("rlinf_counters")
+            if not (counter_path / "sitecustomize.py").is_file():
+                raise FileNotFoundError(f"Missing rollout counter observer in {counter_path}")
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(counter_path), env.get("PYTHONPATH"))))
+            env["ACCERL_ROLLOUT_COUNTER_DIR"] = str(root / "rollout_counters")
+            (root / "rollout_counters").mkdir(exist_ok=True)
         command = [
-            str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment/train_async.py"),
+            str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment" / entry),
             "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
             *args.hydra_override,
         ]
-        subprocess.run(command, check=True)
+        subprocess.run(command, env=env, check=True)
         return
     if phase == "eval-final-rlinf":
         checkpoint = Path(args.weights)
         if not checkpoint.is_file() or not checkpoint.stat().st_size:
             raise FileNotFoundError(f"Missing final RLinf checkpoint: {checkpoint}")
+        intermediate = args.intermediate_eval
         _run_sharded_rlinf_eval(
-            root, "frozen_final_rlinf",
+            root, f"frozen_step_{args.policy_step}_rlinf" if intermediate else "frozen_final_rlinf",
             config_name=PUBLIC_CONFIG_NAME, all_spatial_tasks=True,
-            preprocess="rlinf", modes=["greedy", "stochastic"],
+            preprocess="weaver" if args.mode in MODES else "rlinf",
+            modes=["greedy"] if intermediate else ["greedy", "stochastic"],
             weights=checkpoint, policy_step=args.policy_step,
         )
         return
@@ -707,7 +742,7 @@ def inner(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "speed-sweep", "train-1m"), default="train-1m")
+    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "speed-sweep", "train-1m", *MODES), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "train-rlinf", "eval-final-rlinf"))
     parser.add_argument("--speed-sweep-dir", type=Path)
@@ -719,6 +754,7 @@ def main():
     parser.add_argument("--save-interval", type=int, default=50)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
+    parser.add_argument("--intermediate-eval", action="store_true")
     parser.add_argument("--hydra-override", action="append", default=[])
     args = parser.parse_args()
     root = args.output.resolve()
@@ -750,7 +786,8 @@ def main():
                                   "weight_shas":{n:r["sha256"] for n,r in download["files"].items()
                                                  if n.endswith(".safetensors")}}))
                 return
-            extra = ["--mode", args.mode, "--critic-warmup-steps", str(args.critic_warmup_steps)]
+            extra = ["--mode", args.mode, "--critic-warmup-steps", str(args.critic_warmup_steps),
+                     "--target-env-steps", str(args.target_env_steps), "--save-interval", str(args.save_interval)]
             if args.lr is not None:
                 extra += ["--lr", str(args.lr)]
             if args.value_lr is not None:
@@ -861,8 +898,11 @@ def main():
             if winner is None:
                 raise RuntimeError("All speed-sweep arms failed; inspect speed_sweep_summary.json")
 
-        elif args.mode == "train-1m":
-            arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
+        elif args.mode == "train-1m" or args.mode in MODES:
+            if args.mode in MODES:
+                arm, arm_source = reference_arm(args.mode), "rlinf-upstream"
+            else:
+                arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
             sched = compute_training_schedule(arm, target_env_steps=args.target_env_steps, save_interval=args.save_interval)
             overrides = arm_hydra_overrides(
                 arm,
@@ -882,9 +922,11 @@ def main():
             _link_tensorboard(root)
             mark("train-rlinf")
             extra = [arg for ov in overrides for arg in ("--hydra-override", ov)]
+            extra += ["--mode", args.mode]
             telemetry = GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
             telemetry.start()
             t0 = time.monotonic()
+            train_started = time.time()
             try:
                 _invoke_inside(root, "train-rlinf", extra, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True)
             finally:
@@ -895,7 +937,9 @@ def main():
             final_ckpt = (
                 root / PUBLIC_CONFIG_NAME / f"checkpoints/global_step_{sched['max_steps']}/actor/model_state_dict/full_weights.pt"
             )
-            if not final_ckpt.is_file():
+            if args.mode in MODES:
+                final_ckpt = exact_checkpoint(root / PUBLIC_CONFIG_NAME, sched["max_steps"])
+            elif not final_ckpt.is_file():
                 # Fall back to latest available full_weights.pt (sorted numerically by global_step).
                 found = sorted(
                     (root / PUBLIC_CONFIG_NAME / "checkpoints").glob("global_step_*/actor/model_state_dict/full_weights.pt"),
@@ -907,14 +951,27 @@ def main():
             step_num = int(final_ckpt.parents[2].name.removeprefix("global_step_"))
             base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
 
-            mark("eval-final-rlinf")
-            t0 = time.monotonic()
-            _invoke_inside(
-                root, "eval-final-rlinf",
-                ["--weights", str(final_ckpt), "--policy-step", str(step_num)],
-                model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True,
-            )
-            timings["eval-final-rlinf"] = round(time.monotonic() - t0, 2)
+            steps_to_eval = reference_checkpoints(sched) if args.mode in MODES else [step_num]
+            milestones = []
+            for step in steps_to_eval:
+                intermediate = step != step_num
+                checkpoint = exact_checkpoint(root / PUBLIC_CONFIG_NAME, step)
+                phase_name = f"eval-step-{step}" if intermediate else "eval-final-rlinf"
+                mark(phase_name)
+                t0 = time.monotonic()
+                extra = ["--weights", str(checkpoint), "--policy-step", str(step), "--mode", args.mode]
+                if intermediate:
+                    extra.append("--intermediate-eval")
+                _invoke_inside(root, "eval-final-rlinf", extra,
+                               model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True)
+                timings[phase_name] = round(time.monotonic() - t0, 2)
+                if args.mode in MODES:
+                    tag = f"frozen_step_{step}_rlinf" if intermediate else "frozen_final_rlinf"
+                    summary = json.loads((root / f"{tag}_summary.json").read_bytes())
+                    milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"],
+                                       "checkpoint_seconds_since_train_start": checkpoint.stat().st_mtime - train_started,
+                                       "evaluation_seconds": timings[phase_name], "by_mode": summary["by_mode"]})
+                    base_run.write_result(root / "frozen_milestones.json", {"checkpoints": milestones})
 
         base_run.write_result(root / "worker_result.json", {
             "started": start, "mode": args.mode, "state": "completed",

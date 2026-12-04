@@ -2,10 +2,12 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from weaver_run.reference_site.rlinf_spatial_modes import MODES
 
 
 PROFILE = "rlinf_spatial10"
 TIMEOUT_BY_MODE = {
+    **{mode: 24 * 60 * 60 for mode in MODES},
     "probe-ab-p0": 3 * 60 * 60,
     "task5-p0-mj337": 60 * 60,
     "suite-p0-mj337": 3 * 60 * 60,
@@ -42,10 +44,21 @@ def submit(
     critic_warmup_steps=10,
     staleness_threshold=None,
     target_env_steps=1_000_000,
-    save_interval=50,
+    save_interval=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    if save_interval is None:
+        save_interval = 70 if mode in MODES else 50
+    settings = None
+    if mode in MODES:
+        cli.require(speed_sweep_dir is None, "Matched rollout comparisons use fixed four-GPU geometry")
+        cli.require(target_env_steps > 0 and save_interval > 0, "Invalid budget or checkpoint interval")
+        if lr is None:
+            lr = 2e-5
+        settings = dict(lr=lr, value_lr=value_lr, critic_warmup_steps=critic_warmup_steps,
+                        staleness_threshold=staleness_threshold, target_env_steps=target_env_steps,
+                        save_interval=save_interval)
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -55,6 +68,8 @@ def submit(
     if root.exists() or found:
         cli.require(record_path.is_file(), "Missing RLinf Spatial-10 experiment identity for this label")
         previous = json.loads(record_path.read_bytes())
+        if settings is not None:
+            cli.require(previous.get("settings") == settings, "Different rollout settings for existing label")
         cli.require(
             previous.get("profile") == PROFILE
             and previous.get("mode") == mode
@@ -143,6 +158,8 @@ def submit(
         admission=admission,
         waiting_behind=[row["id"] for row in active],
     )
+    if settings is not None:
+        record["settings"] = settings
     if root.exists():
         cli.json_write(record_path, record)
     else:

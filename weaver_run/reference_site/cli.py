@@ -506,9 +506,11 @@ def main():
         print(json.dumps(result, indent=2))
         return
     if sys.argv[1:2] == ['rlinf-spatial10']:
+        sys.path.insert(0, str(CHECKOUT))
+        from weaver_run.reference_site.rlinf_spatial_modes import MODES
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'speed-sweep', 'train-1m'), required=True)
+        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'speed-sweep', 'train-1m', *MODES), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)
@@ -516,11 +518,10 @@ def main():
         parser.add_argument('--critic-warmup-steps', type=int, default=10)
         parser.add_argument('--staleness-threshold', type=int)
         parser.add_argument('--target-env-steps', type=int, default=1_000_000)
-        parser.add_argument('--save-interval', type=int, default=50)
+        parser.add_argument('--save-interval', type=int)
         opts = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
-        sys.path.insert(0, str(CHECKOUT))
         from weaver_run.reference_site.rlinf_spatial10_queue import submit
         from weaver_run.reference_site.rlinf_spatial10_run import RLINF_COMMIT
         with (EXPERIMENTS / '.launch.lock').open('a') as lock:
