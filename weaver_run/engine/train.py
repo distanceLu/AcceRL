@@ -5161,8 +5161,23 @@ def main(args):
     print("Actor 推理器前向测试完成 (广播后)。")
 
     snapshot_dir = os.environ.get("ACCERL_FINAL_CHECKPOINT") if fixed_layout else None
+    periodic_writer = None
+    if snapshot_dir and model_free and split_training and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1":
+        from model_free_checkpoint import PeriodicCheckpointWriter
+        periodic_writer = PeriodicCheckpointWriter(snapshot_dir, save_split_weights)
+
+    def record_periodic_checkpoint(receipt):
+        if receipt is not None:
+            experiment.event("periodic_checkpoint_persisted", model_version=receipt["policy_step"], details=receipt)
+
     def publish_snapshot(reason, completion=None):
         if snapshot_dir:
+            if periodic_writer is not None:
+                # Final and action-milestone snapshots share the canonical latest
+                # path. They must follow every prior periodic write and archive.
+                receipt = periodic_writer.close() if reason.startswith("final") else periodic_writer.flush()
+                record_periodic_checkpoint(receipt)
+                capture_started = time.perf_counter()
             metadata = {"args": vars(args), "run_id": os.environ.get("ACCERL_RUN_ID"),
                         "stop_policy": run_policy.metadata(), "service_plan": service_plan.to_dict(),
                         "world_backend_config": world_config.to_dict(),
@@ -5182,7 +5197,15 @@ def main(args):
                 kinds = service_plan.checkpoint_kinds
                 components = ray.get([training_groups[kind][0].export_snapshot_component.remote(kind)
                                       for kind in kinds])
-                result = save_split_weights(dict(zip(kinds, components)), snapshot_dir,
+                components = dict(zip(kinds, components))
+                if periodic_writer is not None and reason == "periodic":
+                    export_seconds = time.perf_counter() - capture_started
+                    record_periodic_checkpoint(periodic_writer.submit(components, metadata))
+                    experiment.event("periodic_checkpoint_queued", model_version=components["policy"]["policy_step"],
+                                     details={"metadata_and_cpu_export_seconds": export_seconds,
+                                              "foreground_seconds": time.perf_counter() - capture_started})
+                    return
+                result = save_split_weights(components, snapshot_dir,
                                             reason=reason, metadata=metadata, active_kinds=active_kinds)
             else:
                 result = ray.get(trainer_group[0].save_parallel_snapshot.remote(
@@ -5371,6 +5394,8 @@ def main(args):
     while run_policy.should_continue(global_step=global_step, train_iters=args.train_iters,
             target_reached=target_reached, requested_stop=stop_requested(),
             completed_epochs=completed_epochs, measure_stop_epochs=measure_stop_epochs):
+        if periodic_writer is not None:
+            record_periodic_checkpoint(periodic_writer.poll())
         if model_free_runtime is not None:
             boundary_reason = model_free_runtime.before_update(global_step,
                 prepare_update=autotune_runtime.before_update if autotune_runtime is not None else None)

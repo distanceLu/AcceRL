@@ -43,7 +43,10 @@ class ModelFreeDriverLoop(unittest.TestCase):
     def test_enabled_autotune_configures_all_ranks_and_records_a_real_window(self):
         self.run_loop(autotune=True)
 
-    def run_loop(self, *, autotune):
+    def test_periodic_writer_flushes_before_synchronous_final_in_the_driver(self):
+        self.run_loop(autotune=False, periodic_writer=True)
+
+    def run_loop(self, *, autotune, periodic_writer=False):
         context = startup.Context()
         namespace = context.namespace()
         temporary = tempfile.TemporaryDirectory()
@@ -58,6 +61,18 @@ class ModelFreeDriverLoop(unittest.TestCase):
             before_epoch=lambda *args: None, after_epoch=lambda *args: None,
             close=lambda: None)
         namespace['os'].environ.update(ACCERL_CAPTURE_ONLY='1', ACCERL_SNAPSHOT_INTERVAL='5')
+        if periodic_writer:
+            import torch
+            from parallel_checkpoint import _save_weights
+            namespace['os'].environ.update(ACCERL_MODEL_FREE_OPT='1', ACCERL_RUN_ID='loop-test',
+                                           ACCERL_FINAL_CHECKPOINT=str(Path(temporary.name)/'checkpoints'))
+            def save(components, directory, **kwargs):
+                context.save(components, directory, **kwargs)
+                component = components['policy']
+                return _save_weights({'policy': component['model']}, 4, {'policy': component['policy_step']},
+                                     directory, reason=kwargs['reason'], metadata=kwargs['metadata'],
+                                     torch_module=torch)
+            namespace['save_split_weights'] = save
         context.ray.shutdown = lambda: None
 
         def get(value, **kwargs):
@@ -73,6 +88,9 @@ class ModelFreeDriverLoop(unittest.TestCase):
         original = startup.Actor.call
 
         def call(actor, method, args, kwargs):
+            if periodic_writer and method == 'export_snapshot_component':
+                step = actor.__dict__.get('step', 0)
+                return {'policy_step': step, 'model': {'state_dict': {'w': torch.tensor([step])}}}
             if method == 'configure_batch_autotune':
                 actor.autotune_choice = args
                 context.actions.append(('autotune_configure',actor.name,actor.rank,args))
@@ -120,12 +138,19 @@ class ModelFreeDriverLoop(unittest.TestCase):
                                              '--fixed-validation-interval-env-steps', '0')
                                             + (('--batch-autotune',) if autotune else ()))
         args.log_interval_seconds = -1  # Exercise logging on every completed epoch.
-        args.pipeline_config = startup.HERE.parent/'recipe/pipeline_config.json'
+        args.pipeline_config = str(startup.HERE.parent/'recipe/pipeline_config.json')
         with patch.object(startup.Actor, 'call', call), patch.object(startup.Actor, 'inventory', inventory), \
                 patch('checkpoint_evaluation.preserve_initial_checkpoint'):
             startup.execute_definition(startup.definition(startup.TREE, 'main'), namespace)(args)
 
         events = [(kind, fields) for writer in context.telemetries for kind, fields in writer.events]
+        if periodic_writer:
+            reports = [fields['details'] for kind, fields in events if kind == 'periodic_checkpoint_persisted']
+            self.assertEqual([report['policy_step'] for report in reports], [5])
+            archive = Path(reports[0]['archive'])
+            self.assertEqual(json.loads((archive/'manifest.json').read_bytes())['steps']['policy'], 5)
+            latest = Path(temporary.name)/'checkpoints/manifest.json'
+            self.assertEqual(json.loads(latest.read_bytes())['steps']['policy'], 6)
         epochs = [fields['details'] for kind, fields in events if kind == 'synchronized_epoch_completed']
         self.assertEqual([epoch['global_step'] for epoch in epochs], list(range(1, 7)))
         self.assertTrue(all(epoch['rank_steps'] == [epoch['global_step']] * 4 for epoch in epochs))
