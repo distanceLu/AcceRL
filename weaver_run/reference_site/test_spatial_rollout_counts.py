@@ -1,11 +1,33 @@
 import unittest
+import json
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
 from weaver_run.reference_site.rlinf_counters.counts import valid_actions_before_reset, summarize_receipts
+from weaver_run.reference_site.rlinf_counters import counts
 
 
 class RolloutCountTests(unittest.TestCase):
+    def test_checkpoint_attributes_updates_by_rank_and_generation_by_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = [
+                dict(event="env", time_ns=10, valid_actions=5, simulator_actions=8),
+                dict(event="env", time_ns=30, valid_actions=3, simulator_actions=8),
+                dict(event="trained", time_ns=12, rank=0, rank_update=1, chunks=[[5, 5]]),
+                dict(event="trained", time_ns=18, rank=0, rank_update=2, chunks=[[5, 5]]),
+            ]
+            (root/"worker-1.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+            self.assertTrue(hasattr(counts, "counts_at_checkpoints"))
+            records = counts.counts_at_checkpoints(root, [(1,20),(2,35)], world_size=1)
+            self.assertEqual([r["generated_valid_actions"] for r in records], [5, 8])
+            self.assertEqual([r["consumed_valid_actions_with_reuse"] for r in records], [5, 10])
+            self.assertEqual([r["unique_consumed_valid_actions"] for r in records], [5, 5])
+            with self.assertRaises(ValueError):
+                counts.counts_at_checkpoints(root, [(3,40)], world_size=1)
+
     def test_done_slot_stays_dead_until_next_full_window(self):
         alive = np.array([True, True])
         mask = np.array([[True, False, False], [True, True, True]])

@@ -32,6 +32,40 @@ def summarize_receipts(events):
                 unique_consumed_nonpadding_chunks=sum(n > 0 for n in unique.values()))
 
 
+def events_from_directory(directory):
+    for file in Path(directory).glob("worker-*.jsonl"):
+        with file.open(encoding="utf-8") as source:
+            for line in source:
+                if line.endswith("\n"):
+                    yield json.loads(line)
+
+
+def counts_at_checkpoints(directory, checkpoints, world_size=4):
+    """Join generation at checkpoint wall time with updates stored in its weights."""
+    events = list(events_from_directory(directory))
+    reports = []
+    for step, timestamp_ns in checkpoints:
+        rank_updates = [set() for _ in range(world_size)]
+        selected = []
+        for row in events:
+            if row["event"] == "env" and row["time_ns"] <= timestamp_ns:
+                selected.append(row)
+            elif row["event"] == "trained" and row["rank_update"] <= step:
+                rank, update = row["rank"], row["rank_update"]
+                if not 0 <= rank < world_size or update in rank_updates[rank]:
+                    raise ValueError(f"Unexpected or duplicate actor update {rank}/{update}")
+                rank_updates[rank].add(update)
+                selected.append(row)
+        expected = set(range(1, step + 1))
+        if any(updates != expected for updates in rank_updates):
+            raise ValueError(f"Missing actor update receipts for step {step}")
+        report = summarize_receipts(selected)
+        if not report["generated_valid_actions"] or not report["unique_consumed_valid_actions"]:
+            raise ValueError(f"Missing environment or learner action counts at step {step}")
+        reports.append(report)
+    return reports
+
+
 def emit(event, **fields):
     path = Path(os.environ["ACCERL_ROLLOUT_COUNTER_DIR"])
     path.mkdir(parents=True, exist_ok=True)
@@ -118,7 +152,9 @@ def observe_training(actor_class):
     @wraps(run)
     def trained(worker, *args, **kwargs):
         result = run(worker, *args, **kwargs)
+        worker._accerl_rank_update = getattr(worker, "_accerl_rank_update", 0) + 1
         emit("trained", rank=worker._rank, version=int(worker.version),
+             rank_update=worker._accerl_rank_update,
              chunks=worker._accerl_batch)
         return result
 
@@ -130,10 +166,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
-    def events():
-        for file in args.directory.glob("worker-*.jsonl"):
-            with file.open(encoding="utf-8") as source:
-                for line in source:
-                    if line.endswith("\n"):
-                        yield json.loads(line)
-    print(json.dumps(summarize_receipts(events()), indent=2))
+    print(json.dumps(summarize_receipts(events_from_directory(args.directory)), indent=2))
