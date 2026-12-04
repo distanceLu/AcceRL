@@ -218,7 +218,8 @@ def check_cost_scheduler_state(state, source, root):
         expected = effective_pipeline(True,real_workers=state.get('real_workers',4),
                                       all_spatial_tasks=state.get('all_spatial_tasks',False),
                                       benchmark=state.get('benchmark','libero_spatial'),
-                                      train_task_id=state.get('train_task_id'), real_env_step_budget=state.get('real_env_step_budget'))
+                                      train_task_id=state.get('train_task_id'), real_env_step_budget=state.get('real_env_step_budget'),
+                                      spatial_comparison=state.get('spatial_comparison', False))
         if (state.get('cost_scheduler') is not None or state.get('pipeline_config') != expected
                 or state.get('pipeline_config_path') != str(root / 'formal_v3/pipeline_config.json')):
             raise ValueError('Model-free runner real rollout pipeline or cost scheduler differs from the request')

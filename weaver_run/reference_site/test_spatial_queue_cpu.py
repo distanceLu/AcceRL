@@ -41,6 +41,7 @@ class SpatialQueueTest(unittest.TestCase):
     def test_frozen_spatial_pipeline_keeps_ten_matching_worker_horizons(self):
         from types import SimpleNamespace
         from model_free_mode import pipeline_configuration
+        from weaver_run.reference_site.queue_wrapper.training_entry import check_cost_scheduler_state
         for compared, expected in ((False,[150]+[220]*9), (True,[220]*10)):
             frozen = effective_pipeline(True,real_workers=12,all_spatial_tasks=True,
                                         real_env_step_budget=11_000_000,spatial_comparison=compared)
@@ -49,3 +50,8 @@ class SpatialQueueTest(unittest.TestCase):
                                             real_workers=12,all_spatial_tasks=True)
             self.assertEqual(list(runtime.real_training_action_horizons_by_task), expected)
             self.assertEqual(runtime.real_training_action_horizon, expected[0])
+            root = Path('/data/my-comparison')
+            state = dict(model_free=True, real_workers=12, all_spatial_tasks=True,
+                         real_env_step_budget=11_000_000, spatial_comparison=compared,
+                         pipeline_config=runtime.to_dict(), pipeline_config_path=str(root/'formal_v3/pipeline_config.json'))
+            check_cost_scheduler_state(state, None, root)
