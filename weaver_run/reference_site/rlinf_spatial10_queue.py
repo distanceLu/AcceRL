@@ -3,12 +3,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import MODES
-from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES
+from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
 PROFILE = "rlinf_spatial10"
 TIMEOUT_BY_MODE = {
     "fair-short-batch": BATCH_SECONDS,
+    "fair-mps-retry": MPS_RETRY_SECONDS,
     "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
     **{mode: 24 * 60 * 60 for mode in MODES},
     "probe-ab-p0": 3 * 60 * 60,

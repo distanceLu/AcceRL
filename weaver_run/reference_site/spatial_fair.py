@@ -19,9 +19,12 @@ from weaver_run.reference_site.rlinf_task0_run import RLINF_COMMIT, write_result
 WEAVER_SECONDS = 1680
 CHECKPOINT_EVAL_SECONDS = 1250
 BATCH_SECONDS = 9400
+MPS_RETRY_SECONDS = 1200
 FOUR_CARD_SECONDS = 14400
 FIRST_ARM = "261204_sp10_fair_fwd_s1"
-FAIR_MODES = ("fair-short-batch", "fair-fwd-greedy")
+MPS_RETRY_SOURCE = "261204_sp10_fair_native_s2"
+MPS_RETRY_LABEL = "261204_sp10_fair_mps_retry_s1"
+FAIR_MODES = ("fair-short-batch", "fair-fwd-greedy", "fair-mps-retry")
 SITE_ROOT = Path("/mnt/data/lcx1/dong/WEAVER")
 QUEUE_DB = SITE_ROOT.parent / "need_data/experiment_queue_gpu47_20261023/queue.sqlite"
 
@@ -146,6 +149,53 @@ def run_batch(root):
         raise RuntimeError("One or more candidate runs failed; see fair_short_summary.json")
 
 
+def failed_mps_candidate(root):
+    from weaver_run.reference_site.rlinf_counters.counts import events_from_directory
+    if root.name != MPS_RETRY_LABEL:
+        raise ValueError(f"Use the single retry label {MPS_RETRY_LABEL}")
+    source = root.parent / MPS_RETRY_SOURCE
+    receipt = json.loads((source / "submission.json").read_bytes())
+    if (receipt["position"] != 160 or receipt["label"] != source.name
+            or receipt["output"] != str(source) or receipt["mode"] != "fair-short-batch"):
+        raise ValueError("Original MPS arm must belong to queue position 160")
+    case = next(case for case in candidates() if case.name == "full_m28_mps100")
+    report = source / case.name / "short_result.json"
+    data = json.loads(report.read_bytes())
+    summary = json.loads((source / "fair_short_summary.json").read_bytes())
+    rows = [r for r in summary["candidates"] if r["name"] == case.name]
+    if len(rows) != 1:
+        raise ValueError("Missing a unique original MPS result")
+    row = rows[0]
+    if (any(row[k] != v for k, v in asdict(case).items()) or row["report"] != str(report)
+            or any(data[k] != getattr(case, k) for k in ("mode", "micro", "pipeline", "mps", "steps"))
+            or row["valid"] is not False or not row["exit_status"] or row["unique_actions_s"] is not None
+            or data["ok"] is not False or not data.get("error")
+            or data.get("steady_unique_consumed_valid_actions_per_sec") is not None):
+        raise ValueError("Original MPS arm must have failed without a measured rate")
+    directory = report.parent / "rollout_counters"
+    ranks = {r["rank"] for r in events_from_directory(directory)
+             if r["event"] == "trained" and r["rank_update"] == case.steps}
+    if ranks == set(range(4)):
+        raise ValueError("Original MPS arm already completed its measured updates")
+    return case
+
+
+def run_mps_retry(root):
+    case = failed_mps_candidate(root)
+    deadline = min(campaign_deadline(), time.time() + MPS_RETRY_SECONDS) - 20
+    if time.time() >= deadline:
+        raise TimeoutError("Four-card campaign deadline reached")
+    wait_cards_released(min(deadline, time.time() + 30))
+    seconds = min(case.seconds, int(deadline - time.time()))
+    if seconds <= 0:
+        raise TimeoutError("No GPU time remains for the MPS retry")
+    row = run_candidate(root, case, seconds)
+    write_result(root / "fair_short_summary.json", dict(candidates=[row], fastest_measured=winners([row]),
+                 source=str(root.parent / MPS_RETRY_SOURCE), source_position=160, absolute_deadline_unix=deadline))
+    if not row["valid"]:
+        raise RuntimeError("MPS retry did not produce a valid measurement")
+
+
 def checked_weights(train_root):
     receipt = json.loads((train_root / "training_queue_receipt.json").read_bytes())
     if not receipt.get("all_owned_exited") or not receipt.get("acceptance",{}).get("passed"):
@@ -185,8 +235,9 @@ def check(root, mode):
     from weaver_run.reference_site.rlinf_spatial10_run import _stage1c_reference, MUJOCO_337, PUBLIC_MODEL, SOURCE
     if subprocess.check_output(["git","-C",str(SOURCE),"rev-parse","HEAD"],text=True).strip() != RLINF_COMMIT:
         raise ValueError("RLinf source revision changed")
-    if mode == "fair-short-batch":
-        for case in candidates():
+    if mode in ("fair-short-batch", "fair-mps-retry"):
+        cases = [failed_mps_candidate(root)] if mode == "fair-mps-retry" else candidates()
+        for case in cases:
             subprocess.run([*candidate_argv(root, case), "--check-only"], check=True, timeout=140)
     else:
         meta = json.loads((root.parent / FIRST_ARM / "experiment.json").read_bytes())
@@ -207,6 +258,8 @@ def main():
         check(args.output,args.mode)
     elif args.mode == "fair-fwd-greedy":
         run_eval(args.output)
+    elif args.mode == "fair-mps-retry":
+        run_mps_retry(args.output)
     else:
         run_batch(args.output)
 
