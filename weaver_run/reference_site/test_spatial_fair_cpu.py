@@ -1,6 +1,9 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from weaver_run.reference_site.spatial_fair import (
-    BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, WEAVER_SECONDS, candidates, winners
+    BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, WEAVER_SECONDS, candidates, winners, checked_weights
 )
 
 
@@ -24,6 +27,14 @@ class FairCampaignTest(unittest.TestCase):
             dict(name="other",mode="async224carry",valid=True,unique_actions_s=44),
         ]
         self.assertEqual(winners(rows), {"sync224full":"good","async224carry":"other"})
+
+    def test_failed_training_receipt_cannot_certify_accuracy(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            (root / "training_queue_receipt.json").write_text(json.dumps(
+                dict(all_owned_exited=True, acceptance=dict(passed=False), run_id="r")))
+            with self.assertRaisesRegex(ValueError, "training acceptance"):
+                checked_weights(root)
 
 if __name__ == "__main__":
     unittest.main()

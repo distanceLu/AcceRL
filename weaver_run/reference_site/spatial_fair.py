@@ -1,5 +1,6 @@
 """Run the queued Spatial calibration within the original four-GPU reservation."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -85,13 +86,20 @@ def run_candidate(root, case, seconds):
         try:
             status = child.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGTERM)
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=5)
             status = 124
+        finally:
+            # Ray's launcher may exit before its last descendant.
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(1)
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=5)
     report = root / case.name / "short_result.json"
     raw = json.loads(report.read_bytes()) if report.is_file() else {}
     rate = raw.get("steady_unique_consumed_valid_actions_per_sec")
@@ -102,21 +110,30 @@ def run_candidate(root, case, seconds):
 
 def wait_cards_released(deadline):
     from weaver_run.reference_site.rlinf_task0_run import GPU_UUIDS
+    from weaver_run.reference_site.dispatcher import agent
+    from weaver_run.reference_site.rlinf_spatial_short import MPS_AUTH
+    server = agent.mps_authorization(MPS_AUTH)["server"]["pid"]
     while True:
         query = subprocess.check_output(["nvidia-smi", "--query-compute-apps=gpu_uuid,process_name",
                                          "--format=csv,noheader,nounits"], text=True, timeout=8)
         users = [line for line in query.splitlines() if line.split(",")[0].strip() in GPU_UUIDS
                  and "nvidia-cuda-mps-server" not in line]
-        if not users:
+        clients = agent.query(["nvidia-cuda-mps-control"], f"get_client_list {server}\n").strip()
+        if not users and not clients:
             return
         if time.time() >= deadline:
-            raise RuntimeError("GPU4-7 still have live CUDA clients after the preceding candidate: " + str(users))
+            raise RuntimeError(f"GPU4–7 still have live CUDA clients: {users}, MPS {clients}")
         time.sleep(1)
 
 
 def run_batch(root):
     deadline = min(campaign_deadline(), time.time() + BATCH_SECONDS) - 10
-    rows = []
+    from weaver_run.reference_site.rlinf_spatial_short import steady_counts
+    reference_dir = root.parent / "261204_sp10_async224full_s1/rollout_counters"
+    reference = steady_counts(reference_dir, 16)
+    rows = [dict(name="full_m16_pos152",mode="async224full",valid=True,
+                 unique_actions_s=reference["steady_unique_consumed_valid_actions_per_sec"],
+                 source=str(reference_dir),details=reference)]
     for case in candidates():
         wait_cards_released(min(deadline, time.time() + 30))
         seconds = min(case.seconds, int(deadline - time.time()) - 8)
@@ -129,18 +146,33 @@ def run_batch(root):
         raise RuntimeError("One or more candidate runs failed; see fair_short_summary.json")
 
 
-def run_eval(root):
-    from weaver_run.reference_site.rlinf_spatial10_run import _run_weaver_public_p0_host
-    train_root = root.parent / FIRST_ARM
+def checked_weights(train_root):
     receipt = json.loads((train_root / "training_queue_receipt.json").read_bytes())
+    if not receipt.get("all_owned_exited") or not receipt.get("acceptance",{}).get("passed"):
+        raise ValueError("Missing training acceptance or worker cleanup")
     model = train_root / "formal_v3/training/checkpoints"
     manifest = json.loads((model / "manifest.json").read_bytes())
+    report = json.loads((train_root / "spatial_short_run.json").read_bytes())
+    weights = model / "latest_weights.pt"
     step = int(manifest["steps"]["policy"])
-    if (not receipt.get("all_owned_exited") or manifest.get("reason") != "final" or step < 1
+    if (report["run_id"] != receipt["run_id"] or report["final"]["policy_step"] != step
+            or manifest.get("reason") != "final" or step < 1
             or manifest["metadata"]["run_id"] != receipt["run_id"]
-            or manifest["weights_bytes"] != (model / "latest_weights.pt").stat().st_size):
+            or manifest["weights_bytes"] != weights.stat().st_size):
         raise ValueError("Missing completed train/cleanup or final policy manifest")
-    summary = _run_weaver_public_p0_host(root, suite337=True, weights=model / "latest_weights.pt",
+    digest = hashlib.sha256()
+    with weights.open("rb") as fp:
+        for block in iter(lambda: fp.read(4*1024*1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != report["final"]["sha256"]:
+        raise ValueError("Frozen policy differs from accepted training checkpoint")
+    return weights, step
+
+
+def run_eval(root):
+    from weaver_run.reference_site.rlinf_spatial10_run import _run_weaver_public_p0_host
+    weights, step = checked_weights(root.parent / FIRST_ARM)
+    summary = _run_weaver_public_p0_host(root, suite337=True, weights=weights,
                 policy_step=step, greedy_only=True, deadline_unix=min(campaign_deadline(), time.time()+CHECKPOINT_EVAL_SECONDS)-5)
     score = summary["by_mode"]["greedy"]
     if int(score["episodes"]) != 500:
