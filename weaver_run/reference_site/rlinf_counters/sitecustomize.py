@@ -19,7 +19,7 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
 
     class CounterImports:
         def find_spec(self, fullname, path, target=None):
-            if fullname not in targets and fullname != policy_module:
+            if fullname not in targets and fullname not in (policy_module, "tensorflow"):
                 return None
             spec = PathFinder.find_spec(fullname, path, target)
             if spec is None:
@@ -27,6 +27,10 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
             load = spec.loader.exec_module
             def install(module):
                 load(module)
+                if fullname == "tensorflow":
+                    # Prevent another import in the worker from claiming PyTorch's GPU first.
+                    module.config.set_visible_devices([], "GPU")
+                    return
                 if fullname == policy_module:
                     from policy_images import adapt_policy
                     adapt_policy(module.OpenVLAOFTForRLActionPrediction)
