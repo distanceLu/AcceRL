@@ -126,6 +126,26 @@ def role_coverage(records, actors, rollouts):
             "by_gpu_host_pids": devices}
 
 
+def clients_by_device(snapshot, server, owned, gpu_uuids):
+    """Resolve each registered CUDA context against the four leased UUIDs."""
+    records = set()
+    for line in snapshot.splitlines():
+        fields = line.split(maxsplit=5)
+        if not fields or not fields[0].isdigit():
+            continue
+        pid = int(fields[0])
+        if pid not in owned:
+            continue
+        if len(fields) < 5 or fields[2] != str(server):
+            raise ValueError(f"MPS client {pid} has an unexpected server or malformed device row")
+        prefix = fields[3].lower()
+        matches = [uuid for uuid in gpu_uuids if uuid.lower().startswith(prefix)]
+        if not prefix.startswith("gpu-") or len(matches) != 1:
+            raise ValueError(f"MPS device {fields[3]} did not identify a unique leased GPU")
+        records.add((pid, owned[pid], matches[0]))
+    return records
+
+
 def candidate_clients(root, server, *, probe=False):
     """Match active host MPS clients to this candidate and their CUDA device."""
     marker = (f"ACCERL_SHORT_PROBE={root}" if probe else
@@ -144,15 +164,10 @@ def candidate_clients(root, server, *, probe=False):
             continue
     records = set()
     if owned and not probe:
-        # The host's pinned Python supplies NVML even when the queue entry uses /usr/bin/python3.
-        # Unlike generic compute-process queries this reports individual MPS clients, per device.
-        script = ("import json,sys,pynvml as n; n.nvmlInit(); "
-                  "print(json.dumps({u:[p.pid for p in n.nvmlDeviceGetMPSComputeRunningProcesses("
-                  "n.nvmlDeviceGetHandleByUUID(u))] for u in sys.argv[1:]}))")
-        devices = json.loads(subprocess.check_output(
-            [str(sp.VENV / "bin/python"), "-B", "-c", script, *sp.GPU_UUIDS], text=True, timeout=6))
-        for uuid, pids in devices.items():
-            records.update((pid, owned[pid], uuid) for pid in pids if pid in owned)
+        # NVML attributes peer memory mappings to multiple cards. The MPS server
+        # reports the registered context's device in its own ps DEVICE column.
+        snapshot = mps_agent.query(["nvidia-cuda-mps-control"], f"ps -p {server}\n")
+        records = clients_by_device(snapshot, server, owned, sp.GPU_UUIDS)
     return owned, records
 
 

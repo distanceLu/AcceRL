@@ -46,6 +46,42 @@ class SpatialShortTests(unittest.TestCase):
         self.assertTrue(short.role_coverage(samples, actors, rollouts)["complete"])
         self.assertFalse(short.role_coverage({s for s in samples if s[1] != 22}, actors, rollouts)["complete"])
 
+    def test_server_device_table_disambiguates_peer_memory_mappings(self):
+        header = "PID       ID        SERVER         DEVICE                    NAMESPACE      COMMAND"
+        rows = [
+            "1171995 2079 351921 GPU-8c9bc264-7f09-989e 4026531836 ray::InferenceActor",
+            "1171976 2085 351921 GPU-c43d6671-0979-b38d 4026531836 ray::InferenceActor",
+            "1171951 2082 351921 GPU-c43d6671-0979-b38d 4026531836 ray::TrainerActor.run_training_epoch",
+            "1171956 2083 351921 GPU-07ae0bbc-8923-bd0c 4026531836 ray::TrainerActor.run_training_epoch",
+            "1171983 2081 351921 GPU-fe0edfe4-b193-1af7 4026531836 ray::InferenceActor",
+            "1171953 2080 351921 GPU-fe0edfe4-b193-1af7 4026531836 ray::TrainerActor.run_training_epoch",
+            "1171954 2084 351921 GPU-8c9bc264-7f09-989e 4026531836 ray::TrainerActor.run_training_epoch",
+            "1172008 2086 351921 GPU-07ae0bbc-8923-bd0c 4026531836 ray::InferenceActor",
+        ]
+        owned = {int(row.split()[0]): pid for pid, row in enumerate(rows, 10)}
+        actors, rollout = {12, 13, 15, 16}, {10, 11, 14, 17}
+        table = "\n".join([header, *rows, rows[0].replace("2079", "2099")])
+        records = short.clients_by_device(table, 351921, owned, short.sp.GPU_UUIDS)
+        self.assertEqual(len(records), 8)  # Multiple contexts on one assigned device.
+        self.assertTrue(short.role_coverage(records, actors, rollout)["complete"])
+        extra = (1171954, owned[1171954], short.sp.GPU_UUIDS[0])
+        self.assertFalse(short.role_coverage(records | {extra}, actors, rollout)["complete"])
+        foreign = rows[6].replace("GPU-8c9bc264-7f09-989e", "GPU-c43d6671-0979-b38d")
+        multi = short.clients_by_device(table + "\n" + foreign, 351921, owned, short.sp.GPU_UUIDS)
+        self.assertIn(extra, multi)  # Genuine enrollment on two devices must remain visible.
+        self.assertFalse(short.role_coverage(multi, actors, rollout)["complete"])
+
+    def test_rejects_ambiguous_device_prefix_and_unexpected_server(self):
+        line = "109 2084 351921 GPU-aabbccdd 4026531836 ray::AnActor"
+        owned = {109: 2}
+        with self.assertRaisesRegex(ValueError, "ambiguous|unique"):
+            short.clients_by_device(line, 351921, owned, ["GPU-aabbccdd-1", "GPU-aabbccdd-2"])
+        with self.assertRaisesRegex(ValueError, "server"):
+            short.clients_by_device(line, 351922, owned, ["GPU-aabbccdd-1"])
+        with self.assertRaisesRegex(ValueError, "unique|outside"):
+            short.clients_by_device(line, 351921, owned, ["GPU-bbccddee-1"])
+        self.assertFalse(short.clients_by_device(line, 351921, {}, short.sp.GPU_UUIDS))
+
     def test_off_keeps_private_shm_and_pid_for_every_candidate(self):
         def sandbox(*args, **kwargs):
             return ["bwrap", "--unshare-pid", "--unshare-net", "--tmpfs", "/dev/shm"]
