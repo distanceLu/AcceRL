@@ -109,8 +109,10 @@ def build_report(root, receipt):
         report['learner'] = dict(**totals, policy_lag_histogram=dict(lags))
         selected = {'Train/Learning_Rate/Policy','Loss/Policy','Loss/Value','Metrics/KL_Divergence','Metrics/Entropy'}
         training_metrics = defaultdict(list)
+        # The driver emits each update's metrics after its publication ACK.
         for raw, in db.execute("SELECT details_json FROM events WHERE run_id=? AND workload IS NULL "
-                               "AND kind='metric' AND ts_ns>? AND ts_ns<=?", (run_id,start,end)):
+                               "AND kind='metric' AND json_extract(details_json, '$.step') BETWEEN ? AND ? "
+                               "ORDER BY json_extract(details_json, '$.step'), ts_ns", (run_id, first + 1, last)):
             row = json.loads(raw)
             if row.get('tag') in selected:
                 training_metrics[row['tag']].append(row['value'])

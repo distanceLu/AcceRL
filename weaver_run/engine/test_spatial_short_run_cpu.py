@@ -20,6 +20,18 @@ class ShortRunTest(unittest.TestCase):
             for step in range(32):
                 t=(500+step*40)*clock
                 db.execute("insert into events values(?,null,?,?,?,?)",('mine','weight_publication_committed',str(step),t,json.dumps({'kind':'policy','ack_completed_ns':t})))
+            # Training metrics are emitted after the policy publication ACK.
+            # Insert the metrics out of step order to exercise ordered endpoints.
+            for step in reversed(range(8, 28)):
+                details = {'tag': 'Loss/Policy', 'step': step, 'value': step * 0.5}
+                ts = (500 + step * 40 + 1) * clock
+                db.execute("insert into events values(?,null,'metric',null,?,?)",
+                           ('mine', ts, json.dumps(details)))
+            for when, count in ((820, 50), (821, 4), (1540, 3), (1541, 100)):
+                details = {'unique_valid_actions': count, 'consumed_valid_actions': count * 2,
+                           'valid_action_tokens': count * 14, 'policy_lag_histogram': {'0': 1}}
+                db.execute("insert into events values(?,null,'spatial_training_consumed',null,?,?)",
+                           ('mine', when * clock, json.dumps(details)))
             gpus=[{'physical_gpu':i,'power_watts':300+i,'gpu_busy_percent':92,'memory_controller_busy_percent':13,'memory_used_bytes':700} for i in range(4,8)]
             db.execute("insert into system_samples values(?,?,?)",('mine',1000*clock,json.dumps({'gpus':gpus})))
             db.commit();db.close()
@@ -39,6 +51,10 @@ class ShortRunTest(unittest.TestCase):
             self.assertTrue(report['steady_window']['complete'])
             self.assertEqual(report['steady_window']['first_policy_step_exclusive'],8)
             self.assertEqual(report['steady_window']['last_policy_step_inclusive'],26)
+            self.assertEqual(report['training_metrics']['Loss/Policy'],
+                             dict(count=18, first=4.5, last=13.0, minimum=4.5, maximum=13.0))
+            self.assertEqual(report['learner']['unique_valid_actions'], 7)
+            self.assertEqual(report['learner']['consumed_valid_actions'], 14)
             self.assertEqual(report['final']['policy_step'],31)
             self.assertEqual(report['gpu']['4']['mean_power_w'],304)
             self.assertNotEqual(report['initial']['sha256'],report['final']['sha256'])
