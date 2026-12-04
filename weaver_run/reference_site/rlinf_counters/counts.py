@@ -1,0 +1,139 @@
+"""Action accounting for the pinned public Spatial comparison."""
+import json
+import os
+import time
+from functools import wraps
+from pathlib import Path
+
+
+def valid_actions_before_reset(prefix_mask, done, alive, auto_reset):
+    counts = prefix_mask.sum(axis=1) * alive
+    if not auto_reset:
+        alive[done] = False
+    return counts
+
+
+def summarize_receipts(events):
+    sim = valid = consumed = updates = 0
+    unique = {}
+    for event in events:
+        if event["event"] == "env":
+            sim += event["simulator_actions"]
+            valid += event["valid_actions"]
+        elif event["event"] == "trained":
+            updates += 1
+            for key, count in event["chunks"]:
+                if unique.setdefault(key, count) != count:
+                    raise ValueError(f"Inconsistent action count for chunk {key}")
+                consumed += count
+    return dict(simulator_actions=sim, generated_valid_actions=valid,
+                rank_updates=updates, consumed_valid_actions_with_reuse=consumed,
+                unique_consumed_valid_actions=sum(unique.values()),
+                unique_consumed_nonpadding_chunks=sum(n > 0 for n in unique.values()))
+
+
+def emit(event, **fields):
+    path = Path(os.environ["ACCERL_ROLLOUT_COUNTER_DIR"])
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / f"worker-{os.getpid()}.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps(dict(event=event, time_ns=time.time_ns(), **fields),
+                             separators=(",", ":")) + "\n")
+
+
+TRACE = "accerl_chunk_and_action_count"
+_next_row = 0
+
+
+def observe_environment(env_class):
+    import numpy as np
+    import torch
+    reset, chunk_step = env_class.reset, env_class.chunk_step
+
+    @wraps(reset)
+    def on_reset(env, env_idx=None, *args, **kwargs):
+        result = reset(env, env_idx, *args, **kwargs)
+        if not env.is_eval:
+            if not hasattr(env, "_accerl_alive"):
+                env._accerl_alive = np.zeros(env.num_envs, dtype=bool)
+            env._accerl_alive[slice(None) if env_idx is None else env_idx] = True
+        return result
+
+    @wraps(chunk_step)
+    def on_chunk(env, *args, **kwargs):
+        global _next_row
+        result = chunk_step(env, *args, **kwargs)
+        if env.is_eval:
+            return result
+        _, _, terminals, truncations, infos = result
+        mask = infos[-1]["valid_action_mask"].numpy()
+        done = (terminals | truncations).any(dim=1).numpy()
+        counts = valid_actions_before_reset(mask, done, env._accerl_alive, env.auto_reset)
+        ids = np.arange(_next_row, _next_row + len(counts), dtype=np.int64)
+        _next_row += len(counts)
+        ids += os.getpid() << 32
+        infos[-1][TRACE] = torch.from_numpy(np.stack([ids, counts], axis=-1))
+        emit("env", simulator_actions=int(mask.size), valid_actions=int(counts.sum()))
+        return result
+
+    env_class.reset = on_reset
+    env_class.chunk_step = on_chunk
+
+
+def observe_export(env_worker):
+    select_infos = env_worker._select_trajectory_infos
+
+    @wraps(select_infos)
+    def export(worker, infos, env):
+        selected = select_infos(worker, infos, env)
+        if infos is not None and TRACE in infos:
+            return {**(selected or {}), TRACE: infos[TRACE]}
+        return selected
+
+    env_worker._select_trajectory_infos = export
+
+
+def observe_batch(actor_class):
+    process = actor_class._process_received_rollout_batch
+
+    @wraps(process)
+    def record_batch(worker, rollout_batch, spec):
+        # Drop our diagnostics before the native learner transforms its inputs.
+        fields = dict(rollout_batch.get("trajectory_infos", {}))
+        trace = fields.pop(TRACE)
+        rollout_batch = dict(rollout_batch)
+        if fields:
+            rollout_batch["trajectory_infos"] = fields
+        else:
+            rollout_batch.pop("trajectory_infos")
+        batch, metrics = process(worker, rollout_batch, spec)
+        worker._accerl_batch = trace.reshape(-1, 2).tolist()
+        return batch, metrics
+
+    actor_class._process_received_rollout_batch = record_batch
+
+
+def observe_training(actor_class):
+    run = actor_class.run_training
+
+    @wraps(run)
+    def trained(worker, *args, **kwargs):
+        result = run(worker, *args, **kwargs)
+        emit("trained", rank=worker._rank, version=int(worker.version),
+             chunks=worker._accerl_batch)
+        return result
+
+    actor_class.run_training = trained
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    def events():
+        for file in args.directory.glob("worker-*.jsonl"):
+            with file.open(encoding="utf-8") as source:
+                for line in source:
+                    if line.endswith("\n"):
+                        yield json.loads(line)
+    print(json.dumps(summarize_receipts(events()), indent=2))
