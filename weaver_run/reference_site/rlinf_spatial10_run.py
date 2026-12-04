@@ -973,6 +973,16 @@ def main():
             base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
 
             steps_to_eval = reference_checkpoints(sched) if args.mode in MODES else [step_num]
+            counts_by_step = {}
+            if args.mode in MODES:
+                from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints
+
+                cutoffs = [(step, exact_checkpoint(root / PUBLIC_CONFIG_NAME, step).stat().st_mtime_ns)
+                           for step in steps_to_eval]
+                actual_counts = counts_at_checkpoints(root / "rollout_counters", cutoffs)
+                if len(actual_counts) != len(steps_to_eval):
+                    raise ValueError("Missing executed-action counts for a frozen RLinf checkpoint")
+                counts_by_step = dict(zip(steps_to_eval, actual_counts))
             milestones = []
             for step in steps_to_eval:
                 intermediate = step != step_num
@@ -990,6 +1000,7 @@ def main():
                     tag = f"frozen_step_{step}_rlinf" if intermediate else "frozen_final_rlinf"
                     summary = json.loads((root / f"{tag}_summary.json").read_bytes())
                     milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"],
+                                       "actual_action_counts": counts_by_step[step],
                                        "checkpoint_seconds_since_train_start": checkpoint.stat().st_mtime - train_started,
                                        "evaluation_seconds": timings[phase_name], "by_mode": summary["by_mode"]})
                     base_run.write_result(root / "frozen_milestones.json", {"checkpoints": milestones})

@@ -2,6 +2,8 @@
 import os
 
 if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
+    os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+    os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
     import sys
     from importlib.machinery import PathFinder
 
@@ -13,10 +15,11 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
         "rlinf.workers.actor.async_ppo_fsdp_worker": (
             "AsyncPPOEmbodiedFSDPActor", ("observe_training",)),
     }
+    policy_module = "rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model"
 
     class CounterImports:
         def find_spec(self, fullname, path, target=None):
-            if fullname not in targets:
+            if fullname not in targets and fullname != policy_module:
                 return None
             spec = PathFinder.find_spec(fullname, path, target)
             if spec is None:
@@ -24,6 +27,10 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
             load = spec.loader.exec_module
             def install(module):
                 load(module)
+                if fullname == policy_module:
+                    from policy_images import adapt_policy
+                    adapt_policy(module.OpenVLAOFTForRLActionPrediction)
+                    return
                 import counts
                 name, observers = targets[fullname]
                 for observer in observers:

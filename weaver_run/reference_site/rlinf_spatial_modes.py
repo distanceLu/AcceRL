@@ -11,6 +11,8 @@ def reference_arm(mode):
         "name": mode,
         "entry": "train_embodied_agent.py" if sync else "train_async.py",
         "loss_type": "actor_critic" if sync else "decoupled_actor_critic",
+        "training_preprocessing": "weaver_resize_jpeg_crop_0.9",
+        "frozen_preprocessing": "weaver",
         "auto_reset": mode == "async224carry",
         "total_num_envs": 16,
         "max_steps_per_rollout_epoch": 224,
