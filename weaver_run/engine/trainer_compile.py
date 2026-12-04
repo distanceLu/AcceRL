@@ -175,7 +175,11 @@ def compile_policy_trainer(base_model, *, enabled=None, backend="inductor", mode
     if feature_enabled("ACCERL_MF_MLP_RECOMPUTE"):
         inner = _unwrap_vla(base_model)
         decoder = getattr(getattr(inner, "language_model", None), "model", None)
-        receipt["recomputed_mlp_layer_indices"] = install_mlp_recompute(getattr(decoder, "layers", ()))
+        layers = getattr(decoder, "layers", ())
+        indices = install_mlp_recompute(layers)
+        receipt["recomputed_mlp_layer_indices"] = indices
+        receipt["recompute_eval_mode_mlp_indices"] = [i for i in indices if not layers[i].mlp.training]
+        receipt["mlp_recompute_trigger"] = "selected_autograd"
     else:
         receipt["recomputed_mlp_layer_indices"] = []
     if not active:

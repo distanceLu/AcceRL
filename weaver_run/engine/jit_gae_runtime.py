@@ -261,7 +261,8 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         config.policy_sampling == 'imagined_trajectories', fast])
     _same_state(torch.cat((torch.stack((ema.mean, ema.variance)), recipe_state)))
     counters = dict(context_only_states=0, prepass_selected_and_context_states=0,
-                    no_grad_forward_calls=0, selected_grad_states=0, selected_grad_forward_calls=0)
+                    no_grad_forward_calls=0, selected_grad_states=0, selected_grad_forward_calls=0,
+                    selected_autograd_enabled_calls=0)
     separate = config.jit_gae_mode == 'trainer_separate'
     need_prepass = separate or config.advantage_norm == 'optimizer_window' or not ema.updates
     targets = _checked(lambda: _precompute(owner,segments,bundles,device,counters,config.jit_context_micro),
@@ -321,6 +322,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                         prefetch.stage(0, _inputs(owner, [observations[i] for i in indices], cpu=True),
                                        lookahead=False)
                     inputs = prefetch.take(number)
+                counters["selected_autograd_enabled_calls"] += int(torch.is_grad_enabled())
                 start=time.monotonic();logits,value = owner.model.forward(inputs)
                 owner._jit_times['selected_forward_host_call_wall_s']+=time.monotonic()-start
                 value = value.float().reshape(-1)

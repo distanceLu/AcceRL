@@ -15,7 +15,9 @@ def _checkpoint_forward(mlp):
 
     @wraps(original)
     def forward(*args, **kwargs):
-        if not mlp.training or not torch.is_grad_enabled():
+        # The frozen pretrained backbone retains eval/dropout semantics while its
+        # LoRA adapters train. Only the selected forward builds an autograd graph.
+        if not torch.is_grad_enabled():
             return original(*args, **kwargs)
         return checkpoint(original, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
 

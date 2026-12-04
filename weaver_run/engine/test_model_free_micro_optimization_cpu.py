@@ -35,6 +35,46 @@ class DecoderLayer(torch.nn.Module):
 
 
 class MicroOptimizationTests(unittest.TestCase):
+    def test_eval_backbone_recomputes_only_the_gradient_bearing_selection(self):
+        from model_free_micro_optimization import install_mlp_recompute
+
+        class CountMLP(AdapterMLP):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, x):
+                self.calls += 1
+                return super().forward(x)
+
+        model = DecoderLayer()
+        model.mlp = CountMLP()
+        model.eval()  # get_vla preserves eval semantics even while LoRA learns.
+        control = copy.deepcopy(model)
+        source = torch.randn(24, 4)
+        def collect(layer):
+            x = source.clone().requires_grad_()
+            saved = []
+            def pack(tensor):
+                saved.append(tensor.numel() * tensor.element_size())
+                return tensor
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                out = layer(x)
+            out.square().mean().backward()
+            return sum(saved), [out.detach(), x.grad] + [p.grad for p in layer.parameters() if p.requires_grad]
+
+        install_mlp_recompute([model])
+        control_bytes, expected = collect(control)
+        opt_bytes, actual = collect(model)
+        self.assertEqual((control.mlp.calls, model.mlp.calls), (1, 2))
+        self.assertLess(opt_bytes, control_bytes)
+        self.assertFalse(model.mlp.training)
+        for a, b in zip(expected, actual):
+            torch.testing.assert_close(a, b)
+        with torch.no_grad():
+            model(source)
+        self.assertEqual(model.mlp.calls, 3)
+
     def test_decoder_mlp_recompute_preserves_lora_input_gradients_parameters_and_rng(self):
         from model_free_micro_optimization import install_mlp_recompute
         from torch._dynamo import is_dynamo_supported
@@ -64,6 +104,24 @@ class MicroOptimizationTests(unittest.TestCase):
                     self.assertIsNone(model.mlp.base.weight.grad)
                 for a, b in zip(*runs):
                     torch.testing.assert_close(a, b)
+
+    def test_compiled_eval_backbone_tags_only_the_selected_autograd_graph(self):
+        from torch._dynamo import is_dynamo_supported
+        from model_free_micro_optimization import install_mlp_recompute
+        if not is_dynamo_supported():
+            self.skipTest("TorchDynamo does not support this runtime")
+        model = DecoderLayer().eval()
+        install_mlp_recompute([model])
+        graphs = []
+        def capture(gm, inputs):
+            graphs.append(any("tag_activation_checkpoint" in str(node.target) for node in gm.graph.nodes))
+            return gm.forward
+        run = torch.compile(model, backend=capture, fullgraph=True)
+        x = torch.randn(4, 4, requires_grad=True)
+        run(x).sum().backward()
+        with torch.no_grad():
+            run(x)
+        self.assertEqual(graphs, [True, False])
 
     def test_double_flag_has_no_effect_without_master_opt(self):
         from model_free_micro_optimization import feature_enabled

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -105,7 +106,10 @@ def backward_replay(call, mlp, hidden, seed):
     for i, h in enumerate(hidden):
         x = h.to("cuda:0").detach().requires_grad_()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = call(x)
+            with retained_forward_activations(mlp) if i == 0 else nullcontext() as saved:
+                y = call(x)
+            if i == 0:
+                saved_bytes = sum(saved.values())
             # A fixed scalar objective probes the complete MLP Jacobian on real hidden states.
             loss = y.float().square().mean()
         loss.backward()
@@ -123,7 +127,7 @@ def backward_replay(call, mlp, hidden, seed):
     if not names or not any(torch.count_nonzero(tensors[k]) for k in names):
         raise ValueError("Missing nonzero LoRA gradient")
     mlp.zero_grad(set_to_none=True)
-    return tensors, dict(cpu_unchanged=torch.equal(cpu_rng, torch.get_rng_state()),
+    return tensors, saved_bytes, dict(cpu_unchanged=torch.equal(cpu_rng, torch.get_rng_state()),
                          cuda_unchanged=torch.equal(cuda_rng, torch.cuda.get_rng_state(0)),
                          grad_slots_restored=all(p.grad is None for p in mlp.parameters()))
 
@@ -156,6 +160,46 @@ def confirm_fp8_dx(mlp, hidden):
     return calls
 
 
+@contextmanager
+def retained_forward_activations(mlp):
+    import torch
+    permanent = {p.untyped_storage().data_ptr() for p in mlp.parameters()}
+    for m in mlp.modules():
+        for field in ("_w_bf16", "_w_t_fp8", "_w_t_scale", "_w_fp8", "_w_scale"):
+            tensor = getattr(m, field, None)
+            if isinstance(tensor, torch.Tensor):
+                permanent.add(tensor.untyped_storage().data_ptr())
+    saved = {}
+    def pack(t):
+        storage = t.untyped_storage()
+        if storage.data_ptr() not in permanent:
+            saved[storage.data_ptr()] = storage.nbytes()
+        return t
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t:t):
+        yield saved
+
+
+def measure_eager_recompute(mlp, hidden):
+    """Observe an inner projection running again during backward, plus saved activation storage."""
+    import torch
+    if mlp.training or not torch.is_grad_enabled():
+        raise ValueError("Expected the trainer's eval-mode backbone with selected autograd enabled")
+    calls = []
+    hook = mlp.gate_proj.register_forward_pre_hook(lambda *_: calls.append(phase))
+    try:
+        x = hidden.to("cuda:0").detach().requires_grad_()
+        phase = "forward"
+        with retained_forward_activations(mlp) as saved, torch.autocast("cuda", dtype=torch.bfloat16):
+            y = mlp(x)
+        phase = "backward"
+        torch.autograd.grad(y.float().square().mean(), x)
+        torch.cuda.synchronize()
+    finally:
+        hook.remove()
+    return dict(gate_projection_calls=calls, saved_nonparameter_storage_bytes=sum(saved.values()),
+                mlp_training=mlp.training, grad_enabled=torch.is_grad_enabled())
+
+
 def execute(plan, samples, payload, evidence):
     import torch
     from fp8_base_linear import FrozenFP8Linear
@@ -171,6 +215,9 @@ def execute(plan, samples, payload, evidence):
     layers = _unwrap_vla(model).language_model.model.layers
     layer = layers[plan["layer_index"]]
     mlp = layer.mlp
+    # The generic archived-checkpoint loader calls model.train(). Restore the
+    # current trainer's frozen VLA eval mode, retaining all LoRA autograd flags.
+    _unwrap_vla(model).eval()
     frozen = {k:v for k,v in mlp.named_modules() if isinstance(v, FrozenFP8Linear)}
     projections = {part for k in frozen for part in k.split(".") if part in {"gate_proj","up_proj","down_proj"}}
     if projections != {"gate_proj","up_proj","down_proj"} or len(frozen) != 3:
@@ -191,13 +238,15 @@ def execute(plan, samples, payload, evidence):
         raise ValueError("Expected fresh frozen-policy gradient slots")
     cpu_before, cuda_before = torch.get_rng_state(), torch.cuda.get_rng_state(0)
     with torch.random.fork_rng(devices=[0]):
+        before_recompute = measure_eager_recompute(mlp, base_h[0])
         baseline = torch.compile(mlp, backend="inductor", dynamic=False, fullgraph=True)
-        base, rng = backward_replay(baseline, mlp, base_h, plan["seed"])
-        repeat, rng2 = backward_replay(baseline, mlp, base_h, plan["seed"])
-        staged, rng3 = backward_replay(baseline, mlp, pinned_h, plan["seed"])
+        base, base_bytes, rng = backward_replay(baseline, mlp, base_h, plan["seed"])
+        repeat, repeat_bytes, rng2 = backward_replay(baseline, mlp, base_h, plan["seed"])
+        staged, staged_bytes, rng3 = backward_replay(baseline, mlp, pinned_h, plan["seed"])
         install_mlp_recompute([layer])
+        after_recompute = measure_eager_recompute(mlp, base_h[0])
         checked = torch.compile(mlp, backend="inductor", dynamic=False, fullgraph=True)
-        optimized, rng4 = backward_replay(checked, mlp, pinned_h, plan["seed"])
+        optimized, optimized_bytes, rng4 = backward_replay(checked, mlp, pinned_h, plan["seed"])
     all_rng = dict(base=rng, base_repeat=rng2, prefetched=rng3, recomputed=rng4)
     all_rng["restored_after_comparison"] = dict(cpu=torch.equal(cpu_before,torch.get_rng_state()),
                                                 cuda=torch.equal(cuda_before,torch.cuda.get_rng_state(0)))
@@ -206,7 +255,11 @@ def execute(plan, samples, payload, evidence):
         if cand.keys() != base.keys():
             raise ValueError("Gradient inventory mismatch")
         comparisons[name] = {k:compare(v,cand[k]) for k,v in base.items()}
-    passed = (policy_equal and all(all(r.values()) for r in all_rng.values())
+    recomputed = (before_recompute["gate_projection_calls"] == ["forward"]
+                  and after_recompute["gate_projection_calls"] == ["forward", "backward"]
+                  and after_recompute["saved_nonparameter_storage_bytes"] < before_recompute["saved_nonparameter_storage_bytes"])
+    compiled_storage_reduced = optimized_bytes < base_bytes == repeat_bytes == staged_bytes
+    passed = (recomputed and compiled_storage_reduced and policy_equal and all(all(r.values()) for r in all_rng.values())
               and all(v["within_tolerance"] for arm in comparisons.values() for v in arm.values())
               and all(v["exact"] for name in ("base_repeat","prefetched") for v in comparisons[name].values()))
     return dict(passed=passed, scope="Full eager frozen forward on 4 EGL inputs; fullgraph Inductor and local Jacobian on one real MLP (last 32 tokens). No optimizer step.",
@@ -217,7 +270,11 @@ def execute(plan, samples, payload, evidence):
                 fixed_rng_seed=plan["seed"], device=torch.cuda.get_device_name(0),
                 visible_uuid=os.environ["CUDA_VISIBLE_DEVICES"], peak_vram_MiB=torch.cuda.max_memory_allocated()/2**20,
                 elapsed_seconds=time.monotonic()-t0, full_policy_logits_values_exact=policy_equal, h2d=receipt,
-                cpu_cuda_rng=all_rng, comparisons=comparisons)
+                cpu_cuda_rng=all_rng, eager_recompute_proven=recomputed,
+                eager_before=before_recompute, eager_after=after_recompute,
+                compiled_saved_nonparameter_storage_bytes=dict(base=base_bytes,base_repeat=repeat_bytes,
+                                                               prefetched=staged_bytes,recomputed=optimized_bytes),
+                compiled_storage_reduced=compiled_storage_reduced, comparisons=comparisons)
 
 
 def main():
