@@ -118,4 +118,3 @@ if __name__ == '__main__':
     parser.add_argument('--through', type=int)
     args = parser.parse_args()
     print(json.dumps(analyze(args.database, args.run_id, args.after, args.through), indent=2))
-

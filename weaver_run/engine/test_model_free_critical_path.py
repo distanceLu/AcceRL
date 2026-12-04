@@ -16,4 +16,3 @@ class CriticalPathTest(unittest.TestCase):
         self.assertEqual(what_if([regular, regular, slow])['replace_last_rank_duration_with_own_p50_s'], 3)
         with self.assertRaises(ValueError):
             update_path(2, 0, second, 0, {0: (second, 2*second)}, 2*second, 3*second)
-
