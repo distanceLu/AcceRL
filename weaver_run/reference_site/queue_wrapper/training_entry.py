@@ -1134,6 +1134,7 @@ def run(args):
             cause = (('exact_user_stop_flag' if stop_evidence['kind'] == 'manual'
                       else stop_evidence['kind']) if stop_evidence else
                      'runner_error_state' if runner_failed else
+                     'spatial_comparison_wall_limit' if wall_stop else
                      ('user_authorized_calendar_stop' if calendar else 'user_authorized_measurement_complete') if measurement_due else
                      stop_cause(signal_number=received[0] if received else None))
             if cause and stop_at is None:
