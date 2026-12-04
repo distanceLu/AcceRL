@@ -47,6 +47,33 @@ def summarize_rows(rows, modes):
     return by_mode, per_task
 
 
+def read_stage1c_reference(path, gpu, index, checkpoint):
+    data = json.loads(path.read_bytes())
+    identity = data["identity"]
+    if (not data["complete"] or data["gpu"] != gpu or identity["shard_index"] != index
+            or identity["pretrained_checkpoint"] != str(checkpoint) or identity["num_images_in_input"] != 1
+            or (identity["num_shards"], identity["action_horizon"], identity["reset_steps"]) != (4, 220, 10)
+            or not identity["all_spatial_tasks"] or identity["modes"] != ["greedy", "stochastic"]
+            or data["renderer"]["requested"]["uuid"] != gpu or data["renderer"]["backend"] != "egl"):
+        raise ValueError(f"Unexpected Stage 1C reference identity: {path}")
+    rows = [r for r in data["rows"] if r["task_id"] == 5 and r["mode"] == "greedy"]
+    if len(rows) != len({r["initial_state_id"] for r in rows}) or any(
+            r["reset_env_steps"] != 10 or not r["deterministic"] or r["steps"] > 220 for r in rows):
+        raise ValueError(f"Inconsistent Stage 1C greedy episodes: {path}")
+    return rows
+
+
+def engine_identity(installation):
+    import mujoco
+    libraries = sorted({line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                        if "/libmujoco.so." in line})
+    expected = str((installation / "libmujoco.so.3.3.7").resolve())
+    if (mujoco.mj_versionString() != "3.3.7" or mujoco.__version__ != "3.3.7"
+            or Path(mujoco.__file__).resolve().parent != installation.resolve() or libraries != [expected]):
+        raise RuntimeError(f"Unexpected MuJoCo installation or mapped libraries: {libraries}")
+    return {"version": mujoco.mj_versionString(), "package": mujoco.__file__, "mapped_libraries": libraries}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weaver-root", type=Path, default=Path(__file__).resolve().parents[2])
@@ -63,6 +90,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--modes", nargs="+", choices=["greedy", "stochastic"], default=["greedy", "stochastic"])
     parser.add_argument("--timeout-seconds", type=int, default=7200)
+    parser.add_argument("--stage1c-reference", type=Path)
+    parser.add_argument("--mujoco-337-package", type=Path)
     args = parser.parse_args()
 
     weaver_root = args.weaver_root.resolve()
@@ -79,6 +108,7 @@ def main():
         os.environ.get("CUDA_VISIBLE_DEVICES", ""), args.lease_device_index
     )
     gpu = verify_single_gpu()
+    engine = engine_identity(args.mujoco_337_package) if args.mujoco_337_package else None
 
     import tensorflow as tf
     tf.config.set_visible_devices([], "GPU")
@@ -102,12 +132,22 @@ def main():
     all_cases = make_plan(
         descriptors,
         benchmark="libero_spatial",
-        modes=args.modes,
+        modes=["greedy", "stochastic"] if args.stage1c_reference else args.modes,
         all_spatial_tasks=args.all_spatial_tasks,
     )["cases"]
     cases = shard_cases(all_cases, args.shard_index, args.num_shards)
 
     ckpt_dir = args.pretrained_checkpoint.resolve()
+    reference_by_id = {}
+    if args.stage1c_reference:
+        if (not engine or not args.all_spatial_tasks or args.num_shards != 4 or args.modes != ["greedy"]
+                or args.num_images_in_input != 1):
+            raise ValueError("Task 5 replay requires the Stage 1C single-camera four-shard greedy protocol")
+        old = read_stage1c_reference(args.stage1c_reference, gpu, args.shard_index, ckpt_dir)
+        cases = [case for case in cases if case["task_id"] == 5 and case["mode"] == "greedy"]
+        if cases != [{key:row[key] for key in case} for case,row in zip(cases,old)] or len(cases) != len(old):
+            raise ValueError("Generated cases differ from the ordered historical seeds or IDs")
+        reference_by_id = {row["pair_id"]:row for row in old}
     if not ckpt_dir.is_dir():
         raise FileNotFoundError(f"Pretrained checkpoint missing: {ckpt_dir}")
     identity = dict(
@@ -122,6 +162,11 @@ def main():
         action_horizon=220,
         reset_steps=10,
     )
+    if args.stage1c_reference:
+        identity.update(engine=engine, stage1c_shard=str(args.stage1c_reference),
+                        stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),
+                        task_id=5, center_crop=True, use_proprio=False, checkpoint2=None,
+                        inference_batch_size=1)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = dict(identity=identity, gpu=gpu, complete=False, rows=[])
     if args.output.exists():
@@ -170,6 +215,9 @@ def main():
                 envs[tid] = env
             env = envs[tid]
             obs, reset_info = reset_with_initial_state(env, case["initial_state_id"], case["env_seed"])
+            if reference_by_id and (reset_info["initial_state_hash"] != reference_by_id[case["pair_id"]]["initial_state_hash"]
+                                    or reset_info["reset_env_steps"] != 10):
+                raise ValueError(f"Initial state differs from Stage 1C: {case['pair_id']}")
             torch.manual_seed(case["action_seed"])
             torch.cuda.manual_seed_all(case["action_seed"])
             steps = chunks = 0

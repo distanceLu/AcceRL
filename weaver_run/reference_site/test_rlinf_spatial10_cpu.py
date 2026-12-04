@@ -84,6 +84,25 @@ class FakeCli:
 
 
 class RlinfSpatial10CpuTests(unittest.TestCase):
+    def test_task5_replay_reads_only_greedy_cases_from_original_gpu(self):
+        gpu = "GPU-test-4"
+        identity = dict(shard_index=0, num_shards=4, pretrained_checkpoint="/test/actor", num_images_in_input=1,
+                        action_horizon=220, reset_steps=10, all_spatial_tasks=True, modes=["greedy", "stochastic"])
+        expected = dict(task_id=5, mode="greedy", deterministic=True, initial_state_id=41,
+                        reset_env_steps=10, steps=220)
+        record = dict(identity=identity, gpu=gpu, renderer={"requested":{"uuid":gpu},"backend":"egl"},
+                      complete=True, rows=[dict(expected, task_id=4), expected, dict(expected, mode="stochastic")])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "previous.json"
+            path.write_text(json.dumps(record))
+            self.assertEqual(weaver_p0.read_stage1c_reference(path, gpu, 0, Path("/test/actor").as_posix()), [expected])
+            with self.assertRaises(ValueError):
+                weaver_p0.read_stage1c_reference(path, "GPU-other", 0, "/test/actor")
+            record["rows"].append(expected)
+            path.write_text(json.dumps(record))
+            with self.assertRaises(ValueError):
+                weaver_p0.read_stage1c_reference(path, gpu, 0, "/test/actor")
+
     def test_shard_cases_partition_exact_and_disjoint(self):
         cases = [{"id": i} for i in range(1000)]
         shards = [sp_eval.shard_cases(cases, i, 4) for i in range(4)]

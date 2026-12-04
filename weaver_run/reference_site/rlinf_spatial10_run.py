@@ -28,6 +28,8 @@ PUBLIC_MODEL = Path("/mnt/data/lcx1/dong/WEAVER/library/models/Openvla-oft-SFT-l
 PUBLIC_CONFIG_NAME = "spatial10_public_traj1_async_colocated"
 TASK0_CONFIG_NAME = "spatial_task0_async_colocated"
 WEAVER_PYTHON = Path("/mnt/data/lcx3/envs/merged-env/bin/python")
+STAGE1C_ROOT = Path("/mnt/data/lcx1/dong/WEAVER/experiments/261203_sp10_ab_p0_probe")
+MUJOCO_337 = VENV / "lib/python3.11/site-packages/mujoco"
 TB_SPATIAL_DIR = Path("/mnt/data/lcx1/dong/AcceRL-scheduler/runs/Libero/libero_spatial")
 
 SPEED_SWEEP_ARMS = [
@@ -470,12 +472,42 @@ def _run_task0_ab_inside(root):
     base_run.write_result(root / "task0_preprocess_ab_summary.json", paired)
 
 
-def _run_weaver_public_p0_host(root):
+def _task5_reference():
+    from weaver_run.reference_site.weaver_spatial_p0_eval import read_stage1c_reference
+    grouped = {}
+    for index,gpu in enumerate(GPU_UUIDS):
+        path = STAGE1C_ROOT / f"public_p0_weaver_shard{index}.json"
+        rows = read_stage1c_reference(path, gpu, index, PUBLIC_MODEL)
+        if rows:
+            grouped[index] = rows
+    ids = [r["initial_state_id"] for rows in grouped.values() for r in rows]
+    if sorted(ids) != list(range(50)):
+        raise ValueError("Stage 1C does not contain 50 unique Task 5 greedy cases")
+    return grouped
+
+
+def _isolated_engine_path(root):
+    directory = root / "mujoco337-only"
+    directory.mkdir(exist_ok=True)
+    link = directory / "mujoco"
+    if not link.exists():
+        link.symlink_to(MUJOCO_337, target_is_directory=True)
+    if link.resolve(strict=True) != MUJOCO_337.resolve(strict=True):
+        raise ValueError(f"Unexpected engine override in {directory}")
+    return os.pathsep.join(filter(None, (str(directory), os.environ.get("PYTHONPATH"))))
+
+
+def _run_weaver_public_p0_host(root, *, task5=False):
     evaluator = Path(__file__).with_name("weaver_spatial_p0_eval.py")
-    modes = ["greedy", "stochastic"]
+    modes = ["greedy"] if task5 else ["greedy", "stochastic"]
+    reference = _task5_reference() if task5 else {}
+    engine_path = _isolated_engine_path(root) if task5 else None
     for name in ("tmp", "home", "cache/hf", "weaver-libero-config"):
         (root / name).mkdir(parents=True, exist_ok=True)
-    host_libero_cfg = Path("/home/lcx1/.libero/config.yaml")
+    host_libero_cfg = (STAGE1C_ROOT / "weaver-libero-config/config.yaml" if task5
+                       else Path("/home/lcx1/.libero/config.yaml"))
+    if task5 and not host_libero_cfg.is_file():
+        raise FileNotFoundError(host_libero_cfg)
     if host_libero_cfg.is_file():
         shutil.copyfile(host_libero_cfg, root / "weaver-libero-config/config.yaml")
     else:
@@ -517,12 +549,28 @@ def _run_weaver_public_p0_host(root):
             PYTHONNOUSERSITE="1",
             PYTHONDONTWRITEBYTECODE="1",
         )
+        if task5:
+            cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name), "--mujoco-337-package", str(MUJOCO_337)]
+            env["PYTHONPATH"] = engine_path
         subprocess.run(cmd, env=env, check=True)
         return out_path
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        shard_paths = list(pool.map(run_shard, range(4)))
+        shard_paths = list(pool.map(run_shard, reference if task5 else range(4)))
     merged = merge_eval_shards(shard_paths, modes)
+    if task5:
+        originals = {r["pair_id"]:r for cases in reference.values() for r in cases}
+        rows = merged["rows"]
+        if len(rows) != 50 or {r["pair_id"] for r in rows} != set(originals):
+            raise ValueError("Incomplete paired Task 5 replay")
+        paired = [{"initial_state_id":r["initial_state_id"], "pair_id":r["pair_id"], "env_seed":r["env_seed"],
+                   "action_seed":r["action_seed"], "initial_state_hash":r["initial_state_hash"],
+                   "historical_success":originals[r["pair_id"]]["success"], "replay_success":r["success"],
+                   "historical_steps":originals[r["pair_id"]]["steps"], "replay_steps":r["steps"]} for r in rows]
+        base_run.write_result(root / "task5_engine_pairs.json", {"historical_root":str(STAGE1C_ROOT),
+                              "historical_successes":sum(r["historical_success"] for r in paired),
+                              "replay_successes":sum(r["replay_success"] for r in paired),
+                              "episodes":len(paired), "pairs":paired})
     summary_only = {k: v for k, v in merged.items() if k != "rows"}
     base_run.write_result(root / "public_p0_weaver_full.json", merged)
     base_run.write_result(root / "public_p0_weaver_summary.json", summary_only)
@@ -657,7 +705,7 @@ def inner(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("probe-ab-p0", "speed-sweep", "train-1m"), default="train-1m")
+    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "speed-sweep", "train-1m"), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "train-rlinf", "eval-final-rlinf"))
     parser.add_argument("--speed-sweep-dir", type=Path)
@@ -678,6 +726,28 @@ def main():
         return
     if args.check_only:
         with tempfile.TemporaryDirectory(dir=root.parent, prefix=".rlinf-sp10-check-") as scratch:
+            if args.mode == "task5-p0-mj337":
+                groups = _task5_reference()
+                download = json.loads((PUBLIC_MODEL.parent / "spatial_traj1_download.done.json").read_bytes())
+                if not download["ok"] or download["repo_id"] != "Haozhan72/Openvla-oft-SFT-libero-spatial-traj1":
+                    raise ValueError("Missing verified public Spatial traj1 checkout")
+                for filename, record in download["files"].items():
+                    if (PUBLIC_MODEL / filename).stat().st_size != record["bytes"]:
+                        raise ValueError(f"Public checkpoint file size changed: {filename}")
+                env = dict(os.environ, PYTHONPATH=_isolated_engine_path(Path(scratch)),
+                           CUDA_VISIBLE_DEVICES="", MUJOCO_GL="egl", PYOPENGL_PLATFORM="egl")
+                code = ("import json, sys; from pathlib import Path; "
+                        "from weaver_spatial_p0_eval import engine_identity; "
+                        "print(json.dumps(engine_identity(Path(sys.argv[1]))))")
+                engine = json.loads(subprocess.check_output([str(WEAVER_PYTHON), "-B", "-c", code, str(MUJOCO_337)],
+                                    cwd=Path(__file__).parent, env=env, text=True))
+                print(json.dumps({"valid":True, "cuda_initialized":False, "mode":args.mode,
+                                  "rlinf_git_commit":RLINF_COMMIT, "engine":engine,
+                                  "cases_by_shard":{i:len(cases) for i,cases in groups.items()},
+                                  "pretrained_checkpoint":str(PUBLIC_MODEL), "model_repo":download["repo_id"],
+                                  "weight_shas":{n:r["sha256"] for n,r in download["files"].items()
+                                                 if n.endswith(".safetensors")}}))
+                return
             extra = ["--mode", args.mode, "--critic-warmup-steps", str(args.critic_warmup_steps)]
             if args.lr is not None:
                 extra += ["--lr", str(args.lr)]
@@ -706,7 +776,12 @@ def main():
                 "elapsed_seconds_by_phase": timings,
             })
 
-        if args.mode == "probe-ab-p0":
+        if args.mode == "task5-p0-mj337":
+            mark("weaver-task5-p0")
+            t0 = time.monotonic()
+            _run_weaver_public_p0_host(root, task5=True)
+            timings["weaver-task5-p0"] = round(time.monotonic() - t0, 2)
+        elif args.mode == "probe-ab-p0":
             mark("task0-ab")
             t0 = time.monotonic()
             _invoke_inside(root, "task0-ab", model_dir=TASK0_ACTOR / "model", lora_dir=TASK0_ACTOR / "lora", enable_gpu=True)
