@@ -87,6 +87,9 @@ def ray_init_options(bindings, layout=DUAL_LAYOUT, active_kinds=None, inference_
         "runtime_env": {"env_vars": {
             **_mps_runtime_env(),
             **import_path,
+            **{key: os.environ[key] for key in ("ACCERL_MODEL_FREE_OPT", "ACCERL_MF_H2D_PREFETCH",
+                                                 "ACCERL_MF_MLP_RECOMPUTE")
+               if kinds == ("policy",) and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1" and key in os.environ},
             "CUDA_VISIBLE_DEVICES": "",
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         }},

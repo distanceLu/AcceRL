@@ -157,6 +157,10 @@ def run(args):
     short_run = getattr(args, 'spatial_short_run', False)
     if short_run and not comparison:
         raise ValueError('Spatial short runs require the isolated comparison setup')
+    root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
+    mode = getattr(args, 'model_free_opt', None)
+    if root_record.get('model_free_opt') != mode or (mode and not (args.model_free and args.trajectory_jit)):
+        raise ValueError('ModelFree optimization differs from the experiment manifest')
     if comparison:
         sys.path.insert(0, str(args.source))
         from spatial_short_run import HARD_LIMIT_SECONDS
@@ -362,6 +366,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spatial-comparison', action='store_true')
     parser.add_argument('--spatial-short-run', action='store_true')
+    parser.add_argument('--model-free-opt', choices=('throughput', 'memory'))
     parser.add_argument('--skip-final-evaluation',action='store_true')
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--root', '--experiment-root', dest='root', type=Path, required=True)

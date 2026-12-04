@@ -156,6 +156,23 @@ class SpatialTraj1SupportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'libero_spatial policy asset mismatch'):
                         launch.check(work, cmd, env, resources)
 
+    def test_model_free_optimization_mode_reaches_the_training_environment(self):
+        from test_manual_controller_cpu import env as formal_env
+        state = dict(run_id='weaverintegrated_opt', started_ns=1, model_free=True)
+        self.assertNotIn('ACCERL_MODEL_FREE_OPT', formal_env(state=state))
+        for mode, recompute in (('throughput', '0'), ('memory', '1')):
+            env = formal_env(state=dict(state, model_free_opt=mode))
+            self.assertEqual(env['ACCERL_MODEL_FREE_OPT'], '1')
+            self.assertEqual(env['ACCERL_MF_H2D_PREFETCH'], '1')
+            self.assertEqual(env['ACCERL_MF_MLP_RECOMPUTE'], recompute)
+            from training_topology import ray_init_options, SPLIT_LAYOUT
+            with patch.dict(os.environ, env, clear=True):
+                child = ray_init_options([], SPLIT_LAYOUT, ('policy',))['runtime_env']['env_vars']
+                for key in ('ACCERL_MODEL_FREE_OPT', 'ACCERL_MF_H2D_PREFETCH', 'ACCERL_MF_MLP_RECOMPUTE'):
+                    self.assertEqual(child[key], env[key])
+        with self.assertRaises(ValueError):
+            formal_env(state=dict(state, model_free=False, model_free_opt='memory'))
+
     def test_queue_runner_driver_and_warmstart_propagation(self):
         parser = argparse.ArgumentParser()
         launch.add_rollout_arguments(parser)

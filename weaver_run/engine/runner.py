@@ -354,6 +354,12 @@ def formal_environment(state, data, pre):
         env['ACCERL_PIPELINE_CONFIG'] = state['pipeline_config_path']
     if state.get('experiment_root'):
         env['ACCERL_EXPERIMENT_ROOT'] = state['experiment_root']
+    opt = state.get('model_free_opt')
+    if opt is not None:
+        if not state.get('model_free') or opt not in ('throughput', 'memory'):
+            raise ValueError('Invalid ModelFree optimization mode')
+        env.update(ACCERL_MODEL_FREE_OPT='1', ACCERL_MF_H2D_PREFETCH='1',
+                   ACCERL_MF_MLP_RECOMPUTE=str(int(opt == 'memory')))
     if state.get('spatial_comparison'):
         from spatial_action_comparison import ACTION_BUDGET, engine_overlay
         overlay = engine_overlay(Path(state['experiment_root']))
@@ -481,6 +487,8 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     record_path = safe.MASTER / 'experiment.json'
     if record_path.is_file():
         record = json.loads(record_path.read_bytes())
+        if record.get('model_free_opt') is not None:
+            state['model_free_opt'] = record['model_free_opt']
         if record.get('spatial_comparison'):
             state['spatial_comparison'] = True
             if record.get('spatial_short_run'):
