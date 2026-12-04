@@ -121,6 +121,13 @@ def compile_policy_trainer(base_model, *, enabled=None, backend="inductor", mode
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         receipt["tf32_enabled"] = True
+    from model_free_micro_optimization import feature_enabled, install_mlp_recompute
+    if feature_enabled("ACCERL_MF_MLP_RECOMPUTE"):
+        inner = _unwrap_vla(base_model)
+        decoder = getattr(getattr(inner, "language_model", None), "model", None)
+        receipt["recomputed_mlp_layer_indices"] = install_mlp_recompute(getattr(decoder, "layers", ()))
+    else:
+        receipt["recomputed_mlp_layer_indices"] = []
     if not active:
         receipt["reason"] = "disabled"
         return receipt

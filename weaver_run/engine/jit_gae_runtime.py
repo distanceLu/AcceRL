@@ -116,12 +116,13 @@ def _prepass_state(module, device):
             torch.cuda.set_rng_state(gpu_rng, device)
 
 
-def _inputs(owner, observations):
+def _inputs(owner, observations, *, cpu=False):
     # Dependency dictionaries and masks must never enter the model tokenizer.
     clean = [{k:v for k,v in obs.items() if not k.startswith('_jit_') and k != '_fresh_action_mask'}
              for obs in observations]
     started=time.monotonic()
-    result=owner.base_model.prepare_inputs_batch(clean)
+    result = (owner.base_model.prepare_inputs_batch(clean, device="cpu") if cpu
+              else owner.base_model.prepare_inputs_batch(clean))
     owner._jit_times['input_prepare_host_call_wall_s']+=time.monotonic()-started
     return result
 
@@ -181,6 +182,8 @@ def run_jit_policy_update(owner, observations, actions_np, old_logits_np, *, mic
 
 def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_end, trim,
          original_denominators, context_timer, config, paired_micro=None, before_optimizer_step=None):
+    from model_free_micro_optimization import SelectedMicroH2D, feature_enabled
+
     started = time.monotonic()
     device = next(owner.model.parameters()).device
     version = int(owner.global_step)
@@ -242,10 +245,11 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         return (segments, bundles, masks, weights,
                 torch.as_tensor(tokens, device=device), torch.as_tensor(old_logits_np, device=device, dtype=torch.float32),
                 torch.as_tensor(masks, device=device), torch.as_tensor(weights, device=device),
-                torch.tensor(order, device=device, dtype=torch.long))
+                torch.tensor(order, device=device, dtype=torch.long),
+                SelectedMicroH2D(device) if feature_enabled("ACCERL_MF_H2D_PREFETCH") else None)
 
     (segments, bundles, masks, weights, action_device, old_device,
-     mask_device, weight_device, order_device) = _checked(prepare, device)
+     mask_device, weight_device, order_device, prefetch) = _checked(prepare, device)
     if not hasattr(owner, 'advantage_ema'):
         owner.advantage_ema = AdvantageEMA(device, config.advantage_ema_beta, config.advantage_scale_floor)
     ema = owner.advantage_ema
@@ -310,7 +314,13 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                     values = {} if separate else _forward_values(owner,
                         [n for n in bundle.nodes if n.selected is None],segments,config.jit_context_micro,counters,
                         timer=context_timer, bundle=number)
-                inputs = _inputs(owner,[observations[i] for i in indices])
+                if prefetch is None:
+                    inputs = _inputs(owner, [observations[i] for i in indices])
+                else:
+                    if number == 0:
+                        prefetch.stage(0, _inputs(owner, [observations[i] for i in indices], cpu=True),
+                                       lookahead=False)
+                    inputs = prefetch.take(number)
                 start=time.monotonic();logits,value = owner.model.forward(inputs)
                 owner._jit_times['selected_forward_host_call_wall_s']+=time.monotonic()-start
                 value = value.float().reshape(-1)
@@ -331,6 +341,12 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                     vf_coef=owner.vf_coef, ent_coef=owner.ent_coef, kl_coef=owner.kl_coef,
                     clip_mode=owner.clip_mode, clip_eps=owner.clip_eps,
                     actor_enabled=version >= owner.policy_train_start_step, action_tokens_checked=fast)
+                # The order and replay versions were validated at admission. Stage
+                # only the next selected micro of this GAS, before the rank vote
+                # so a collation/copy exception cannot strand peers in backward.
+                if prefetch is not None and number < last_bundle:
+                    next_rows = [observations[i] for i in bundles[number + 1].selected]
+                    prefetch.stage(number + 1, _inputs(owner, next_rows, cpu=True), lookahead=True)
                 return loss,metric,advantage,target
             if deferred_vote:
                 loss = metric = advantage = target = None
@@ -428,6 +444,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         initialization_prepass=bool(need_prepass), fast_jit_boundaries=fast, batched_window_context=batched_context,
         deferred_forward_vote=deferred_vote,
         packed_readback_host_wall_s=packed_readback_s, idle_trim_host_wall_s=idle_trim_s,
+        selected_micro_prefetch=prefetch.receipt if prefetch is not None else None,
         context_forward_batch_limit=micro if batched_context else config.jit_context_micro,
         prepass_and_setup_s=prepass_s,wall_s=elapsed,weights_only_resume='reset_ema',
         timing_scope='host call wall, may enqueue GPU work or include implicit waits; not GPU kernel duration',

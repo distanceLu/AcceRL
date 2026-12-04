@@ -436,8 +436,8 @@ class ActorCritic(nn.Module):
         
         return dist, action_token_ids, normalized_actions
 
-    def prepare_inputs_batch(self, inp, max_len=None):
-        return prepare_inputs_batch(self, inp, max_len)
+    def prepare_inputs_batch(self, inp, max_len=None, *, device=None):
+        return prepare_inputs_batch(self, inp, max_len, device=device)
 
     def get_norm_stats(self):
         return self.vla.norm_stats[self.cfg.unnorm_key]["proprio"]

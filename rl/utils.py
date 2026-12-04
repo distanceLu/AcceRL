@@ -748,7 +748,7 @@ def batch_process_obs(pad_id, inputs_list: List[Dict[str, Any]], device, max_len
     return inputs
 
 
-def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None) -> Dict[str, torch.Tensor]:
+def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None, *, device=None) -> Dict[str, torch.Tensor]:
     """
     对多条样本执行：
         - 归一化 proprio 到 [-1, 1]
@@ -774,7 +774,7 @@ def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None)
 
     # Batchify
     pad_id = int(model.vla.pad_token_id)
-    return batch_process_obs(pad_id, inputs_list, model.device, max_len)
+    return batch_process_obs(pad_id, inputs_list, model.device if device is None else device, max_len)
 
 
 def compute_num_patches(vla, cfg) -> int:
