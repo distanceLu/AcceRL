@@ -1,4 +1,5 @@
 """Exact executed-action milestones for the Spatial-10 comparison."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -58,3 +59,23 @@ def preserve_milestone(snapshot, threshold):
         (stage / "measurement.json").write_text(json.dumps(measurement, indent=2) + chr(10), encoding="utf-8")
         stage.rename(destination)
     return destination
+
+def consumed_sample_counts(store, records, sample_ids):
+    """Count applied actions in committed learner shards, before replay record release."""
+    ages, uses = Counter(), Counter()
+    version = store.versions[0]
+    tokens = consumed = unique = 0
+    for sid in sample_ids:
+        sample = store.samples[sid]
+        segment = store.segments[sample['segment_id']]
+        # LIBERO-Spatial uses eight actions of seven components per model chunk.
+        mask = segment.action_mask[sample['index']].reshape(8, 7)
+        valid = int(mask.any(axis=-1).sum())
+        tokens += int(mask.sum())
+        consumed += valid
+        if sample['uses'] == 1:
+            unique += valid
+        ages[version - records[sid]['generation_policy_version']] += 1
+        uses[sample['uses']] += 1
+    return dict(policy_version=version, policy_lag_histogram=dict(ages), successful_use_histogram=dict(uses),
+                consumed_valid_actions=consumed, unique_valid_actions=unique, valid_action_tokens=tokens)

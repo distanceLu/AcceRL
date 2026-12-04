@@ -919,19 +919,9 @@ class ReplayBufferActor:
             validated = {}
         self.fresh_store.commit(token, sample_ids)
         if os.environ.get('ACCERL_POLICY_ACTION_BUDGET'):
-            from collections import Counter
-            ages, uses = Counter(), Counter()
-            valid_tokens = 0
-            version = self.fresh_store.versions[0]
-            for sid in sample_ids:
-                sample = self.fresh_store.samples[sid]
-                segment = self.fresh_store.segments[sample['segment_id']]
-                ages[version - records[sid]['generation_policy_version']] += 1
-                uses[sample['uses']] += 1
-                valid_tokens += int(segment.action_mask[sample['index']].sum())
+            from spatial_action_comparison import consumed_sample_counts
             self.telemetry.event('spatial_training_consumed', actual_batch=len(sample_ids),
-                details=dict(policy_version=version, policy_lag_histogram=dict(ages),
-                             successful_use_histogram=dict(uses), valid_action_tokens=valid_tokens))
+                                 details=consumed_sample_counts(self.fresh_store, records, sample_ids))
         for sample_id in sample_ids:
             record = records.pop(sample_id)
             if validated:

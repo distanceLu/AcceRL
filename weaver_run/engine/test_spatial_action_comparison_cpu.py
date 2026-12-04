@@ -39,3 +39,20 @@ class ComparisonTests(unittest.TestCase):
             replacement.replace(folder / "latest_weights.pt")
             self.assertEqual((path / "latest_weights.pt").read_bytes(), b"first")
             self.assertEqual(json.loads((path / "measurement.json").read_text())["known_action_steps"], 250037)
+
+    def test_consumption_counts_distinct_actions_on_first_use_only(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from spatial_action_comparison import consumed_sample_counts
+        masks = np.zeros((2, 8, 7), dtype=bool)
+        masks[0, :2, :] = True
+        masks[1, 0, 3] = True
+        store = SimpleNamespace(versions=(8,), segments={"episode": SimpleNamespace(action_mask=masks)},
+            samples={"a": {"segment_id": "episode", "index": 0, "uses": 1},
+                     "b": {"segment_id": "episode", "index": 1, "uses": 3}})
+        records = {"a": {"generation_policy_version": 5}, "b": {"generation_policy_version": 7}}
+        counts = consumed_sample_counts(store, records, ("a", "b"))
+        self.assertEqual((counts["consumed_valid_actions"], counts["unique_valid_actions"],
+                          counts["valid_action_tokens"]), (3, 2, 15))
+        self.assertEqual(counts["policy_lag_histogram"], {3: 1, 1: 1})
+        self.assertEqual(counts["successful_use_histogram"], {1: 1, 3: 1})
