@@ -508,7 +508,7 @@ def main():
     if sys.argv[1:2] == ['rlinf-spatial10']:
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'speed-sweep', 'train-1m'), required=True)
+        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'speed-sweep', 'train-1m'), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)

@@ -472,17 +472,19 @@ def _run_task0_ab_inside(root):
     base_run.write_result(root / "task0_preprocess_ab_summary.json", paired)
 
 
-def _task5_reference():
+def _stage1c_reference(*, all_cases=False):
     from weaver_run.reference_site.weaver_spatial_p0_eval import read_stage1c_reference
     grouped = {}
     for index,gpu in enumerate(GPU_UUIDS):
         path = STAGE1C_ROOT / f"public_p0_weaver_shard{index}.json"
-        rows = read_stage1c_reference(path, gpu, index, PUBLIC_MODEL)
+        rows = read_stage1c_reference(path, gpu, index, PUBLIC_MODEL, all_cases=all_cases)
         if rows:
             grouped[index] = rows
-    ids = [r["initial_state_id"] for rows in grouped.values() for r in rows]
-    if sorted(ids) != list(range(50)):
-        raise ValueError("Stage 1C does not contain 50 unique Task 5 greedy cases")
+    ids = [(r["task_id"], r["initial_state_id"], r["mode"]) for rows in grouped.values() for r in rows]
+    tasks = range(10) if all_cases else [5]
+    modes = ["greedy", "stochastic"] if all_cases else ["greedy"]
+    if sorted(ids) != sorted((t, s, m) for t in tasks for s in range(50) for m in modes):
+        raise ValueError("Stage 1C does not contain the requested unique cases")
     return grouped
 
 
@@ -497,16 +499,16 @@ def _isolated_engine_path(root):
     return os.pathsep.join(filter(None, (str(directory), os.environ.get("PYTHONPATH"))))
 
 
-def _run_weaver_public_p0_host(root, *, task5=False):
+def _run_weaver_public_p0_host(root, *, task5=False, suite337=False):
     evaluator = Path(__file__).with_name("weaver_spatial_p0_eval.py")
     modes = ["greedy"] if task5 else ["greedy", "stochastic"]
-    reference = _task5_reference() if task5 else {}
-    engine_path = _isolated_engine_path(root) if task5 else None
+    reference = _stage1c_reference(all_cases=suite337) if task5 or suite337 else {}
+    engine_path = _isolated_engine_path(root) if reference else None
     for name in ("tmp", "home", "cache/hf", "weaver-libero-config"):
         (root / name).mkdir(parents=True, exist_ok=True)
-    host_libero_cfg = (STAGE1C_ROOT / "weaver-libero-config/config.yaml" if task5
+    host_libero_cfg = (STAGE1C_ROOT / "weaver-libero-config/config.yaml" if reference
                        else Path("/home/lcx1/.libero/config.yaml"))
-    if task5 and not host_libero_cfg.is_file():
+    if reference and not host_libero_cfg.is_file():
         raise FileNotFoundError(host_libero_cfg)
     if host_libero_cfg.is_file():
         shutil.copyfile(host_libero_cfg, root / "weaver-libero-config/config.yaml")
@@ -549,14 +551,14 @@ def _run_weaver_public_p0_host(root, *, task5=False):
             PYTHONNOUSERSITE="1",
             PYTHONDONTWRITEBYTECODE="1",
         )
-        if task5:
+        if reference:
             cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name), "--mujoco-337-package", str(MUJOCO_337)]
             env["PYTHONPATH"] = engine_path
         subprocess.run(cmd, env=env, check=True)
         return out_path
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        shard_paths = list(pool.map(run_shard, reference if task5 else range(4)))
+        shard_paths = list(pool.map(run_shard, reference or range(4)))
     merged = merge_eval_shards(shard_paths, modes)
     if task5:
         originals = {r["pair_id"]:r for cases in reference.values() for r in cases}
@@ -705,7 +707,7 @@ def inner(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "speed-sweep", "train-1m"), default="train-1m")
+    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "speed-sweep", "train-1m"), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "train-rlinf", "eval-final-rlinf"))
     parser.add_argument("--speed-sweep-dir", type=Path)
@@ -726,8 +728,8 @@ def main():
         return
     if args.check_only:
         with tempfile.TemporaryDirectory(dir=root.parent, prefix=".rlinf-sp10-check-") as scratch:
-            if args.mode == "task5-p0-mj337":
-                groups = _task5_reference()
+            if args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
+                groups = _stage1c_reference(all_cases=args.mode == "suite-p0-mj337")
                 download = json.loads((PUBLIC_MODEL.parent / "spatial_traj1_download.done.json").read_bytes())
                 if not download["ok"] or download["repo_id"] != "Haozhan72/Openvla-oft-SFT-libero-spatial-traj1":
                     raise ValueError("Missing verified public Spatial traj1 checkout")
@@ -776,11 +778,12 @@ def main():
                 "elapsed_seconds_by_phase": timings,
             })
 
-        if args.mode == "task5-p0-mj337":
-            mark("weaver-task5-p0")
+        if args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
+            phase = "weaver-task5-p0" if args.mode == "task5-p0-mj337" else "weaver-suite-p0"
+            mark(phase)
             t0 = time.monotonic()
-            _run_weaver_public_p0_host(root, task5=True)
-            timings["weaver-task5-p0"] = round(time.monotonic() - t0, 2)
+            _run_weaver_public_p0_host(root, task5=args.mode == "task5-p0-mj337", suite337=args.mode == "suite-p0-mj337")
+            timings[phase] = round(time.monotonic() - t0, 2)
         elif args.mode == "probe-ab-p0":
             mark("task0-ab")
             t0 = time.monotonic()

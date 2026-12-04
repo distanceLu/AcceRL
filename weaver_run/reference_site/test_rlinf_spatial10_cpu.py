@@ -91,11 +91,13 @@ class RlinfSpatial10CpuTests(unittest.TestCase):
         expected = dict(task_id=5, mode="greedy", deterministic=True, initial_state_id=41,
                         reset_env_steps=10, steps=220)
         record = dict(identity=identity, gpu=gpu, renderer={"requested":{"uuid":gpu},"backend":"egl"},
-                      complete=True, rows=[dict(expected, task_id=4), expected, dict(expected, mode="stochastic")])
+                      complete=True, rows=[dict(expected, task_id=4), expected,
+                                           dict(expected, mode="stochastic", deterministic=False)])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "previous.json"
             path.write_text(json.dumps(record))
             self.assertEqual(weaver_p0.read_stage1c_reference(path, gpu, 0, Path("/test/actor").as_posix()), [expected])
+            self.assertEqual(weaver_p0.read_stage1c_reference(path, gpu, 0, "/test/actor", all_cases=True), record["rows"])
             with self.assertRaises(ValueError):
                 weaver_p0.read_stage1c_reference(path, "GPU-other", 0, "/test/actor")
             record["rows"].append(expected)

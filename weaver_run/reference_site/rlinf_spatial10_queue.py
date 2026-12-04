@@ -8,6 +8,7 @@ PROFILE = "rlinf_spatial10"
 TIMEOUT_BY_MODE = {
     "probe-ab-p0": 3 * 60 * 60,
     "task5-p0-mj337": 60 * 60,
+    "suite-p0-mj337": 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
 }

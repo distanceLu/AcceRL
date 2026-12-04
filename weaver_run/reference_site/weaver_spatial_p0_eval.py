@@ -47,7 +47,7 @@ def summarize_rows(rows, modes):
     return by_mode, per_task
 
 
-def read_stage1c_reference(path, gpu, index, checkpoint):
+def read_stage1c_reference(path, gpu, index, checkpoint, *, all_cases=False):
     data = json.loads(path.read_bytes())
     identity = data["identity"]
     if (not data["complete"] or data["gpu"] != gpu or identity["shard_index"] != index
@@ -56,10 +56,11 @@ def read_stage1c_reference(path, gpu, index, checkpoint):
             or not identity["all_spatial_tasks"] or identity["modes"] != ["greedy", "stochastic"]
             or data["renderer"]["requested"]["uuid"] != gpu or data["renderer"]["backend"] != "egl"):
         raise ValueError(f"Unexpected Stage 1C reference identity: {path}")
-    rows = [r for r in data["rows"] if r["task_id"] == 5 and r["mode"] == "greedy"]
-    if len(rows) != len({r["initial_state_id"] for r in rows}) or any(
-            r["reset_env_steps"] != 10 or not r["deterministic"] or r["steps"] > 220 for r in rows):
-        raise ValueError(f"Inconsistent Stage 1C greedy episodes: {path}")
+    rows = data["rows"] if all_cases else [r for r in data["rows"] if r["task_id"] == 5 and r["mode"] == "greedy"]
+    if len(rows) != len({(r["task_id"], r["initial_state_id"], r["mode"]) for r in rows}) or any(
+            r["reset_env_steps"] != 10 or r["deterministic"] != (r["mode"] == "greedy")
+            or r["steps"] > 220 for r in rows):
+        raise ValueError(f"Inconsistent Stage 1C episodes: {path}")
     return rows
 
 
@@ -140,11 +141,14 @@ def main():
     ckpt_dir = args.pretrained_checkpoint.resolve()
     reference_by_id = {}
     if args.stage1c_reference:
-        if (not engine or not args.all_spatial_tasks or args.num_shards != 4 or args.modes != ["greedy"]
+        if (not engine or not args.all_spatial_tasks or args.num_shards != 4
+                or args.modes not in (["greedy"], ["greedy", "stochastic"])
                 or args.num_images_in_input != 1):
-            raise ValueError("Task 5 replay requires the Stage 1C single-camera four-shard greedy protocol")
-        old = read_stage1c_reference(args.stage1c_reference, gpu, args.shard_index, ckpt_dir)
-        cases = [case for case in cases if case["task_id"] == 5 and case["mode"] == "greedy"]
+            raise ValueError("Stage 1C replay requires its single-camera four-shard protocol")
+        all_modes = args.modes == ["greedy", "stochastic"]
+        old = read_stage1c_reference(args.stage1c_reference, gpu, args.shard_index, ckpt_dir, all_cases=all_modes)
+        if not all_modes:
+            cases = [case for case in cases if case["task_id"] == 5 and case["mode"] == "greedy"]
         if cases != [{key:row[key] for key in case} for case,row in zip(cases,old)] or len(cases) != len(old):
             raise ValueError("Generated cases differ from the ordered historical seeds or IDs")
         reference_by_id = {row["pair_id"]:row for row in old}
@@ -165,7 +169,7 @@ def main():
     if args.stage1c_reference:
         identity.update(engine=engine, stage1c_shard=str(args.stage1c_reference),
                         stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),
-                        task_id=5, center_crop=True, use_proprio=False, checkpoint2=None,
+                        task_id=5 if args.modes == ["greedy"] else None, center_crop=True, use_proprio=False, checkpoint2=None,
                         inference_batch_size=1)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = dict(identity=identity, gpu=gpu, complete=False, rows=[])
