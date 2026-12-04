@@ -28,6 +28,27 @@ class SpatialQueueTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cli.ready(allow_waiting=True)
 
+    def test_startup_probe_preserves_recipe_and_bounds_the_real_queue_job(self):
+        from spatial_startup_probe import RECIPE
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/"mps.json").write_bytes(b"{}")
+            with (patch.object(cli,"PARENT",root),
+                  patch.dict(cli.PROFILES,{"restore":{"mps_receipt":cli.digest(b"{}")}}),
+                  patch.object(cli,"revision",return_value="e"*40)):
+                def spec(probe):
+                    return cli.make_spec("restore","test",root,root,checkout=repo,
+                                         spatial_startup_probe=probe,**RECIPE)
+                regular, startup = spec(False), spec(True)
+                self.assertEqual(startup["job"]["timeout_seconds"],660)
+                self.assertEqual(startup["wall_limit_seconds"],660)
+                self.assertFalse(startup["job"]["manual"])
+                self.assertNotIn("steady_seconds", startup)
+                self.assertEqual(regular["job"]["timeout_seconds"],1680)
+                self.assertEqual(startup["job"]["argv"], regular["job"]["argv"] + ["--spatial-startup-probe"])
+                self.assertEqual(startup["pipeline"], regular["pipeline"])
+
     def test_existing_published_comparison_checkout_is_never_repinned(self):
         sha = '0'*40
         with tempfile.TemporaryDirectory() as folder, patch.object(cli, 'HOME', Path(folder)), patch.object(cli, 'revision') as verify, patch.object(cli, 'pin_worktree') as pin:

@@ -155,6 +155,9 @@ def run(args):
             raise ValueError('Existing evaluation output cannot be reused: ' + relative)
     comparison = getattr(args, 'spatial_comparison', False)
     short_run = getattr(args, 'spatial_short_run', False)
+    startup = getattr(args,'spatial_startup_probe',False)
+    if startup and not short_run:
+        raise ValueError('Startup probe requires the short-run wrapper')
     if short_run and not comparison:
         raise ValueError('Spatial short runs require the isolated comparison setup')
     root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
@@ -163,13 +166,15 @@ def run(args):
         raise ValueError('ModelFree optimization differs from the experiment manifest')
     if comparison:
         sys.path.insert(0, str(args.source))
-        from spatial_short_run import HARD_LIMIT_SECONDS
-        comparison_limit = HARD_LIMIT_SECONDS if short_run else 86400
+        from spatial_startup_probe import comparison_limit as wall_limit, validate_recipe
+        comparison_limit = wall_limit(short_run, startup)
         budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=comparison_limit)
         record = training.read_json(args.root / 'experiment.json')
         if (not record.get('spatial_comparison') or record.get('spatial_short_run', False) != short_run
-                or record.get('wall_limit_seconds') != comparison_limit):
+                or record.get('spatial_startup_probe',False) != startup or record.get('wall_limit_seconds') != comparison_limit):
             raise ValueError('Missing pinned Spatial comparison experiment')
+        if startup:
+            validate_recipe(record)
         sys.path.insert(0, str(args.source))
         from spatial_action_comparison import engine_overlay
         import tempfile
@@ -210,6 +215,20 @@ def run(args):
         training.atomic_json(receipt_path, receipt)
         return 1
 
+    if startup:
+        from spatial_startup_probe import build_startup_report
+        output = args.root/'spatial_startup_probe.json'
+        try:
+            startup_report = build_startup_report(args.root, receipt, record)
+        except (ValueError, OSError, KeyError) as exc:
+            receipt.update(state='failed', reason='startup_probe_evidence', startup_probe_error=str(exc))
+            training.atomic_json(receipt_path, receipt)
+            return 1
+        training.atomic_json(output, startup_report)
+        receipt.update(state='succeeded', ordered_phases=['training','final_checkpoint_cpu_audit','startup_probe'],
+                       startup_probe_report=str(output), evaluation={'skipped':True,'reason':'startup_diagnostic'})
+        training.atomic_json(receipt_path, receipt)
+        return 0
     if short_run:
         from spatial_short_run import build_report
         report = build_report(args.root, receipt)
@@ -366,6 +385,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spatial-comparison', action='store_true')
     parser.add_argument('--spatial-short-run', action='store_true')
+    parser.add_argument('--spatial-startup-probe', action='store_true')
     parser.add_argument('--model-free-opt', choices=('throughput', 'memory'))
     parser.add_argument('--skip-final-evaluation',action='store_true')
     parser.add_argument('--source', type=Path, required=True)
