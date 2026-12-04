@@ -111,7 +111,12 @@ def main():
     if all_spatial_tasks=='1':
         assert benchmark.get_benchmark_dict()[benchmark_name]().n_tasks == len(task_ids)
         horizons = json.loads(Path(os.environ['ACCERL_PIPELINE_CONFIG']).read_bytes())['real_training_action_horizons_by_task']
-        assert horizons == list(spec['all_tasks_training_horizons'])
+        if os.environ.get('ACCERL_POLICY_ACTION_BUDGET'):
+            from spatial_action_comparison import mapped_engine
+            mapped_engine()
+            assert benchmark_name == 'libero_spatial' and horizons == [220] * 10
+        else:
+            assert horizons == list(spec['all_tasks_training_horizons'])
     for task_id in task_ids:
         env=LiberoEnvWrapper(benchmark_name=benchmark_name,task_id=task_id,image_size=224,render_mode="rgb_array")
         try:

@@ -594,6 +594,10 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
             env["LIBERO_CONFIG_PATH"]=str(location)
     if not env.get("LIBERO_CONFIG_PATH") and not (Path.home()/".libero/config.yaml").is_file():
         raise ValueError("Set WEAVER_LIBERO_ROOT to your complete LIBERO checkout, or LIBERO_CONFIG_PATH to your existing config directory")
+    if spatial_comparison:
+        from spatial_action_comparison import ACTION_BUDGET, engine_overlay
+        pythonpath.insert(0, str(engine_overlay(work)))
+        env['ACCERL_POLICY_ACTION_BUDGET'] = str(ACTION_BUDGET)
     env.update(PYTHONPATH=os.pathsep.join(pythonpath),PYTHONDONTWRITEBYTECODE="1",HF_HUB_OFFLINE="1",
                ACCERL_RUN_ID=run_id,ACCERL_ALLOCATED_GPU_IDS=values["ids"],ACCERL_RUN_STARTED_NS=str(time.time_ns()),
                ACCERL_EXPERIMENT_ROOT=str(work),ACCERL_DATA_DIR=str(work),ACCERL_FINAL_CHECKPOINT=values["checkpoints"],
