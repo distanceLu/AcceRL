@@ -1,0 +1,333 @@
+"""Short, training-only benchmarks of the pinned native RLinf Spatial runners."""
+import argparse
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from weaver_run.reference_site import rlinf_spatial10_run as sp
+from weaver_run.reference_site.dispatcher import agent as mps_agent
+from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints, events_from_directory
+
+WARMUP = 10
+SLOTS = 16 * 224
+MPS_AUTH = mps_agent.ROOT / "source_v4_postreboot/mps_authorization.json"
+
+
+def make_spec(mode, micro, pipeline, mps, steps):
+    arm = sp.reference_arm(mode)
+    if micro not in (16, 28, 56) or pipeline not in (1, 2) or mps not in ("off", "on"):
+        raise ValueError("Unsupported microbatch, pipeline or MPS setting")
+    if steps < WARMUP + 3:
+        raise ValueError("Three actor updates after the ten critic warmup updates are required")
+    arm["micro_batch_size"] = micro
+    overrides = sp.arm_hydra_overrides(arm, max_steps=steps, save_interval=-1,
+                                       critic_warmup_steps=WARMUP, lr=2e-5)
+    overrides.append(f"rollout.pipeline_stage_num={pipeline}")
+    if mode.startswith("async"):
+        overrides.append(f"+algorithm.rollout_store_size_per_rank={pipeline}")
+    return dict(mode=mode, entry=arm["entry"], micro=micro, pipeline=pipeline, mps=mps,
+                steps=steps, warmup_steps=WARMUP, slots_per_update=SLOTS, overrides=overrides)
+
+
+def cpu_admit(spec):
+    import torch
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
+    from rlinf.envs.layout import EnvLayout
+
+    common = sp.cpu_admission(spec["mode"], lr=2e-5)
+    with initialize_config_dir(version_base="1.1", config_dir=str(sp.CONFIG)):
+        cfg = compose(config_name=sp.PUBLIC_CONFIG_NAME, overrides=spec["overrides"])
+        OmegaConf.resolve(cfg)
+    stage = int(cfg.rollout.pipeline_stage_num)
+    geometry = RolloutGeometry(EnvLayout(cfg.env.train, 4, "env.train"), stage,
+                               int(cfg.actor.model.num_action_chunks), 4)
+    envs_per_stage = int(cfg.env.train.total_num_envs) // (4 * stage)
+    rows_per_shard = geometry.chunk_count(0) * envs_per_stage // geometry.shards_per_source(0)
+    shards = geometry.shards_per_actor()
+    rows = rows_per_shard * shards
+    if (rows != cfg.actor.global_batch_size // 4 or rows % cfg.actor.micro_batch_size or
+            (spec["mode"].startswith("async") and cfg.algorithm.rollout_store_size_per_rank != shards) or
+            cfg.runner.max_steps != spec["steps"] or cfg.runner.val_check_interval != -1 or
+            cfg.runner.save_interval != -1 or torch.cuda.is_initialized()):
+        raise ValueError("Unexpected training geometry or disabled-checkpoint schedule")
+    return dict(ok=True, valid=True, spec=spec, rows_per_rank=rows, rows_per_shard=rows_per_shard,
+                shards_per_actor=shards, cuda_initialized=False, rlinf_git_commit=common["rlinf_git_commit"])
+
+
+def steady_counts(directory, steps):
+    events = list(events_from_directory(directory))
+    cuts = []
+    for update in (WARMUP, steps):
+        rows = [e for e in events if e["event"] == "trained" and e["rank_update"] == update]
+        if sorted(e["rank"] for e in rows) != list(range(4)):
+            raise ValueError(f"Missing four-rank completion of update {update}")
+        cuts.append((update, max(e["time_ns"] for e in rows)))
+    seconds = (cuts[1][1] - cuts[0][1]) / 1e9
+    if seconds <= 0:
+        raise ValueError("Non-monotonic learner update timestamps")
+    start, end = counts_at_checkpoints(directory, cuts)
+    delta = {k: end[k] - v for k, v in start.items()}
+    if delta["generated_valid_actions"] <= 0 or delta["unique_consumed_valid_actions"] <= 0:
+        raise ValueError("No new useful environment or training data after warmup")
+    return dict(steady_window_seconds=seconds, steady_step_seconds=seconds / (steps - WARMUP),
+                steady_nominal_env_steps_per_sec=SLOTS * (steps-WARMUP) / seconds,
+                steady_generated_valid_actions_per_sec=delta["generated_valid_actions"] / seconds,
+                steady_unique_consumed_valid_actions_per_sec=delta["unique_consumed_valid_actions"] / seconds,
+                counts_start=start, counts_end=end, steady_counts=delta, update_markers_ns=cuts,
+                trained_versions_by_update={str(i): sorted({e["version"] for e in events
+                    if e["event"] == "trained" and e["rank_update"] == i}) for i in range(WARMUP, steps + 1)})
+
+
+def tb_metrics(root, spec):
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    ea = EventAccumulator(str(root / "tensorboard"), size_guidance={"scalars": 0})
+    ea.Reload()
+    offset = 1 if spec["mode"] == "sync224full" else 0
+    tags = ea.Tags().get("scalars", [])
+    output = {}
+    for tag in tags:
+        if tag not in ("time/step", "time/actor_training", "time/rollout/serve_step",
+                       "time/sync_weights", "time/update_rollout_weights", "time/generate_rollouts",
+                       "train/actor/grad_norm", "env/success_once", "env/episode_len") and not (
+                "data_staleness" in tag or "discarded_unused_trajs" in tag):
+            continue
+        values = [float(e.value) for e in ea.Scalars(tag) if WARMUP < e.step + offset <= spec["steps"]]
+        if values:
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError(f"Nonfinite benchmark metric: {tag}")
+            output[tag] = {"mean": statistics.mean(values), "count": len(values)}
+    expected = spec["steps"] - WARMUP
+    for tag in ("time/step", "train/actor/grad_norm"):
+        if output.get(tag, {}).get("count") != expected:
+            raise ValueError(f"Missing {tag} during expected actor updates")
+    return output
+
+
+def role_coverage(records, actors, rollouts):
+    devices = {}
+    for idx, uuid in enumerate(sp.GPU_UUIDS, 4):
+        devices[str(idx)] = {
+            label: sorted({host for host, ns, device in records if device == uuid and ns in workers})
+            for label, workers in (("actor", actors), ("rollout", rollouts))}
+    complete = all(len(v["actor"]) == len(v["rollout"]) == 1 and v["actor"] != v["rollout"]
+                   for v in devices.values())
+    return {"complete": complete and len({p for v in devices.values() for ps in v.values() for p in ps}) == 8,
+            "by_gpu_host_pids": devices}
+
+
+def candidate_clients(root, server, *, probe=False):
+    """Match active host MPS clients to this candidate and their CUDA device."""
+    marker = (f"ACCERL_SHORT_PROBE={root}" if probe else
+              f"ACCERL_ROLLOUT_COUNTER_DIR={root / 'rollout_counters'}").encode()
+    live = mps_agent.query(["nvidia-cuda-mps-control"], f"get_client_list {server}\n")
+    owned = {}
+    for pid in map(int, live.split()):
+        proc = Path("/proc") / str(pid)
+        try:
+            if marker not in (proc / "environ").read_bytes().split(b"\0"):
+                continue
+            nspid = next(line.split()[-1] for line in (proc / "status").read_text().splitlines()
+                         if line.startswith("NSpid:"))
+            owned[pid] = int(nspid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    records = set()
+    if owned and not probe:
+        # The host's pinned Python supplies NVML even when the queue entry uses /usr/bin/python3.
+        # Unlike generic compute-process queries this reports individual MPS clients, per device.
+        script = ("import json,sys,pynvml as n; n.nvmlInit(); "
+                  "print(json.dumps({u:[p.pid for p in n.nvmlDeviceGetMPSComputeRunningProcesses("
+                  "n.nvmlDeviceGetHandleByUUID(u))] for u in sys.argv[1:]}))")
+        devices = json.loads(subprocess.check_output(
+            [str(sp.VENV / "bin/python"), "-B", "-c", script, *sp.GPU_UUIDS], text=True, timeout=6))
+        for uuid, pids in devices.items():
+            records.update((pid, owned[pid], uuid) for pid in pids if pid in owned)
+    return owned, records
+
+
+def sandbox(root, *, gpu, ipc="private"):
+    argv = sp.base_run.namespace_argv(root, enable_gpu=gpu)
+    env = sp.environment_for(root, gpu)
+    if ipc != "private":
+        if ipc == "shared-shm":
+            index = argv.index("--tmpfs")
+            if argv[index+1] != "/dev/shm":
+                raise ValueError("Unexpected shared-memory mount layout")
+            argv[index:index+2] = ["--bind", "/dev/shm", "/dev/shm"]
+        elif ipc == "pipe-only":
+            argv += ["--dir", str(Path(mps_agent.PIPE).parent), "--bind", mps_agent.PIPE, mps_agent.PIPE]
+        else:
+            raise ValueError(ipc)
+        env.update(CUDA_MPS_PIPE_DIRECTORY=mps_agent.PIPE, CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="100")
+    return argv, env
+
+
+def prepare(root):
+    for name in ("tmp", "home", "cache", "libero-config"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(sp.BASE / "libero-config/config.yaml", root / "libero-config/config.yaml")
+
+
+def probe_ipc(root, server):
+    """Choose the least shared mount that actually serves this CUDA context."""
+    code = ("import torch,time; x=torch.ones(1,device='cuda:0'); torch.cuda.synchronize(); "
+            "print('MPS context probe ready',flush=True); time.sleep(4)")
+    for ipc in ("pipe-only", "shared-shm"):
+        ns, env = sandbox(root, gpu=True, ipc=ipc)
+        env["ACCERL_SHORT_PROBE"] = str(root)
+        with subprocess.Popen([*ns, str(sp.VENV / "bin/python"), "-Bu", "-c", code], env=env) as child:
+            deadline = time.monotonic() + 18
+            try:
+                while child.poll() is None and time.monotonic() < deadline:
+                    owned, _ = candidate_clients(root, server, probe=True)
+                    if owned:
+                        return ipc
+                    time.sleep(.3)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+    raise RuntimeError("GPU 4 context did not attach to the authorized MPS server in either mount configuration")
+
+
+def worker_pids(directory):
+    rollouts = set()
+    for path in directory.glob("policy_images_*.json"):
+        raw = path.read_text()
+        if not raw.rstrip().endswith("}"):
+            continue  # The first observation may still be writing this receipt.
+        data = json.loads(raw)
+        if data.get("transform") != "weaver_resize_jpeg_crop_0.9" or data.get("tensorflow_device") != "CPU":
+            raise ValueError(f"Image receipt mismatch: {path.name}")
+        rollouts.add(int(data["pid"]))
+    actors = set()
+    for path in directory.glob("worker-*.jsonl"):
+        with path.open() as file:
+            first = file.readline()
+        if first.endswith("\n") and json.loads(first)["event"] == "trained":
+            actors.add(int(path.stem.split("-")[-1]))
+    return actors, rollouts
+
+
+def train(root, spec):
+    if os.getenv("CUDA_VISIBLE_DEVICES", "").split(",") != list(sp.GPU_UUIDS):
+        raise ValueError("Training must run inside the four-card queue lease")
+    if any((root / p).exists() for p in ("short_plan.json", "rollout_counters", "tensorboard", "short_result.json")):
+        raise FileExistsError(f"Candidate output already used: {root}")
+    prepare(root)
+    sp.base_run.write_result(root / "short_plan.json", spec)
+    result = dict(spec, ok=False)
+    telemetry = sp.GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
+    try:
+        auth = mps_agent.mps_authorization(MPS_AUTH)
+        server = auth["server"]["pid"]
+        if (float(mps_agent.query(["nvidia-cuda-mps-control"], f"get_active_thread_percentage {server}\n")) != 100
+                or float(mps_agent.query(["nvidia-cuda-mps-control"], "get_default_active_thread_percentage\n")) != 100):
+            raise ValueError("Authorized MPS server cap changed")
+        ipc = probe_ipc(root, server) if spec["mps"] == "on" else "private"
+        ns, env = sandbox(root, gpu=True, ipc=ipc)
+        command = [*ns, str(sp.VENV / "bin/python"), "-Bu", str(Path(sp.__file__).resolve()),
+                   "--output", str(root), "--inside", "train-rlinf", "--mode", spec["mode"]]
+        for override in spec["overrides"]:
+            command.extend(["--hydra-override", override])
+        telemetry.start()
+        records, seen = set(), set()
+        directory = root / "rollout_counters"
+        mps_missed = 0
+        simultaneous = None
+        with subprocess.Popen(command, env=env) as child:
+            try:
+                while child.poll() is None:
+                    owned, devices = candidate_clients(root, server)
+                    seen.update(owned)
+                    records.update(devices)
+                    if seen and spec["mps"] == "off":
+                        raise RuntimeError("Off candidate attached an unexpected MPS client")
+                    if spec["mps"] == "on":
+                        actors, rollouts = worker_pids(directory)
+                        current = role_coverage(devices, actors, rollouts)
+                        if current["complete"] and simultaneous is None:
+                            simultaneous = dict(time_ns=time.time_ns(), **current)
+                        result["mps_observation"] = dict(ipc=ipc, server=server,
+                                                           observed_client_pids=sorted(seen), **current)
+                        if len(actors) == 4 and len(rollouts) == 4 and not current["complete"]:
+                            mps_missed += 1
+                            if mps_missed >= 3 and simultaneous is None:
+                                raise RuntimeError("MPS attachment incomplete after training began")
+                        else:
+                            mps_missed = 0
+                    time.sleep(2)
+                if child.returncode:
+                    raise subprocess.CalledProcessError(child.returncode, command)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+        actors, rollouts = worker_pids(directory)
+        coverage = role_coverage(records, actors, rollouts)
+        result["mps_observation"] = dict(ipc=ipc, server=server, observed_client_pids=sorted(seen),
+                                         simultaneous=simultaneous, **coverage)
+        if len(actors) != 4 or len(rollouts) != 4:
+            raise ValueError(f"Expected four training and four policy-image workers, found {actors}, {rollouts}")
+        if spec["mps"] == "on" and not (coverage["complete"] and simultaneous):
+            raise ValueError("MPS did not confirm an actor and rollout worker on each leased GPU")
+        if mps_agent.mps_authorization(MPS_AUTH) != auth:
+            raise ValueError("MPS identity changed during candidate")
+        result.update(steady_counts(directory, spec["steps"]))
+        # Read training metrics with the pinned RLinf tensorboard installation.
+        cmd = [str(sp.VENV / "bin/python"), "-B", str(Path(__file__).resolve()),
+               *spec_args(root, spec), "--inside", "metrics"]
+        result["tb_metrics"] = json.loads(subprocess.check_output(cmd, env=sp.environment_for(root, False), text=True))
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        result["gpu_telemetry"] = telemetry.stop()
+        sp.base_run.write_result(root / "short_result.json", result)
+
+
+def spec_args(root, spec):
+    return ["--output", str(root), "--mode", spec["mode"], "--micro", str(spec["micro"]),
+            "--pipeline", str(spec["pipeline"]), "--mps", spec["mps"], "--steps", str(spec["steps"])]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--mode", required=True, choices=sp.MODES)
+    parser.add_argument("--micro", type=int, choices=(16, 28, 56), required=True)
+    parser.add_argument("--pipeline", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--mps", choices=("off", "on"), default="off")
+    parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--inside", choices=("check", "metrics"))
+    args = parser.parse_args()
+    root = args.output.resolve()
+    spec = make_spec(args.mode, args.micro, args.pipeline, args.mps, args.steps)
+    if args.inside == "check":
+        print(json.dumps(cpu_admit(spec)))
+    elif args.inside == "metrics":
+        print(json.dumps(tb_metrics(root, spec)))
+    elif args.check_only:
+        with tempfile.TemporaryDirectory(prefix="rlinf-short-check-", dir=sp.BASE) as scratch:
+            temp = Path(scratch)
+            prepare(temp)
+            ns, env = sandbox(temp, gpu=False)
+            subprocess.run([*ns, str(sp.VENV / "bin/python"), "-Bu", str(Path(__file__).resolve()),
+                            *spec_args(temp, spec), "--inside", "check"], env=env, check=True)
+    else:
+        train(root, spec)
+
+
+if __name__ == "__main__":
+    main()
