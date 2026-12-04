@@ -220,6 +220,15 @@ class SpatialTraj1SupportTests(unittest.TestCase):
             with patch.object(site, 'PARENT', root), patch.object(site, 'revision', return_value='e' * 40), \
                     patch.object(site, 'PROFILES', {'restore': {'mps_receipt': site.digest(b'{}')}}):
                 record = site.make_spec('restore', 'sp10-traj1', root, root, checkout=WEAVER_RUN.parent, **options)
+                self.assertNotIn('model_free_opt', record)
+                for mode in ('throughput', 'memory'):
+                    opt_dir = root / mode
+                    opt_dir.mkdir()
+                    opt_record = site.make_spec('restore', 'sp10-' + mode, opt_dir, opt_dir,
+                                                checkout=WEAVER_RUN.parent, model_free_opt=mode, **options)
+                    self.assertEqual(opt_record['model_free_opt'], mode)
+                    argv = opt_record['job']['argv']
+                    self.assertEqual(argv[argv.index('--model-free-opt') + 1], mode)
                 legacy_options = dict(options)
                 legacy_options.pop('pretrained_policy')
                 legacy_dir = root / 'legacy'
