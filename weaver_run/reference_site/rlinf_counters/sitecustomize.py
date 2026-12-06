@@ -17,9 +17,16 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
     }
     policy_module = "rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model"
 
+    matched_mode = os.environ.get("ACCERL_MATCH_MODE")
+    driver_module = None
+    if matched_mode:
+        driver_module = ("rlinf.runners.async_ppo_embodied_runner" if matched_mode.startswith("async")
+                         else "rlinf.runners.embodied_runner")
+    rollout_module = "rlinf.workers.rollout.hf.huggingface_worker" if "ACCERL_TRAINING_SEED" in os.environ else None
+
     class CounterImports:
         def find_spec(self, fullname, path, target=None):
-            if fullname not in targets and fullname not in (policy_module, "tensorflow"):
+            if fullname not in targets and fullname not in (policy_module, "tensorflow", driver_module, rollout_module):
                 return None
             spec = PathFinder.find_spec(fullname, path, target)
             if spec is None:
@@ -30,6 +37,15 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                 if fullname == "tensorflow":
                     # Prevent another import in the worker from claiming PyTorch's GPU first.
                     module.config.set_visible_devices([], "GPU")
+                    return
+                if fullname == driver_module:
+                    from matched import install_runner
+                    install_runner(module, matched_mode, int(os.environ["ACCERL_MATCH_ACTION_TARGET"]),
+                                   os.environ["ACCERL_ROLLOUT_COUNTER_DIR"])
+                    return
+                if fullname == rollout_module:
+                    from matched import seed_rollout_worker
+                    seed_rollout_worker(module.MultiStepRolloutWorker)
                     return
                 if fullname == policy_module:
                     from policy_images import adapt_policy

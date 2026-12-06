@@ -601,6 +601,10 @@ def main():
         parser.add_argument('--staleness-threshold', type=int)
         parser.add_argument('--target-env-steps', type=int, default=1_000_000)
         parser.add_argument('--save-interval', type=int)
+        parser.add_argument('--native-recipe', choices=('reference', 'tuned'), default='reference')
+        parser.add_argument('--training-seed', type=int)
+        parser.add_argument('--match-generated-actions', action='store_true',
+                            help='Save and evaluate weights at each quarter of the generated-action target')
         opts = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
@@ -620,7 +624,8 @@ def main():
                 critic_warmup_steps=opts.critic_warmup_steps,
                 staleness_threshold=opts.staleness_threshold,
                 target_env_steps=opts.target_env_steps,
-                save_interval=opts.save_interval,
+                save_interval=opts.save_interval, native_recipe=opts.native_recipe,
+                training_seed=opts.training_seed, match_generated_actions=opts.match_generated_actions,
             )
         print(json.dumps(result, indent=2))
         return
@@ -674,12 +679,12 @@ def main():
     p.add_argument("args",nargs="*",metavar="动作或配置")
     p.add_argument("--id",dest="label",help="自定义实验名；重试时使用相同名字")
     p.add_argument("--spatial-comparison",action="store_true")
+    p.add_argument("--training-seed", type=int, help="Spatial training RNG root; evaluation and public policy initialization stay fixed")
     p.add_argument("--spatial-short-run",action="store_true")
     p.add_argument("--spatial-startup-probe",action="store_true",help="Replay the throughput recipe through its P2 publication")
     p.add_argument("--model-free-opt", choices=("throughput", "memory"),
                    help="Enable ModelFree optimizations; memory also recomputes selected MLP activations")
     p.add_argument("--model-free",action="store_true")
-    p.add_argument("--training-seed", type=int, help="Spatial training RNG root; evaluation and public policy initialization stay fixed")
     p.add_argument("--num-eval-workers",type=int)
     p.add_argument("--batch-autotune",action="store_true")
     p.add_argument("--trajectory-jit",action="store_true")

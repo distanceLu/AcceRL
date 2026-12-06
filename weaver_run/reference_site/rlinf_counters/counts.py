@@ -70,6 +70,10 @@ def emit(event, **fields):
     path = Path(os.environ["ACCERL_ROLLOUT_COUNTER_DIR"])
     path.mkdir(parents=True, exist_ok=True)
     with (path / f"worker-{os.getpid()}.jsonl").open("a", encoding="utf-8") as out:
+        if os.environ.get("ACCERL_MATCH_MODE"):
+            # Timestamp and publish under the same lock as the optimizer's snapshot.
+            import fcntl
+            fcntl.flock(out, fcntl.LOCK_EX)
         out.write(json.dumps(dict(event=event, time_ns=time.time_ns(), **fields),
                              separators=(",", ":")) + "\n")
 

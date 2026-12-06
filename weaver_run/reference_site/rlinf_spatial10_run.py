@@ -17,7 +17,9 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from weaver_run.reference_site.legacy_baseline import GPUS as GPU_UUIDS
 from weaver_run.reference_site import rlinf_task0_run as base_run
-from weaver_run.reference_site.rlinf_spatial_modes import MODES, exact_checkpoint, reference_arm, reference_checkpoints
+from weaver_run.reference_site.rlinf_spatial_modes import (
+    MODES, exact_checkpoint, reference_arm, reference_checkpoints, select_action_milestones,
+)
 
 RLINF_COMMIT = base_run.RLINF_COMMIT
 BASE = base_run.BASE
@@ -111,6 +113,14 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
             "env.train.ignore_terminations=false",
             "algorithm.loss_type=" + arm["loss_type"],
         ])
+        if "pipeline_stage_num" in arm:
+            pipeline = arm["pipeline_stage_num"]
+            overrides.append(f"rollout.pipeline_stage_num={pipeline}")
+            if arm["name"].startswith("async"):
+                overrides.append(f"+algorithm.rollout_store_size_per_rank={pipeline}")
+        if "training_seed" in arm:
+            seed = arm["training_seed"]
+            overrides.extend([f"actor.seed={seed}", f"env.train.seed={seed}"])
     if lr is not None:
         overrides.append(f"actor.optim.lr={lr}")
     if value_lr is not None:
@@ -120,11 +130,15 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
     return overrides
 
 
-def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=50):
+def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=50,
+                              match_generated_actions=False):
     slots_per_step = int(arm["total_num_envs"]) * int(arm["max_steps_per_rollout_epoch"])
     if slots_per_step <= 0:
         raise ValueError(f"Invalid slots_per_step for arm: {arm}")
-    raw_steps = max(1, round(target_env_steps / slots_per_step))
+    if match_generated_actions and (target_env_steps < 4 or save_interval != 1):
+        raise ValueError("Action matching requires at least four actions and a native callback each update")
+    raw_steps = (math.ceil(2 * target_env_steps / slots_per_step) if match_generated_actions
+                 else max(1, round(target_env_steps / slots_per_step)))
     interval = max(1, min(int(save_interval), raw_steps))
     # Round max_steps to an exact multiple of save_interval so RLinf always checkpoints the final step.
     max_steps = max(interval, int(math.ceil(raw_steps / interval) * interval))
@@ -133,6 +147,8 @@ def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=
         "max_steps": max_steps,
         "save_interval": interval,
         "nominal_env_steps": max_steps * slots_per_step,
+        **({"generated_action_target": target_env_steps, "max_steps_is_safety_cap": True}
+           if match_generated_actions else {}),
     }
 
 
@@ -311,7 +327,8 @@ def summarize_paired_ab(path_a, path_b):
 
 
 def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None,
-                  target_env_steps=1_000_000, save_interval=50):
+                  target_env_steps=1_000_000, save_interval=50, native_recipe="reference",
+                  training_seed=None, match_generated_actions=False):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -341,11 +358,12 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         import mujoco
         if mujoco.__version__ != "3.3.7":
             raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
-        arms_to_check = [reference_arm(mode)]
+        arms_to_check = [reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)]
     for arm in arms_to_check:
         candidates = [arm] + ([arm["fallback"]] if "fallback" in arm else [])
         for cand in candidates:
-            sched = compute_training_schedule(cand, target_env_steps=target_env_steps, save_interval=save_interval)
+            sched = compute_training_schedule(cand, target_env_steps=target_env_steps, save_interval=save_interval,
+                                              match_generated_actions=match_generated_actions)
             overrides = arm_hydra_overrides(
                 cand,
                 max_steps=10 if mode == "speed-sweep" else sched["max_steps"],
@@ -374,10 +392,24 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 if (cfg.algorithm.loss_type != cand["loss_type"]
                     or cfg.env.train.auto_reset != cand["auto_reset"] or cfg.env.train.ignore_terminations
                     or cfg.env.train.max_episode_steps != 220 or cfg.env.train.num_steps_wait != 10
-                    or int(cfg.actor.model.num_action_chunks) != 8 or cfg.actor.seed != 1234 or cfg.env.train.seed != 0
+                    or int(cfg.actor.model.num_action_chunks) != 8 or cfg.actor.seed != cand.get("training_seed", 1234)
+                    or cfg.env.train.seed != cand.get("training_seed", 0)
                     or not (SOURCE / "examples/embodiment" / cand["entry"]).is_file()):
                     raise ValueError(f"Native PPO settings differ from the admitted mode {mode}")
 
+                if match_generated_actions:
+                    from weaver_run.reference_site.rlinf_counters.matched import verify_native_hooks
+                    verify_native_hooks(mode, training_seed)
+                if native_recipe == "tuned":
+                    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
+                    from rlinf.envs.layout import EnvLayout
+                    stages = int(cfg.rollout.pipeline_stage_num)
+                    geometry = RolloutGeometry(EnvLayout(cfg.env.train, 4, "env.train"), stages, 8, 4)
+                    if (int(cfg.runner.max_epochs) < int(cfg.runner.max_steps)
+                        or int(cfg.runner.save_interval) != sched["save_interval"]
+                        or stages != cand["pipeline_stage_num"] or cfg.actor.micro_batch_size != cand["micro_batch_size"]
+                        or (mode.startswith("async") and cfg.algorithm.rollout_store_size_per_rank != geometry.shards_per_actor())):
+                        raise ValueError("Tuned Spatial runner geometry differs from its short-test winner")
     if mode == "probe-ab-p0":
         with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
             t0_cfg = compose(config_name=TASK0_CONFIG_NAME)
@@ -718,6 +750,8 @@ def inner(root, args):
             critic_warmup_steps=args.critic_warmup_steps,
             staleness_threshold=args.staleness_threshold,
             target_env_steps=args.target_env_steps, save_interval=args.save_interval,
+            native_recipe=args.native_recipe, training_seed=args.training_seed,
+            match_generated_actions=args.match_generated_actions,
         )))
         return
     _verify_inside_gpus(root)
@@ -751,6 +785,11 @@ def inner(root, args):
             env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(counter_path), env.get("PYTHONPATH"))))
             env["ACCERL_ROLLOUT_COUNTER_DIR"] = str(root / "rollout_counters")
             (root / "rollout_counters").mkdir(exist_ok=True)
+            if args.training_seed is not None:
+                env["ACCERL_TRAINING_SEED"] = str(args.training_seed)
+            if args.match_generated_actions:
+                env["ACCERL_MATCH_ACTION_TARGET"] = str(args.target_env_steps)
+                env["ACCERL_MATCH_MODE"] = args.mode
         command = [
             str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment" / entry),
             "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
@@ -787,12 +826,20 @@ def main():
     parser.add_argument("--staleness-threshold", type=int)
     parser.add_argument("--target-env-steps", type=int, default=1_000_000)
     parser.add_argument("--save-interval", type=int, default=50)
+    parser.add_argument("--native-recipe", choices=("reference", "tuned"), default="reference")
+    parser.add_argument("--training-seed", type=int)
+    parser.add_argument("--match-generated-actions", action="store_true")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
     parser.add_argument("--hydra-override", action="append", default=[])
     args = parser.parse_args()
     root = args.output.resolve()
+    native_args = ["--native-recipe", args.native_recipe]
+    if args.training_seed is not None:
+        native_args += ["--training-seed", str(args.training_seed)]
+    if args.match_generated_actions:
+        native_args.append("--match-generated-actions")
 
     if args.inside:
         inner(root, args)
@@ -822,7 +869,7 @@ def main():
                                                  if n.endswith(".safetensors")}}))
                 return
             extra = ["--mode", args.mode, "--critic-warmup-steps", str(args.critic_warmup_steps),
-                     "--target-env-steps", str(args.target_env_steps), "--save-interval", str(args.save_interval)]
+                     "--target-env-steps", str(args.target_env_steps), "--save-interval", str(args.save_interval), *native_args]
             if args.lr is not None:
                 extra += ["--lr", str(args.lr)]
             if args.value_lr is not None:
@@ -941,10 +988,12 @@ def main():
 
         elif args.mode == "train-1m" or args.mode in MODES:
             if args.mode in MODES:
-                arm, arm_source = reference_arm(args.mode), "rlinf-upstream"
+                arm = reference_arm(args.mode, native_recipe=args.native_recipe, training_seed=args.training_seed)
+                arm_source = "rlinf-upstream"
             else:
                 arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
-            sched = compute_training_schedule(arm, target_env_steps=args.target_env_steps, save_interval=args.save_interval)
+            sched = compute_training_schedule(arm, target_env_steps=args.target_env_steps, save_interval=args.save_interval,
+                                              match_generated_actions=args.match_generated_actions)
             overrides = arm_hydra_overrides(
                 arm,
                 max_steps=sched["max_steps"],
@@ -963,7 +1012,7 @@ def main():
             _link_tensorboard(root)
             mark("train-rlinf")
             extra = [arg for ov in overrides for arg in ("--hydra-override", ov)]
-            extra += ["--mode", args.mode]
+            extra += ["--mode", args.mode, "--target-env-steps", str(args.target_env_steps), *native_args]
             telemetry = GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
             telemetry.start()
             t0 = time.monotonic()
@@ -978,7 +1027,12 @@ def main():
             final_ckpt = (
                 root / PUBLIC_CONFIG_NAME / f"checkpoints/global_step_{sched['max_steps']}/actor/model_state_dict/full_weights.pt"
             )
-            if args.mode in MODES:
+            if args.match_generated_actions:
+                from weaver_run.reference_site.rlinf_counters.matched import read_boundaries
+
+                matched = read_boundaries(root / "rollout_counters", sched, args.mode)
+                final_ckpt = exact_checkpoint(root / PUBLIC_CONFIG_NAME, matched[-1]["global_step"])
+            elif args.mode in MODES:
                 final_ckpt = exact_checkpoint(root / PUBLIC_CONFIG_NAME, sched["max_steps"])
             elif not final_ckpt.is_file():
                 # Fall back to latest available full_weights.pt (sorted numerically by global_step).
@@ -993,16 +1047,32 @@ def main():
             base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
 
             steps_to_eval = reference_checkpoints(sched) if args.mode in MODES else [step_num]
+            if args.match_generated_actions:
+                steps_to_eval = [item["global_step"] for item in matched]
             counts_by_step = {}
+            action_targets = None
             if args.mode in MODES:
                 from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints
 
                 cutoffs = [(step, exact_checkpoint(root / PUBLIC_CONFIG_NAME, step).stat().st_mtime_ns)
                            for step in steps_to_eval]
+                if args.match_generated_actions:
+                    cutoffs = [(row["global_step"], row["update_completed_ns"]) for row in matched]
                 actual_counts = counts_at_checkpoints(root / "rollout_counters", cutoffs)
                 if len(actual_counts) != len(steps_to_eval):
                     raise ValueError("Missing executed-action counts for a frozen RLinf checkpoint")
                 counts_by_step = dict(zip(steps_to_eval, actual_counts))
+                if args.match_generated_actions:
+                    if any(counts_by_step[row["global_step"]]["generated_valid_actions"] != row["generated_valid_actions"]
+                           for row in matched):
+                        raise ValueError("Offline action audit disagrees with live checkpoint gate")
+                    action_targets = select_action_milestones(counts_by_step, args.target_env_steps)
+                    base_run.write_result(root / "action_budget.json", {
+                        "target": args.target_env_steps, "reached": action_targets[-1]["global_step"] is not None,
+                        "maximum_overshoot_actions": max((item["overshoot_actions"] for item in action_targets
+                                                         if item["global_step"] is not None), default=None),
+                        "boundaries": matched, "milestones": action_targets,
+                    })
             milestones = []
             for step in steps_to_eval:
                 intermediate = step != step_num
@@ -1021,9 +1091,15 @@ def main():
                     summary = json.loads((root / f"{tag}_summary.json").read_bytes())
                     milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"],
                                        "actual_action_counts": counts_by_step[step],
+                                       **({"update_seconds_since_train_start": dict(cutoffs)[step] / 1e9 - train_started}
+                                          if args.match_generated_actions else {}),
                                        "checkpoint_seconds_since_train_start": checkpoint.stat().st_mtime - train_started,
                                        "evaluation_seconds": timings[phase_name], "by_mode": summary["by_mode"]})
-                    base_run.write_result(root / "frozen_milestones.json", {"checkpoints": milestones})
+                    base_run.write_result(root / "frozen_milestones.json", {
+                        "checkpoints": milestones, **({"action_targets": action_targets} if action_targets else {}),
+                    })
+            if action_targets and action_targets[-1]["global_step"] is None:
+                raise RuntimeError("Native safety cap reached before the executed generated-action target")
 
         base_run.write_result(root / "worker_result.json", {
             "started": start, "mode": args.mode, "state": "completed",

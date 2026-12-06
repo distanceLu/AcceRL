@@ -1,0 +1,194 @@
+"""Use native RLinf optimizer boundaries and its checkpoint writer for an action budget."""
+import json
+import os
+from functools import wraps
+from pathlib import Path
+
+
+def verify_native_hooks(mode, training_seed):
+    """Exercise the same site import path with the real pinned RLinf classes, CPU-only."""
+    import subprocess
+    import sys
+
+    observer = Path(__file__).parent
+    env = dict(os.environ, ACCERL_ROLLOUT_COUNTER_DIR=os.getcwd(), ACCERL_MATCH_MODE=mode,
+               ACCERL_MATCH_ACTION_TARGET="1000000", CUDA_VISIBLE_DEVICES="")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(observer), env.get("PYTHONPATH"))))
+    if training_seed is not None:
+        env["ACCERL_TRAINING_SEED"] = str(training_seed)
+    runner = ("rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner" if mode.startswith("async")
+              else "rlinf.runners.embodied_runner import EmbodiedRunner")
+    script = f"from {runner} as Runner; from pathlib import Path; import torch; "
+    script += "assert Path(Runner._save_checkpoint.__code__.co_filename).name == 'matched.py'; "
+    if training_seed is not None:
+        script += ("from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker as Rollout; "
+                   "assert Path(Rollout.predict.__code__.co_filename).name == 'matched.py'; ")
+    subprocess.run([sys.executable, "-B", "-c", script + "assert not torch.cuda.is_initialized()"],
+                   env=env, check=True)
+
+
+class UpdateCounts:
+    """Tail worker receipts in one pass. An actor boundary excludes later async generation."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.offsets = {}
+        self.pending_env = []
+        self.generated = 0
+        self.last_cutoff = 0
+        self.rollout_seeds = {}
+
+    def read_update(self, step):
+        rank_times = {}
+        for path in self.directory.glob("worker-*.jsonl"):
+            with path.open("rb") as stream:
+                if os.environ.get("ACCERL_MATCH_MODE"):
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_SH)
+                    end = os.fstat(stream.fileno()).st_size
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+                else:
+                    end = os.fstat(stream.fileno()).st_size
+                stream.seek(self.offsets.get(path, 0))
+                while stream.tell() < end:
+                    line = stream.readline()
+                    if not line.endswith(b"\n"):
+                        break
+                    self.offsets[path] = stream.tell()
+                    row = json.loads(line)
+                    if row["event"] == "env":
+                        if row["time_ns"] <= self.last_cutoff:
+                            raise ValueError("Environment receipt arrived after its checkpoint decision")
+                        self.pending_env.append((row["time_ns"], row["valid_actions"]))
+                    elif row["event"] == "rollout_seed":
+                        if row["rank"] in self.rollout_seeds:
+                            raise ValueError("Duplicate rollout RNG initialization")
+                        self.rollout_seeds[row["rank"]] = row["seed"]
+                    elif row["event"] == "trained":
+                        rank = row["rank"]
+                        if row["rank_update"] != step or rank in rank_times:
+                            raise ValueError(f"Unexpected learner receipt at update {step}, rank {rank}")
+                        rank_times[rank] = row["time_ns"]
+        seed = os.environ.get("ACCERL_TRAINING_SEED")
+        if seed is not None and self.rollout_seeds != {rank: int(seed) + rank for rank in range(4)}:
+            raise ValueError("Missing or inconsistent per-rank rollout RNG receipts")
+        if set(rank_times) != set(range(4)):
+            raise ValueError(f"Missing four-rank receipts at update {step}: {sorted(rank_times)}")
+        cutoff = max(rank_times.values())
+        if cutoff <= self.last_cutoff:
+            raise ValueError("Nonmonotonic learner completion time")
+        self.generated += sum(n for ts, n in self.pending_env if ts <= cutoff)
+        self.pending_env = [(ts, n) for ts, n in self.pending_env if ts > cutoff]
+        self.last_cutoff = cutoff
+        return cutoff, self.generated
+
+
+def thresholds(target):
+    return [(target * i + 3) // 4 for i in range(1, 5)]
+
+
+class _SyncBudgetComplete(Exception):
+    pass
+
+
+def install_runner(module, mode, target, directory):
+    """The native callback runs once per update. Only request disk writes at real milestones."""
+    asynchronous = mode.startswith("async")
+    cls = module.AsyncPPOEmbodiedRunner if asynchronous else module.EmbodiedRunner
+    # AsyncPPOEmbodiedRunner inherits the synchronous runner's checkpoint writer.
+    save = cls._save_checkpoint
+    directory = Path(directory)
+    targets = thresholds(target)
+
+    @wraps(save)
+    def gated_save(runner):
+        if not hasattr(runner, "_accerl_update_counts"):
+            runner._accerl_update_counts = UpdateCounts(directory)
+        counter = runner._accerl_update_counts
+        step = int(runner.global_step)
+        previous = counter.generated
+        cutoff, actions = counter.read_update(step)
+        crossed = [t for t in targets if previous < t <= actions]
+        at_cap = step == runner.max_steps
+        if crossed or at_cap:
+            save(runner)
+        row = dict(global_step=step, update_completed_ns=cutoff, previous_update_actions=previous,
+                   generated_valid_actions=actions, crossed_targets=crossed, saved=bool(crossed or at_cap),
+                   safety_cap=at_cap, mode=mode)
+        with (directory / "action_boundaries.jsonl").open("a", encoding="utf-8") as out:
+            out.write(json.dumps(row) + "\n")
+        if actions >= target:
+            if asynchronous:
+                # Upstream while loop exits through all of its normal drain and stop calls.
+                runner.max_steps = step
+            else:
+                runner._accerl_stop_after_logged_update = True
+
+    cls._save_checkpoint = gated_save
+    if not asynchronous:
+        log_step = cls._log_step_metrics
+        run = cls.run
+
+        @wraps(log_step)
+        def log_and_check_limit(runner, *args, **kwargs):
+            result = log_step(runner, *args, **kwargs)
+            if getattr(runner, "_accerl_stop_after_logged_update", False):
+                raise _SyncBudgetComplete
+            return result
+
+        @wraps(run)
+        def run_to_budget(runner, *args, **kwargs):
+            try:
+                return run(runner, *args, **kwargs)
+            except _SyncBudgetComplete:
+                # Upstream synchronous run() ends with this exact cleanup.
+                return runner._finish_run()
+
+        cls._log_step_metrics = log_and_check_limit
+        cls.run = run_to_budget
+
+
+def read_boundaries(directory, schedule, mode):
+    path = Path(directory) / "action_boundaries.jsonl"
+    target = schedule["generated_action_target"]
+    targets = thresholds(target)
+    saved = []
+    last = 0
+    with path.open(encoding="utf-8") as data:
+        for step, line in enumerate(data, 1):
+            row = json.loads(line)
+            now = row["generated_valid_actions"]
+            crossed = [t for t in targets if last < t <= now]
+            if (step > schedule["max_steps"] or row["global_step"] != step or row["mode"] != mode
+                    or last >= target or now < last or row["previous_update_actions"] != last
+                    or row["crossed_targets"] != crossed or row["safety_cap"] != (step == schedule["max_steps"])
+                    or row["saved"] != bool(crossed or row["safety_cap"])):
+                raise ValueError(f"Inconsistent action checkpoint boundary at update {step}")
+            if row["saved"]:
+                saved.append(row)
+            last = now
+    if not saved or (last < target and not saved[-1]["safety_cap"]):
+        raise ValueError("Missing terminal action-budget boundary")
+    return saved
+
+
+def seed_rollout_worker(cls):
+    """The upstream HF worker uses the default Torch RNG for categorical actions."""
+    predict = cls.predict
+
+    @wraps(predict)
+    def seeded_predict(worker, *args, **kwargs):
+        if not getattr(worker, "_accerl_rng_seeded", False):
+            import torch
+            from counts import emit
+
+            root = int(os.environ["ACCERL_TRAINING_SEED"])
+            if int(worker.cfg.actor.seed) != root or int(worker.cfg.env.train.seed) != root:
+                raise ValueError("Worker seed differs from the admitted training seed")
+            seed = root + int(worker._rank)
+            torch.manual_seed(seed)
+            worker._accerl_rng_seeded = True
+            emit("rollout_seed", rank=int(worker._rank), seed=seed)
+        return predict(worker, *args, **kwargs)
+
+    cls.predict = seeded_predict

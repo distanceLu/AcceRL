@@ -50,11 +50,23 @@ def submit(
     staleness_threshold=None,
     target_env_steps=1_000_000,
     save_interval=None,
+    native_recipe="reference",
+    training_seed=None,
+    match_generated_actions=False,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    from weaver_run.reference_site.rlinf_spatial_modes import reference_arm
+    if mode in MODES:
+        reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
+    elif native_recipe != "reference" or training_seed is not None or match_generated_actions:
+        raise ValueError("Native recipe, training seed and action matching require a native rollout comparison mode")
+    if match_generated_actions and target_env_steps < 4:
+        raise ValueError("Invalid generated-action target")
     if save_interval is None:
-        save_interval = 70 if mode in MODES else 50
+        save_interval = 1 if match_generated_actions else (70 if mode in MODES else 50)
+    if match_generated_actions and save_interval != 1:
+        raise ValueError("Generated-action checkpoint gating requires a callback every update")
     settings = None
     if mode in MODES:
         cli.require(speed_sweep_dir is None, "Matched rollout comparisons use fixed four-GPU geometry")
@@ -64,6 +76,12 @@ def submit(
         settings = dict(lr=lr, value_lr=value_lr, critic_warmup_steps=critic_warmup_steps,
                         staleness_threshold=staleness_threshold, target_env_steps=target_env_steps,
                         save_interval=save_interval)
+        if native_recipe != "reference":
+            settings["native_recipe"] = native_recipe
+        if training_seed is not None:
+            settings["training_seed"] = training_seed
+        if match_generated_actions:
+            settings["match_generated_actions"] = True
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -112,6 +130,12 @@ def submit(
         "--target-env-steps", str(target_env_steps),
         "--save-interval", str(save_interval),
     ]
+    if native_recipe != "reference":
+        argv += ["--native-recipe", native_recipe]
+    if training_seed is not None:
+        argv += ["--training-seed", str(training_seed)]
+    if match_generated_actions:
+        argv.append("--match-generated-actions")
     if speed_sweep_dir is not None:
         argv += ["--speed-sweep-dir", str(speed_sweep_dir)]
     if lr is not None:
@@ -148,13 +172,16 @@ def submit(
         )
 
     active = cli.queue_rows("select id from jobs where state in ('running','queued','blocked') order by position")
+    timeout_seconds = TIMEOUT_BY_MODE[mode]
+    if match_generated_actions and native_recipe == "tuned":
+        timeout_seconds = (4 if target_env_steps <= 250_000 else 12) * 3600
     job = dict(
         name=f"RLinf Spatial10 ({mode}) {label}",
         submission_id=sid,
         cwd=str(runtime),
         argv=argv,
         manual=False,
-        timeout_seconds=TIMEOUT_BY_MODE[mode],
+        timeout_seconds=timeout_seconds,
     )
     record = dict(
         profile=PROFILE,
