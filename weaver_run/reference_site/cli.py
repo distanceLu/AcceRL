@@ -537,6 +537,10 @@ def stop(record,job):
 
 
 def main():
+    if sys.argv[1:2] == ["task0-distill"]:
+        sys.path.insert(0, str(CHECKOUT))
+        from weaver_run.reference_site.task0_distill_queue import main as distill
+        return distill(sys.modules[__name__], sys.argv[2:])
     if len(sys.argv)>1 and sys.argv[1] in ('bench-jit','bench-jit-status','bench-episode-sampling','bench-episode-sampling-status',
                                            'bench-trajectory-layout','bench-trajectory-layout-status',
                                            'bench-critical-jit','bench-critical-jit-status',
