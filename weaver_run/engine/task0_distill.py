@@ -43,6 +43,20 @@ def changed_policy_tensors(initial, final, actor_names):
     return sum(not torch.equal(initial[name], final[name]) for name in actor_names)
 
 
+def verify_frozen_vision(initial, final, frozen_names):
+    import torch
+    changed = 0
+    for name in frozen_names:
+        old, new = initial[name], final[name]
+        if (old.dtype != new.dtype or old.shape != new.shape
+                or not torch.equal(old.contiguous().reshape(-1).view(torch.uint8),
+                                   new.contiguous().reshape(-1).view(torch.uint8))):
+            changed += 1
+    if changed:
+        raise RuntimeError(f"Exported checkpoint changed {changed} frozen vision tensors")
+    return changed
+
+
 class MasterAdam:
     """Preserve sub-BF16 optimizer increments without changing the native model forward."""
 
@@ -175,7 +189,9 @@ def run(args, runtime, rank, world):
         def state(path):
             return torch.load(path, mmap=True, weights_only=True, map_location="cpu")["models"]["policy"]["state_dict"]
         names = [n for n, param in runtime.student.named_parameters() if param.requires_grad]
-        changed = changed_policy_tensors(state(args.student), state(args.output / "latest_weights.pt"), names)
+        initial, final = state(args.student), state(args.output / "latest_weights.pt")
+        changed = changed_policy_tensors(initial, final, names)
+        changed_frozen = verify_frozen_vision(initial, final, runtime.frozen_vision_names)
         if changed == 0:
             raise RuntimeError("Exported student did not change any trainable actor tensor")
     import torch.distributed as dist
@@ -189,6 +205,8 @@ def run(args, runtime, rank, world):
                       micro_batch=args.micro_batch, world_size=world, actual_training_actions=total_actions,
                       training_episodes=episodes, training_successes=wins, initial_panel_kl=before,
                       final_panel_kl=after, changed_actor_tensors=changed,
+                      trainable_actor_tensors=len(names), frozen_vision_tensors=len(runtime.frozen_vision_names),
+                      changed_frozen_vision_tensors=changed_frozen, freeze_student_vision=args.freeze_student_vision,
                       training_started_unix=started, completed_unix=time.time(),
                       stop_reason="target_updates" if steps == args.updates else "deadline",
                       checkpoint=str(args.output / "latest_weights.pt"))
@@ -205,6 +223,7 @@ def main():
     parser.add_argument("--micro-batch", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--freeze-student-vision", action="store_true")
     parser.add_argument("--deadline-unix", type=float, default=math.inf)
     args = parser.parse_args()
     if (not 0 < args.micro_batch <= args.chunks_per_rank or args.updates < 1
@@ -226,7 +245,7 @@ def main():
     try:
         args.output.mkdir(parents=True, exist_ok=True)
         runtime = Task0Runtime(args.student, args.teacher, rank=rank, world_size=world,
-                               seed=args.seed, deadline=args.deadline_unix)
+                               seed=args.seed, deadline=args.deadline_unix, freeze_student_vision=args.freeze_student_vision)
         try:
             run(args, runtime, rank, world)
         finally:

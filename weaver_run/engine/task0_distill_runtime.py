@@ -35,9 +35,19 @@ def verify_recipes(student, teacher):
         raise ValueError("Distillation requires distinct Task 0 snapshots of the same policy recipe")
 
 
-def student_parameters(saved_names, use_proprio):
-    return {name for name in saved_names if not name.startswith(("value_head.", "attn_pool."))
-            and (use_proprio or not name.startswith("proprio_projector."))}
+def vision_parameters(names):
+    return {name for name in names if "vision_backbone" in name.split(".")}
+
+
+def student_parameters(saved_names, use_proprio, *, freeze_student_vision=False):
+    names = {name for name in saved_names if not name.startswith(("value_head.", "attn_pool."))
+             and (use_proprio or not name.startswith("proprio_projector."))}
+    if freeze_student_vision:
+        visual = vision_parameters(names)
+        if not visual or not names - visual:
+            raise ValueError("Expected both vision_backbone and nonvisual actor parameters in the checkpoint")
+        names -= visual
+    return names
 
 
 def apply_chunk(env, actions):
@@ -81,7 +91,7 @@ def open_env(payload):
 
 
 class Task0Runtime:
-    def __init__(self, student_path, teacher_path, *, rank, world_size, seed, deadline):
+    def __init__(self, student_path, teacher_path, *, rank, world_size, seed, deadline, freeze_student_vision=False):
         import torch
 
         self.deadline = deadline
@@ -90,12 +100,18 @@ class Task0Runtime:
         verify_recipes(student, teacher)
         self.student, self.cfg, self.dtype = frozen.restore_policy(self.payload, deadline)
         self.teacher, _, _ = frozen.restore_policy(teacher_payload, deadline)
-        names = student_parameters(self.payload["models"]["policy"]["trainable_names"], self.cfg.use_proprio)
+        policy = self.payload["models"]["policy"]
+        names = student_parameters(policy["trainable_names"], self.cfg.use_proprio,
+                                   freeze_student_vision=freeze_student_vision)
+        self.frozen_vision_names = vision_parameters(policy["state_dict"]) if freeze_student_vision else set()
         for name, parameter in self.student.named_parameters():
             parameter.requires_grad_(name in names)
+        if freeze_student_vision and names != {n for n, p in self.student.named_parameters() if p.requires_grad}:
+            raise ValueError("Trainable student parameters differ from the selected checkpoint parameters")
         self.env, protocol = open_env(self.payload)
         self.provenance = dict(student_sha256=student["sha256"], teacher_sha256=teacher["sha256"],
-                               trainable_actor_tensors=len(names), training_rank=rank, **protocol)
+                               trainable_actor_tensors=len(names), freeze_student_vision=freeze_student_vision,
+                               frozen_vision_tensors=len(self.frozen_vision_names), training_rank=rank, **protocol)
         self.obs = None
         self.states = list(range(rank, 50, world_size))
         self.rng = random.Random(seed + rank)
@@ -142,6 +158,8 @@ class Task0Runtime:
         manifest["metadata"]["run_id"] = Path(os.environ["ACCERL_EXPERIMENT_ROOT"]).name
         manifest["metadata"]["distillation"] = {k: self.provenance[k] for k in ("student_sha256", "teacher_sha256")}
         manifest["metadata"]["distillation"]["updates"] = updates
+        if self.frozen_vision_names:
+            manifest["metadata"]["distillation"]["freeze_student_vision"] = True
         new = dict(self.payload, manifest=manifest, models={"policy": dict(state, state_dict=tensors)})
         temp = path.with_suffix(".incomplete")
         with temp.open("wb") as stream:

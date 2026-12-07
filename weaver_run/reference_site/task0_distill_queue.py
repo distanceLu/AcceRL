@@ -9,7 +9,8 @@ TIMEOUT_SECONDS = 7200
 PROFILE = "task0_distill"
 
 
-def options(student, teacher, *, updates=160, chunks_per_rank=8, micro_batch=2, lr=1e-4, seed=41):
+def options(student, teacher, *, updates=160, chunks_per_rank=8, micro_batch=2, lr=1e-4, seed=41,
+            freeze_student_vision=False):
     student, teacher = Path(student).resolve(), Path(teacher).resolve()
     if student == teacher:
         raise ValueError("Student and teacher must be distinct native checkpoints")
@@ -17,7 +18,20 @@ def options(student, teacher, *, updates=160, chunks_per_rank=8, micro_batch=2, 
             and 0 <= seed < 2**31 - 1000):
         raise ValueError("Invalid Task 0 update, chunk batch, learning rate or seed")
     return dict(student=str(student), teacher=str(teacher), updates=updates, chunks_per_rank=chunks_per_rank,
-                micro_batch=micro_batch, lr=lr, seed=seed)
+                micro_batch=micro_batch, lr=lr, seed=seed,
+                **({"freeze_student_vision": True} if freeze_student_vision else {}))
+
+
+def parameter_args(parameters):
+    argv = []
+    for key, value in parameters.items():
+        flag = "--" + key.replace("_", "-")
+        if isinstance(value, bool):
+            if value:
+                argv.append(flag)
+        else:
+            argv.extend([flag, str(value)])
+    return argv
 
 
 def submit(cli, label, parameters, *, check_only=False):
@@ -55,9 +69,7 @@ def submit(cli, label, parameters, *, check_only=False):
     else:
         cli.pin_worktree(cli.CHECKOUT, runtime, commit)
     runner = runtime / "weaver_run/reference_site/task0_distill_run.py"
-    argv = [cli.PYTHON, "-IB", str(runner), "--output", str(root)]
-    for key, value in parameters.items():
-        argv += ["--" + key.replace("_", "-"), str(value)]
+    argv = [cli.PYTHON, "-IB", str(runner), "--output", str(root), *parameter_args(parameters)]
     admission = json.loads(cli.cpu([*argv, "--check-only"], cwd=runtime, timeout=300).strip().splitlines()[-1])
     if (admission.get("valid") is not True or admission.get("cuda_initialized") is not False
             or admission["inputs"]["student"]["sha256"] == admission["inputs"]["teacher"]["sha256"]):
@@ -98,6 +110,8 @@ def parse(parser):
     parser.add_argument("--micro-batch", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--freeze-student-vision", action="store_true",
+                        help="Keep the restored student vision backbone fixed throughout distillation")
     parser.add_argument("--check-only", action="store_true")
 
 

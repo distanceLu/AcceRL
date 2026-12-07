@@ -6,6 +6,22 @@ from unittest.mock import Mock
 
 
 class DistillQueueTests(unittest.TestCase):
+    def test_vision_ablation_cli_roundtrip_preserves_baseline_identity(self):
+        import argparse
+        from weaver_run.reference_site.task0_distill_queue import options, parameter_args, parse
+
+        parser = argparse.ArgumentParser()
+        parse(parser)
+        baseline = options("p0.pt", "p245.pt")
+        self.assertNotIn("freeze_student_vision", baseline)
+        for frozen in (False, True):
+            parameters = options("p0.pt", "p245.pt", freeze_student_vision=frozen)
+            argv = parameter_args(parameters)
+            self.assertEqual(argv.count("--freeze-student-vision"), int(frozen))
+            parsed = vars(parser.parse_args(argv))
+            parsed.pop("check_only")
+            self.assertEqual(options(**parsed), parameters)
+
     def test_queued_job_is_pinned_bounded_and_idempotent(self):
         from weaver_run.reference_site.task0_distill_queue import submit, options
         import re

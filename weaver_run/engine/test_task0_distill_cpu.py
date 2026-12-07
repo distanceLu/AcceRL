@@ -59,6 +59,16 @@ class DistillationTests(unittest.TestCase):
         self.assertEqual(changed_policy_tensors(old, new, ["head"]), 0)
         self.assertEqual(changed_policy_tensors(old, new, ["head", "value"]), 1)
 
+    def test_frozen_checkpoint_audit_compares_exported_bytes(self):
+        from task0_distill import verify_frozen_vision
+        name = "vla.vision_backbone.featurizer.weight"
+        initial = {name: torch.tensor([0.], dtype=torch.bfloat16), "lm_head.weight": torch.zeros(1)}
+        final = {name: initial[name].clone(), "lm_head.weight": torch.ones(1)}
+        self.assertEqual(verify_frozen_vision(initial, final, {name}), 0)
+        final[name].neg_()  # Signed zero compares numerically equal.
+        with self.assertRaisesRegex(RuntimeError, "frozen"):
+            verify_frozen_vision(initial, final, {name})
+
 
 if __name__ == "__main__":
     unittest.main()

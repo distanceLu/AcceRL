@@ -16,7 +16,7 @@ sys.path[:0] = [str(REPO), str(ENGINE)]
 from weaver_run.engine.frozen_policy_eval import APPROVED_GPUS, atomic_json, file_sha, load_snapshot
 from weaver_run.engine.spatial_action_comparison import ENGINE as MUJOCO_DIR, engine_overlay
 from weaver_run.git_version import revision
-from weaver_run.reference_site.task0_distill_queue import TIMEOUT_SECONDS, options, parse
+from weaver_run.reference_site.task0_distill_queue import TIMEOUT_SECONDS, options, parameter_args, parse
 
 
 LIBERO_CONFIG = Path("/mnt/data/lcx1/dong/WEAVER/experiments/261203_sp10_ab_p0_probe/weaver-libero-config/config.yaml")
@@ -33,6 +33,12 @@ def check_inputs(parameters):
         if not any(path.is_relative_to(root) for root in ("/mnt/data/lcx1", "/cpfs01")):
             raise ValueError("Native checkpoint must be in the project data workspace")
         data, inputs[name] = load_snapshot(path, math.inf)
+        if name == "student" and parameters.get("freeze_student_vision"):
+            from weaver_run.engine.task0_distill_runtime import vision_parameters
+            vision_count = len(vision_parameters(data["models"]["policy"]["state_dict"]))
+            if not vision_count:
+                raise ValueError("No saved vision backbone tensors for the student freeze ablation")
+            inputs[name]["frozen_vision_tensors"] = vision_count
         del data
     student, teacher = (v["metadata"] for v in (inputs["student"], inputs["teacher"]))
     if (inputs["student"]["sha256"] == inputs["teacher"]["sha256"]
@@ -154,13 +160,17 @@ def run(root, parameters):
         initial = evaluate("student_p0", parameters["student"], approved["student"]["sha256"])
         teacher = evaluate("teacher", parameters["teacher"], approved["teacher"]["sha256"])
         train_root = root / "train"
-        train_args = [ENGINE / "task0_distill.py", "--output", train_root]
-        for key, value in parameters.items():
-            train_args += ["--" + key.replace("_", "-"), value]
+        train_args = [ENGINE / "task0_distill.py", "--output", train_root, *parameter_args(parameters)]
         invoke("train", train_args, deadline - FINAL_EVAL_RESERVE)
         training = json.loads((train_root / "training_result.json").read_bytes())
         if not 0 < training["updates_completed"] <= parameters["updates"]:
             raise ValueError("Missing optimizer updates")
+        if parameters.get("freeze_student_vision") and (
+            training["updates_completed"] != parameters["updates"]
+            or training["frozen_vision_tensors"] != approved["student"]["frozen_vision_tensors"]
+            or training["changed_frozen_vision_tensors"] != 0
+        ):
+            raise ValueError("Frozen vision ablation did not complete with the admitted student backbone")
         trained = train_root / "latest_weights.pt"
         final = evaluate("student_final", trained, file_sha(trained, deadline))
         result.update(status="completed", phase="done", paired=paired_result(initial, teacher, final),

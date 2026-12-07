@@ -43,6 +43,15 @@ class RuntimeTests(unittest.TestCase):
         names = ["vla.lora_A", "vla.lm_head.weight", "value_head.0.bias", "attn_pool.0.weight", "proprio_projector.weight"]
         self.assertEqual(student_parameters(names, False), set(names[:2]))
 
+    def test_frozen_vision_matches_only_the_named_backbone(self):
+        vision = "vla.base_model.model.vision_backbone.featurizer.lora_A.weight"
+        remaining = {"vla.projector.0.weight", "vla.vision_backbone_adapter.weight", "vla.language_model.weight"}
+        names = [vision, *remaining, "value_head.0.weight"]
+        self.assertEqual(student_parameters(names, False, freeze_student_vision=True), remaining)
+        self.assertEqual(student_parameters(names, False), remaining | {vision})
+        with self.assertRaisesRegex(ValueError, "vision_backbone"):
+            student_parameters(remaining, False, freeze_student_vision=True)
+
     def test_complete_disjoint_greedy_state_coverage(self):
         def shard(rank):
             return {"weights_sha256": "x", "seed": 41, "rank": rank, "rows": [
