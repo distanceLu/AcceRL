@@ -22,11 +22,13 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
     if matched_mode:
         driver_module = ("rlinf.runners.async_ppo_embodied_runner" if matched_mode.startswith("async")
                          else "rlinf.runners.embodied_runner")
-    rollout_module = "rlinf.workers.rollout.hf.huggingface_worker" if "ACCERL_TRAINING_SEED" in os.environ else None
+    system_arm = os.environ.get("ACCERL_SYSTEM_ARM")
+    rollout_module = "rlinf.workers.rollout.hf.huggingface_worker" if "ACCERL_TRAINING_SEED" in os.environ or system_arm else None
+    async_rollout_module = "rlinf.workers.rollout.hf.async_huggingface_worker" if system_arm == "scheduled" else None
 
     class CounterImports:
         def find_spec(self, fullname, path, target=None):
-            if fullname not in targets and fullname not in (policy_module, "tensorflow", driver_module, rollout_module):
+            if fullname not in targets and fullname not in (policy_module, "tensorflow", driver_module, rollout_module, async_rollout_module):
                 return None
             spec = PathFinder.find_spec(fullname, path, target)
             if spec is None:
@@ -44,8 +46,16 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                                    os.environ["ACCERL_ROLLOUT_COUNTER_DIR"])
                     return
                 if fullname == rollout_module:
-                    from matched import seed_rollout_worker
-                    seed_rollout_worker(module.MultiStepRolloutWorker)
+                    if "ACCERL_TRAINING_SEED" in os.environ:
+                        from matched import seed_rollout_worker
+                        seed_rollout_worker(module.MultiStepRolloutWorker)
+                    if system_arm:
+                        from system_gate import record_role_method
+                        record_role_method(module.MultiStepRolloutWorker, "predict", "rollout")
+                    return
+                if fullname == async_rollout_module:
+                    from system_gate import install_rollout_gate
+                    install_rollout_gate(module.AsyncMultiStepRolloutWorker)
                     return
                 if fullname == policy_module:
                     from policy_images import adapt_policy
@@ -55,6 +65,12 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                 name, observers = targets[fullname]
                 for observer in observers:
                     getattr(counts, observer)(getattr(module, name))
+                if system_arm and "observe_training" in observers:
+                    from system_gate import record_role_method
+                    record_role_method(getattr(module, name), "run_training", "actor")
+                    if system_arm == "scheduled" and name == "AsyncPPOEmbodiedFSDPActor":
+                        from system_gate import install_actor_gate
+                        install_actor_gate(getattr(module, name))
             spec.loader.exec_module = install
             return spec
 

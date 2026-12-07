@@ -35,9 +35,20 @@ def load_saved_final(source_root, *, mode):
     milestones = select_action_milestones({row["global_step"]: row for row in budget["boundaries"]}, budget["target"])
     if milestones != budget["milestones"] or milestones[-1]["global_step"] != step:
         raise ValueError("Terminal action counts differ from the selected training milestone")
-    counts, = counts_at_checkpoints(source / "rollout_counters", [(step, boundary["update_completed_ns"])])
+    world = 4
+    if settings.get("system_arm") is not None:
+        from weaver_run.reference_site.rlinf_system_arms import system_shape
+        world = system_shape(settings["system_arm"])["actor"]
+    counts, = counts_at_checkpoints(source / "rollout_counters", [(step, boundary["update_completed_ns"])],
+                                    world_size=world)
     if counts["generated_valid_actions"] != boundary["generated_valid_actions"]:
         raise ValueError("Terminal action counts disagree with the rollout receipts")
+    if settings.get("task_ids") is not None:
+        from weaver_run.reference_site.rlinf_counters.paper_task_subset import read_training_task_histogram
+        hist = read_training_task_histogram(source / "rollout_counters", settings["task_ids"],
+                                            cutoff_ns=boundary["update_completed_ns"])
+        if hist["generated_valid_actions"] != counts["generated_valid_actions"]:
+            raise ValueError("Saved source task histogram differs from the admitted training-action count")
     return dict(source_root=str(source), source_label=record["label"], source_git_commit=record["git_commit"],
                 rlinf_git_commit=record["rlinf_git_commit"], mode=mode, settings=settings,
                 global_step=step, full_weights=str(expected), weights_bytes=expected.stat().st_size,
@@ -58,6 +69,13 @@ def evaluate(root, source_root, mode, *, eval_batch_size=1):
     weights = training["full_weights"]
     start = time.monotonic()
     eval_extra = ["--weights", weights, "--policy-step", str(step), "--mode", mode]
+    task_ids = training["settings"].get("task_ids")
+    if task_ids is not None:
+        eval_extra += ["--task-ids", ",".join(map(str, task_ids))]
+        source_batch = training["settings"].get("eval_batch_size", 1)
+        if eval_batch_size not in (1, source_batch):
+            raise ValueError("Recovered three-task evaluation must preserve the original greedy batch size")
+        eval_batch_size = source_batch
     if eval_batch_size > 1:
         eval_extra += ["--eval-batch-size", str(int(eval_batch_size))]
     run._invoke_inside(root, "eval-final-rlinf", eval_extra,
@@ -67,16 +85,19 @@ def evaluate(root, source_root, mode, *, eval_batch_size=1):
     modes = ["greedy", "stochastic"]
     full = json.loads((root / "frozen_final_rlinf_full.json").read_bytes())
     keys = {(r["task_id"], r["initial_state_id"], r["mode"]) for r in full["rows"]}
-    if (summary["complete"] is not True or summary["total_episodes"] != 1000 or len(full["rows"]) != 1000
-            or keys != {(task, init, m) for task in range(10) for init in range(50) for m in modes}
-            or any(summary["by_mode"][m]["episodes"] != 500 for m in modes)):
-        raise ValueError("Incomplete paired Spatial-10 terminal panel")
+    tasks = range(10) if task_ids is None else task_ids
+    expected = {(task, init, m) for task in tasks for init in range(50) for m in modes}
+    if (summary["complete"] is not True or summary["total_episodes"] != len(expected)
+            or len(full["rows"]) != len(expected) or keys != expected
+            or any(summary["by_mode"][m]["episodes"] != 50 * len(tasks) for m in modes)):
+        raise ValueError("Incomplete paired Spatial terminal panel")
     hashes = set()
     for index in range(4):
         shard = json.loads((root / f"frozen_final_rlinf_shard{index}.json").read_bytes())
         identity, audit = shard["identity"], shard["load_audit"]
         if (shard["complete"] is not True or identity["policy_step"] != step or identity["weights_path"] != weights
                 or identity["shard_index"] != index or identity["preprocess"] != "weaver" or identity["modes"] != modes
+                or (task_ids is not None and identity.get("task_ids") != task_ids)
                 or audit["strict"] is not True or audit["loaded_weights"] is not True
                 or not re.fullmatch(r"[0-9a-f]{64}", identity["weights_sha256"])):
             raise ValueError(f"Frozen evaluator shard {index} used an unexpected checkpoint or protocol")

@@ -28,6 +28,33 @@ def shard_cases(cases, shard_index, num_shards):
     return [case for idx, case in enumerate(cases) if idx % num_shards == shard_index]
 
 
+def subset_shard_cases(cases, task_ids, shard_index, num_shards):
+    """Give every GPU greedy and stochastic cases, keeping same-task inference batches contiguous."""
+    groups = {}
+    for case in cases:
+        if case["task_id"] in task_ids:
+            groups.setdefault((case["task_id"], case["mode"]), []).append(case)
+    selected = []
+    for (task, _), group in groups.items():
+        local_index = (shard_index - task_ids.index(task)) % num_shards
+        selected.extend(shard_cases(group, local_index, num_shards))
+    return selected
+
+
+def match_subset_reference(cases, reference_rows):
+    index = {r["pair_id"]: r for r in reference_rows}
+    if len(index) != len(reference_rows):
+        raise ValueError("Duplicate original paired Spatial cases")
+    result = {}
+    for case in cases:
+        prior = index.get(case["pair_id"])
+        if (prior is None or any(prior[key] != value for key, value in case.items())
+                or not prior.get("initial_state_hash")):
+            raise ValueError("Subset case differs from the original Spatial seeds and IDs")
+        result[case["pair_id"]] = prior["initial_state_hash"]
+    return result
+
+
 def wire_native_and_weaver(weaver_root):
     import tensorflow as tf
     tf.config.set_visible_devices([], "GPU")
@@ -141,7 +168,7 @@ def request_actions_batch(model, observations, descriptions, deterministic):
     return actions, tokens
 
 
-def group_case_batches(cases, batch_size):
+def group_case_batches(cases, batch_size, *, single_stochastic=False):
     """Partition ordered cases into contiguous same-(task_id, mode) batches of size <= batch_size."""
     if batch_size < 1:
         raise ValueError(f"eval_batch_size must be >= 1, got {batch_size}")
@@ -150,7 +177,8 @@ def group_case_batches(cases, batch_size):
     current_key = None
     for case in cases:
         key = (int(case.get("task_id", 0)), case["mode"])
-        if current and (key != current_key or len(current) >= batch_size):
+        limit = 1 if single_stochastic and case["mode"] == "stochastic" else batch_size
+        if current and (key != current_key or len(current) >= limit):
             batches.append(current)
             current = []
         current.append(case)
@@ -536,6 +564,7 @@ def main():
     parser.add_argument("--config-dir", type=Path, default=Path(__file__).resolve().parent / "rlinf_config")
     parser.add_argument("--config-name", default="spatial10_public_traj1_async_colocated")
     parser.add_argument("--all-spatial-tasks", action="store_true")
+    parser.add_argument("--task-ids", help="Three official task IDs from the paired Spatial suite")
     parser.add_argument("--preprocess", choices=("rlinf", "weaver"), default="rlinf")
     parser.add_argument("--lease-device-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
@@ -554,6 +583,9 @@ def main():
         parser.error("Supply --weights and a positive --policy-step together for the endpoint")
     if args.eval_batch_size < 1:
         parser.error("--eval-batch-size must be >= 1")
+    if args.task_ids is not None and not (args.all_spatial_tasks and args.paired_stage1c_shard
+                                          and args.mujoco_337_package and args.preprocess == "weaver"):
+        parser.error("--task-ids requires the Spatial suite, paired reference shards, WEAVER images and MuJoCo 3.3.7")
 
     weaver_root = args.weaver_root.resolve()
     sys.path[:] = [p for p in sys.path if Path(p).resolve() != weaver_root]
@@ -579,7 +611,12 @@ def main():
             return native_observation(raw, preprocess=preprocess_mode)
 
     all_cases = reference_cases(args.modes, all_spatial_tasks=args.all_spatial_tasks)
-    cases = shard_cases(all_cases, args.shard_index, args.num_shards)
+    from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+    task_ids = parse_task_ids(args.task_ids)
+    if task_ids:
+        cases = subset_shard_cases(all_cases, task_ids, args.shard_index, args.num_shards)
+    else:
+        cases = shard_cases(all_cases, args.shard_index, args.num_shards)
 
     model, cfg, load_audit = load_policy(args.config_dir, args.config_name, args.weights, args.override)
     model_path = str(Path(str(cfg.rollout.model.model_path)).resolve())
@@ -611,7 +648,22 @@ def main():
         identity["engine"] = engine
     if args.eval_batch_size > 1:
         identity["eval_batch_size"] = args.eval_batch_size
-    if args.paired_stage1c_shard:
+    if task_ids:
+        from frozen_policy_eval import APPROVED_GPUS
+        if args.num_shards != len(APPROVED_GPUS) or gpu != APPROVED_GPUS[args.shard_index]:
+            raise ValueError("Subset evaluation requires the original four leased GPUs in order")
+        # Greedy-only and two-mode plans can place the same case on different shards.
+        # Match against the original four shard identities by stable pair ID in both cases.
+        original = []
+        reference_hashes = []
+        for i, uuid in enumerate(APPROVED_GPUS):
+            path = args.paired_stage1c_shard.with_name(f"public_p0_weaver_shard{i}.json")
+            original.extend(read_stage1c_reference(path, uuid, i, model_path, all_cases=True))
+            reference_hashes.append(file_sha(path))
+        reference = match_subset_reference(cases, original)
+        identity.update(task_ids=list(task_ids), paired_stage1c_shas=reference_hashes,
+                        stochastic_case_batch_size=1)
+    elif args.paired_stage1c_shard:
         if not engine or args.modes != ["greedy", "stochastic"] or args.preprocess != "weaver":
             raise ValueError("Full paired Spatial evaluation requires both modes, matched images, and MuJoCo 3.3.7")
         previous = read_stage1c_reference(args.paired_stage1c_shard, gpu, args.shard_index, model_path, all_cases=True)
@@ -643,7 +695,7 @@ def main():
         deadline = time.monotonic() + args.timeout_seconds
         pending = cases[len(rows):]
         if args.eval_batch_size > 1 and pending:
-            batches = group_case_batches(pending, args.eval_batch_size)
+            batches = group_case_batches(pending, args.eval_batch_size, single_stochastic=bool(task_ids))
             pool_size = max(len(batch) for batch in batches)
             pool = SubprocSpatialEnvPool(
                 pool_size,

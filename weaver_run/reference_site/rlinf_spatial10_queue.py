@@ -60,9 +60,20 @@ def submit(
     evaluate_from=None,
     eval_batch_size=1,
     source_commit=None,
+    task_ids=None,
+    system_arm=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    if task_ids is not None:
+        from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+        task_ids = parse_task_ids(task_ids)
+        cli.require((mode in MODES and evaluate_from is None and match_generated_actions)
+                    or (mode == "rlinf-suite-p0-mj337" and evaluate_from is None),
+                    "Task filtering requires matched native training or the paired Spatial P0 evaluation")
+    if system_arm is not None:
+        from weaver_run.reference_site.rlinf_spatial10_run import verify_system_mode
+        verify_system_mode(system_arm, mode, task_ids, native_recipe)
     from weaver_run.reference_site.rlinf_spatial_modes import reference_arm
     if mode in MODES:
         reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
@@ -118,12 +129,18 @@ def submit(
             settings["fix_carry_chunk_reward"] = True
         if final_eval_only:
             settings["final_eval_only"] = True
+        if task_ids is not None:
+            settings["task_ids"] = list(task_ids)
+        if system_arm is not None:
+            settings["system_arm"] = system_arm
         if eval_batch_size > 1:
             settings["eval_batch_size"] = int(eval_batch_size)
         if source_root is not None:
             settings = {"evaluate_from": str(source_root), "final_eval_only": True}
             if eval_batch_size > 1:
                 settings["eval_batch_size"] = int(eval_batch_size)
+    elif mode == "rlinf-suite-p0-mj337" and task_ids is not None:
+        settings = {"task_ids": list(task_ids), "eval_batch_size": eval_batch_size}
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -197,6 +214,10 @@ def submit(
         argv.append("--fix-carry-chunk-reward")
     if final_eval_only:
         argv.append("--final-eval-only")
+    if task_ids is not None:
+        argv += ["--task-ids", ",".join(map(str, task_ids))]
+    if system_arm is not None:
+        argv += ["--system-arm", system_arm]
     if eval_batch_size > 1:
         argv += ["--eval-batch-size", str(int(eval_batch_size))]
     if source_root is not None:
@@ -209,6 +230,9 @@ def submit(
                      timeout=1200 if mode == "fair-short-batch" else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
+    if task_ids is not None:
+        cli.require(admission.get("task_ids") == list(task_ids) and admission.get("system_arm") == system_arm,
+                    "CPU training admission does not match requested task filter or system arm")
     if commit != branch_head and admission.get("rlinf_git_commit") != rlinf_commit:
         code = ("import sys; sys.path.insert(0, sys.argv[1]); "
                 "from weaver_run.reference_site.rlinf_spatial10_run import RLINF_COMMIT; print(RLINF_COMMIT)")

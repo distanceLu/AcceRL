@@ -265,21 +265,21 @@ def worker_pids(directory):
     return actors, rollouts
 
 
-def worker_mps_settings(entries):
-    valid_cap = b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100" in entries
+def worker_mps_settings(entries, expected_cap=100):
+    valid_cap = f"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE={expected_cap}".encode() in entries
     valid_pipe = b"CUDA_MPS_PIPE_DIRECTORY=" + mps_agent.PIPE.encode() in entries
     if not valid_cap or not valid_pipe:
         raise ValueError("Unexpected worker MPS cap or pipe")
-    return dict(client_cap_pct=100, authorized_pipe_matches=True)
+    return dict(client_cap_pct=expected_cap, authorized_pipe_matches=True)
 
 
-def record_workers(root, filename, coverage, owned, ipc, server):
+def record_workers(root, filename, coverage, owned, ipc, server, expected_cap=100):
     """Persist the first complete simultaneous registration, retaining only the two MPS settings."""
     rows = []
     for gpu, roles in coverage["by_gpu_host_pids"].items():
         for role, (pid,) in roles.items():
             proc = Path("/proc") / str(pid)
-            settings = worker_mps_settings((proc / "environ").read_bytes().split(b"\0"))
+            settings = worker_mps_settings((proc / "environ").read_bytes().split(b"\0"), expected_cap)
             rows.append(dict(gpu_index=int(gpu), role=role, host_pid=pid, namespace_pid=owned[pid],
                              pid_namespace=os.readlink(proc / "ns/pid"), **settings))
     receipt = dict(time_ns=time.time_ns(), server=server, ipc=ipc, authorized_pipe=mps_agent.PIPE,

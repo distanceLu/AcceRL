@@ -1,0 +1,57 @@
+"""Trace the task composition of a matched three-task native Spatial run."""
+import json
+from pathlib import Path
+
+
+def parse_task_ids(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [s.strip() for s in raw.split(",")]
+        if any(len(s) != 1 or s not in "0123456789" for s in items):
+            raise ValueError("Expected three comma-separated Spatial task IDs in 0..9")
+        raw = [int(s) for s in items]
+    if (not isinstance(raw, (tuple, list)) or len(raw) != 3
+            or any(type(v) is not int or not 0 <= v < 10 for v in raw) or len(set(raw)) != 3):
+        raise ValueError("Expected three distinct Spatial task IDs in 0..9")
+    return tuple(sorted(raw))
+
+
+def chunk_task_histogram(pre_reset_tasks, valid_actions, task_ids):
+    """Attribute each generated prefix to the task that supplied that chunk's observation."""
+    if len(pre_reset_tasks) != len(valid_actions):
+        raise ValueError("Chunk task IDs and environment batch lengths differ")
+    result = {}
+    for task, actions in zip(pre_reset_tasks, valid_actions):
+        task, actions = int(task), int(actions)
+        if task not in task_ids or actions < 0:
+            raise ValueError(f"Unexpected Spatial task {task} or negative action count {actions}")
+        result[task] = result.get(task, 0) + actions
+    return result
+
+
+def read_training_task_histogram(directory, task_ids, *, cutoff_ns):
+    """Use the same inclusive env-receipt cutoff as the actual training action budget."""
+    task_ids = parse_task_ids(task_ids)
+    by_task = {str(task): 0 for task in task_ids}
+    n_events = 0
+    for path in Path(directory).glob("worker-*.jsonl"):
+        with path.open(encoding="utf-8") as source:
+            for line in source:
+                if not line.endswith("\n"):
+                    continue
+                record = json.loads(line)
+                if record["event"] != "env" or record["time_ns"] > cutoff_ns:
+                    continue
+                counts = record.get("task_valid_actions")
+                if (not counts or not counts.keys() <= by_task.keys()
+                        or any(type(n) is not int or n < 0 for n in counts.values())
+                        or sum(counts.values()) != record["valid_actions"]):
+                    raise ValueError("Incomplete or out-of-scope native task action receipt")
+                for task, count in counts.items():
+                    by_task[task] += count
+                n_events += 1
+    if not all(by_task.values()):
+        raise ValueError("One or more selected tasks produced no valid actions")
+    return dict(task_ids=list(task_ids), by_task=by_task, env_events=n_events,
+                generated_valid_actions=sum(by_task.values()), cutoff_ns=cutoff_ns)

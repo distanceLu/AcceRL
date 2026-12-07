@@ -96,8 +96,23 @@ DEFAULT_FALLBACK_ARM = {
 }
 
 
+def verify_system_mode(system_arm, mode, task_ids, native_recipe):
+    from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
+    expected = {"partial": "async224carry", "sync": "sync224full"}.get(system_arm, "async224full")
+    if system_arm not in SYSTEM_ARMS or mode != expected or not task_ids or native_recipe != "tuned":
+        raise ValueError(f"System arm {system_arm!r} requires three tasks, tuned geometry, mode {expected}")
+
+
+def training_arm(mode, native_recipe, training_seed, system_arm):
+    arm = reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
+    if system_arm is not None:
+        # All matrix arms see the same per-update action slots, global and micro batch.
+        arm["micro_batch_size"] = 16
+    return arm
+
+
 def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, lr=None, value_lr=None,
-                        staleness_threshold=None, temperature_train=None, update_epoch=None):
+                        staleness_threshold=None, temperature_train=None, update_epoch=None, task_ids=None, system_arm=None):
     overrides = [
         f"runner.max_steps={int(max_steps)}",
         f"runner.save_interval={int(save_interval)}",
@@ -136,6 +151,11 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         if int(update_epoch) < 1:
             raise ValueError(f"update_epoch must be >= 1, got {update_epoch}")
         overrides.append(f"algorithm.update_epoch={int(update_epoch)}")
+    if task_ids is not None:
+        overrides.append("++env.train.task_id_filter=[" + ",".join(map(str, task_ids)) + "]")
+    if system_arm is not None:
+        from weaver_run.reference_site.rlinf_system_arms import system_hydra_overrides
+        overrides.extend(system_hydra_overrides(system_arm))
     return overrides
 
 
@@ -366,7 +386,7 @@ def summarize_paired_ab(path_a, path_b):
 def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None,
                   target_env_steps=1_000_000, save_interval=50, native_recipe="reference",
                   training_seed=None, match_generated_actions=False,
-                  temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False):
+                  temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False, task_ids=None, system_arm=None):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -396,7 +416,15 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         import mujoco
         if mujoco.__version__ != "3.3.7":
             raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
-        arms_to_check = [reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)]
+        arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm)]
+    shape = {"actor": 4, "env": 4, "rollout": 4}
+    placement = {"env,rollout,actor": "0-3"}
+    if system_arm is not None:
+        from weaver_run.reference_site.rlinf_system_arms import system_shape
+        verify_system_mode(system_arm, mode, task_ids, native_recipe)
+        shape = system_shape(system_arm)
+        if system_arm == "separated":
+            placement = {"actor": "0-1", "rollout": "2-3", "env": "2-3"}
     for arm in arms_to_check:
         candidates = [arm] + ([arm["fallback"]] if "fallback" in arm else [])
         for cand in candidates:
@@ -412,17 +440,19 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 staleness_threshold=staleness_threshold,
                 temperature_train=temperature_train,
                 update_epoch=update_epoch,
+                task_ids=task_ids, system_arm=system_arm,
             )
             with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
                 cfg = compose(config_name=PUBLIC_CONFIG_NAME, overrides=overrides)
                 OmegaConf.resolve(cfg)
-            rows_per_rank = int(cfg.actor.global_batch_size) // 4
+            rows_per_rank = int(cfg.actor.global_batch_size) // shape["actor"]
             if (
-                int(cfg.actor.global_batch_size) % 4 != 0
+                int(cfg.actor.global_batch_size) % shape["actor"] != 0
                 or rows_per_rank % int(cfg.actor.micro_batch_size) != 0
                 or int(cfg.actor.model.num_images_in_input) != 1
                 or bool(cfg.actor.model.use_proprio)
-                or dict(cfg.cluster.component_placement) != {"env,rollout,actor": "0-3"}
+                or dict(cfg.cluster.component_placement) != placement
+                or (task_ids is not None and tuple(cfg.env.train.task_id_filter) != tuple(task_ids))
                 or cfg.actor.enable_offload or cfg.rollout.enable_offload or cfg.env.enable_offload
                 or torch.cuda.is_initialized()
             ):
@@ -439,7 +469,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
 
                 if match_generated_actions:
                     from weaver_run.reference_site.rlinf_counters.matched import verify_native_hooks
-                    verify_native_hooks(mode, training_seed)
+                    verify_native_hooks(mode, training_seed, system_arm=system_arm)
                 if fix_carry_chunk_reward:
                     if mode != "async224carry":
                         raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
@@ -458,7 +488,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
                     from rlinf.envs.layout import EnvLayout
                     stages = int(cfg.rollout.pipeline_stage_num)
-                    geometry = RolloutGeometry(EnvLayout(cfg.env.train, 4, "env.train"), stages, 8, 4)
+                    geometry = RolloutGeometry(EnvLayout(cfg.env.train, shape["env"], "env.train"), stages, 8, shape["actor"])
                     if (int(cfg.runner.max_epochs) < int(cfg.runner.max_steps)
                         or int(cfg.runner.save_interval) != sched["save_interval"]
                         or stages != cand["pipeline_stage_num"] or cfg.actor.micro_batch_size != cand["micro_batch_size"]
@@ -491,8 +521,11 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         "checked_arms": checked_arms,
         **({"entry": cand["entry"], "resolved_overrides": overrides,
             "mujoco_version": mujoco.__version__, "schedule": sched} if mode in MODES else {}),
-        **({"engine": paired_engine, "episodes": 1000, "preprocess": "weaver"} if paired_engine else {}),
+        **({"engine": paired_engine, "episodes": 100 * len(task_ids) if task_ids else 1000,
+            "preprocess": "weaver"} if paired_engine else {}),
         "physical_gpu_uuids": list(GPU_UUIDS),
+        **({"task_ids": list(task_ids), "system_arm": system_arm, "component_placement": placement,
+            "world_sizes": shape} if task_ids is not None else {}),
     }
 
 
@@ -512,7 +545,8 @@ def _verify_inside_gpus(root):
     base_run.write_result(root / "gpu_binding.json", {"inventory": inventory.splitlines(), "cuda_uuids": torch_uuids})
 
 
-def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, preprocess, modes, weights=None, policy_step=0, eval_batch_size=1):
+def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, preprocess, modes, weights=None,
+                            policy_step=0, eval_batch_size=1, task_ids=None):
     evaluator = Path(__file__).with_name("rlinf_spatial_eval.py")
     num_shards = 4 if all_spatial_tasks else 1
 
@@ -533,11 +567,13 @@ def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, prepro
         ]
         if eval_batch_size > 1:
             cmd += ["--eval-batch-size", str(int(eval_batch_size))]
+        if task_ids is not None:
+            cmd += ["--task-ids", ",".join(map(str, task_ids))]
         if all_spatial_tasks:
             cmd.append("--all-spatial-tasks")
-        if tag == "paired_public_rlinf" or (weights is not None and preprocess == "weaver" and all_spatial_tasks):
+        if task_ids is not None or tag == "paired_public_rlinf" or (weights is not None and preprocess == "weaver" and all_spatial_tasks):
             cmd += ["--mujoco-337-package", str(MUJOCO_337)]
-            if list(modes) == ["greedy", "stochastic"]:
+            if task_ids is not None or list(modes) == ["greedy", "stochastic"]:
                 cmd += ["--paired-stage1c-shard", str(STAGE1C_ROOT / f"public_p0_weaver_shard{shard_idx}.json")]
         if weights is not None:
             cmd.extend(["--weights", str(weights)])
@@ -553,6 +589,12 @@ def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, prepro
     with ThreadPoolExecutor(max_workers=num_shards) as pool:
         shard_paths = list(pool.map(run_shard, range(num_shards)))
     merged = merge_eval_shards(shard_paths, modes)
+    if task_ids is not None:
+        expected = {(tid, state, m) for tid in task_ids for state in range(50) for m in modes}
+        actual = {(r["task_id"], r["initial_state_id"], r["mode"]) for r in merged["rows"]}
+        if expected != actual or len(merged["rows"]) != len(expected):
+            raise ValueError("Frozen evaluation did not cover every selected task/initial state/mode exactly once")
+        merged["task_ids"] = list(task_ids)
     summary_only = {k: v for k, v in merged.items() if k != "rows"}
     base_run.write_result(root / f"{tag}_full.json", merged)
     base_run.write_result(root / f"{tag}_summary.json", summary_only)
@@ -769,7 +811,8 @@ def _parse_arm_tb_metrics(arm_dir: Path, arm: dict):
     }
 
 
-def _invoke_inside(root, phase, extra_args=(), *, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=None, enable_gpu=True):
+def _invoke_inside(root, phase, extra_args=(), *, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=None,
+                   enable_gpu=True, system_arm=None):
     for name in ("tmp", "home", "cache", "libero-config"):
         (root / name).mkdir(parents=True, exist_ok=True)
     shutil.copyfile(BASE / "libero-config/config.yaml", root / "libero-config/config.yaml")
@@ -779,7 +822,13 @@ def _invoke_inside(root, phase, extra_args=(), *, model_dir=PUBLIC_MODEL, lora_d
         "--output", str(root), "--inside", phase, *extra_args,
     ]
     env = environment_for(root, enable_gpu, model_dir=model_dir, lora_dir=lora_dir, output_dir=output_dir or root)
-    subprocess.run(cmd, env=env, check=True)
+    if system_arm is not None:
+        if phase != "train-rlinf":
+            raise ValueError("System arm controls apply only to the training phase")
+        from weaver_run.reference_site.rlinf_system_arms import run_system_training
+        run_system_training(root, system_arm, cmd, env)
+    else:
+        subprocess.run(cmd, env=env, check=True)
 
 
 def _link_tensorboard(root):
@@ -811,6 +860,7 @@ def inner(root, args):
             temperature_train=args.temperature_train,
             update_epoch=args.update_epoch,
             fix_carry_chunk_reward=args.fix_carry_chunk_reward,
+            task_ids=args.task_ids, system_arm=args.system_arm,
         )))
         return
     _verify_inside_gpus(root)
@@ -819,7 +869,8 @@ def inner(root, args):
         return
     if phase == "paired-public-rlinf":
         _run_sharded_rlinf_eval(root, "paired_public_rlinf", config_name=PUBLIC_CONFIG_NAME,
-                              all_spatial_tasks=True, preprocess="weaver", modes=["greedy", "stochastic"])
+                               all_spatial_tasks=True, preprocess="weaver", modes=["greedy", "stochastic"],
+                               task_ids=args.task_ids, eval_batch_size=args.eval_batch_size)
         return
     if phase == "public-p0-rlinf":
         _run_sharded_rlinf_eval(
@@ -851,6 +902,10 @@ def inner(root, args):
                 env["ACCERL_MATCH_MODE"] = args.mode
             if args.fix_carry_chunk_reward:
                 env["ACCERL_FIX_CARRY_CHUNK_REWARD"] = "1"
+            if args.task_ids is not None:
+                env["ACCERL_TRAIN_TASK_IDS"] = ",".join(map(str, args.task_ids))
+            if args.system_arm is not None:
+                env["ACCERL_SYSTEM_ARM"] = args.system_arm
         command = [
             str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment" / entry),
             "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
@@ -870,6 +925,7 @@ def inner(root, args):
             modes=["greedy"] if intermediate else ["greedy", "stochastic"],
             weights=checkpoint, policy_step=args.policy_step,
             eval_batch_size=args.eval_batch_size,
+            task_ids=args.task_ids,
         )
         return
     raise ValueError(f"Unknown inside phase: {phase!r}")
@@ -897,11 +953,18 @@ def main():
     parser.add_argument("--fix-carry-chunk-reward", action="store_true")
     parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--eval-batch-size", type=int, default=1)
+    parser.add_argument("--task-ids")
+    parser.add_argument("--system-arm", choices=("scheduled", "mps", "colocated", "separated", "partial", "sync"))
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
     parser.add_argument("--hydra-override", action="append", default=[])
     args = parser.parse_args()
+    if args.task_ids is not None:
+        from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+        args.task_ids = parse_task_ids(args.task_ids)
+    if args.system_arm is not None:
+        verify_system_mode(args.system_arm, args.mode, args.task_ids, args.native_recipe)
     if args.eval_batch_size < 1:
         parser.error("--eval-batch-size must be >= 1")
     root = args.output.resolve()
@@ -916,6 +979,10 @@ def main():
         native_args += ["--update-epoch", str(args.update_epoch)]
     if args.fix_carry_chunk_reward:
         native_args.append("--fix-carry-chunk-reward")
+    if args.task_ids is not None:
+        native_args += ["--task-ids", ",".join(map(str, args.task_ids))]
+    if args.system_arm is not None:
+        native_args += ["--system-arm", args.system_arm]
 
     if args.inside:
         inner(root, args)
@@ -1000,7 +1067,12 @@ def main():
             phase = "paired-public-rlinf"
             mark(phase)
             t0 = time.monotonic()
-            _invoke_inside(root, phase)
+            extra = []
+            if args.task_ids is not None:
+                extra += ["--task-ids", ",".join(map(str, args.task_ids))]
+            if args.eval_batch_size > 1:
+                extra += ["--eval-batch-size", str(args.eval_batch_size)]
+            _invoke_inside(root, phase, extra)
             timings[phase] = round(time.monotonic() - t0, 2)
         elif args.mode == "probe-ab-p0":
             mark("task0-ab")
@@ -1081,7 +1153,7 @@ def main():
 
         elif args.mode == "train-1m" or args.mode in MODES:
             if args.mode in MODES:
-                arm = reference_arm(args.mode, native_recipe=args.native_recipe, training_seed=args.training_seed)
+                arm = training_arm(args.mode, args.native_recipe, args.training_seed, args.system_arm)
                 arm_source = "rlinf-upstream"
             else:
                 arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
@@ -1097,6 +1169,7 @@ def main():
                 staleness_threshold=args.staleness_threshold,
                 temperature_train=args.temperature_train,
                 update_epoch=args.update_epoch,
+                task_ids=args.task_ids, system_arm=args.system_arm,
             )
             base_run.write_result(root / "resolved_training_plan.json", {
                 "arm": arm,
@@ -1104,6 +1177,7 @@ def main():
                 "schedule": sched,
                 "overrides": overrides,
                 "final_eval_only": args.final_eval_only,
+                **({"task_ids": list(args.task_ids), "system_arm": args.system_arm} if args.task_ids else {}),
                 **({"eval_batch_size": args.eval_batch_size} if args.eval_batch_size > 1 else {}),
                 **({"fix_carry_chunk_reward": True} if args.fix_carry_chunk_reward else {}),
             })
@@ -1116,7 +1190,8 @@ def main():
             t0 = time.monotonic()
             train_started = time.time()
             try:
-                _invoke_inside(root, "train-rlinf", extra, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True)
+                _invoke_inside(root, "train-rlinf", extra, model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root,
+                               enable_gpu=True, system_arm=args.system_arm)
             finally:
                 hw_summary = telemetry.stop()
                 timings["train-rlinf"] = round(time.monotonic() - t0, 2)
@@ -1156,7 +1231,11 @@ def main():
                            for step in saved_steps]
                 if args.match_generated_actions:
                     cutoffs = [(row["global_step"], row["update_completed_ns"]) for row in matched]
-                actual_counts = counts_at_checkpoints(root / "rollout_counters", cutoffs)
+                world = 4
+                if args.system_arm is not None:
+                    from weaver_run.reference_site.rlinf_system_arms import system_shape
+                    world = system_shape(args.system_arm)["actor"]
+                actual_counts = counts_at_checkpoints(root / "rollout_counters", cutoffs, world_size=world)
                 if len(actual_counts) != len(saved_steps):
                     raise ValueError("Missing executed-action counts for a frozen RLinf checkpoint")
                 counts_by_step = dict(zip(saved_steps, actual_counts))
@@ -1171,6 +1250,13 @@ def main():
                                                          if item["global_step"] is not None), default=None),
                         "boundaries": matched, "milestones": action_targets,
                     })
+                if args.task_ids is not None:
+                    from weaver_run.reference_site.rlinf_counters.paper_task_subset import read_training_task_histogram
+                    histogram = read_training_task_histogram(root / "rollout_counters", args.task_ids,
+                                                             cutoff_ns=dict(cutoffs)[step_num])
+                    if histogram["generated_valid_actions"] != counts_by_step[step_num]["generated_valid_actions"]:
+                        raise ValueError("Task histogram disagrees with the global generated-action budget")
+                    base_run.write_result(root / "training_task_histogram.json", histogram)
             milestones = []
             steps_to_eval = [step_num] if args.final_eval_only else saved_steps
             for step in steps_to_eval:
@@ -1182,6 +1268,8 @@ def main():
                 extra = ["--weights", str(checkpoint), "--policy-step", str(step), "--mode", args.mode]
                 if args.eval_batch_size > 1:
                     extra += ["--eval-batch-size", str(args.eval_batch_size)]
+                if args.task_ids is not None:
+                    extra += ["--task-ids", ",".join(map(str, args.task_ids))]
                 if intermediate:
                     extra.append("--intermediate-eval")
                 _invoke_inside(root, "eval-final-rlinf", extra,

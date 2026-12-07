@@ -97,6 +97,13 @@ def observe_environment(env_class):
     import numpy as np
     import torch
     reset, chunk_step = env_class.reset, env_class.chunk_step
+    expected_tasks = None
+    if "ACCERL_TRAIN_TASK_IDS" in os.environ:
+        if __package__:
+            from .paper_task_subset import parse_task_ids, chunk_task_histogram
+        else:  # sitecustomize puts this directory first on the native worker's path.
+            from paper_task_subset import parse_task_ids, chunk_task_histogram
+        expected_tasks = parse_task_ids(os.environ["ACCERL_TRAIN_TASK_IDS"])
 
     @wraps(reset)
     def on_reset(env, env_idx=None, *args, **kwargs):
@@ -110,6 +117,11 @@ def observe_environment(env_class):
     @wraps(chunk_step)
     def on_chunk(env, *args, **kwargs):
         global _next_row
+        pre_reset_tasks = None
+        if expected_tasks and not env.is_eval:
+            if tuple(sorted(env.task_id_filter or ())) != expected_tasks:
+                raise ValueError("Native LIBERO task_id_filter differs from the admitted training subset")
+            pre_reset_tasks = tuple(env.task_ids)
         result = chunk_step(env, *args, **kwargs)
         if env.is_eval:
             return result
@@ -126,7 +138,10 @@ def observe_environment(env_class):
         _next_row += len(counts)
         ids += os.getpid() << 32
         infos[-1][TRACE] = torch.from_numpy(np.stack([ids, counts], axis=-1))
-        emit("env", simulator_actions=int(mask.size), valid_actions=int(counts.sum()))
+        task_fields = {}
+        if pre_reset_tasks is not None:
+            task_fields["task_valid_actions"] = chunk_task_histogram(pre_reset_tasks, counts, expected_tasks)
+        emit("env", simulator_actions=int(mask.size), valid_actions=int(counts.sum()), **task_fields)
         return result
 
     env_class.reset = on_reset

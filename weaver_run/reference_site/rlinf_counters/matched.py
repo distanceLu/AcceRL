@@ -5,7 +5,7 @@ from functools import wraps
 from pathlib import Path
 
 
-def verify_native_hooks(mode, training_seed):
+def verify_native_hooks(mode, training_seed, *, system_arm=None):
     """Exercise the same site import path with the real pinned RLinf classes, CPU-only."""
     import subprocess
     import sys
@@ -16,13 +16,24 @@ def verify_native_hooks(mode, training_seed):
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(observer), env.get("PYTHONPATH"))))
     if training_seed is not None:
         env["ACCERL_TRAINING_SEED"] = str(training_seed)
+    if system_arm is not None:
+        env["ACCERL_SYSTEM_ARM"] = system_arm
     runner = ("rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner" if mode.startswith("async")
               else "rlinf.runners.embodied_runner import EmbodiedRunner")
     script = f"from {runner} as Runner; from pathlib import Path; import torch; "
     script += "assert Path(Runner._save_checkpoint.__code__.co_filename).name == 'matched.py'; "
     if training_seed is not None:
-        script += ("from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker as Rollout; "
-                   "assert Path(Rollout.predict.__code__.co_filename).name == 'matched.py'; ")
+        script += "from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker as Rollout; "
+        if system_arm is not None:
+            script += ("assert Path(Rollout.predict.__code__.co_filename).name == 'system_gate.py'; "
+                       "assert Path(Rollout.predict.__wrapped__.__code__.co_filename).name == 'matched.py'; ")
+        else:
+            script += "assert Path(Rollout.predict.__code__.co_filename).name == 'matched.py'; "
+    if system_arm == "scheduled":
+        script += ("from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor as Actor; "
+                   "from rlinf.workers.rollout.hf.async_huggingface_worker import AsyncMultiStepRolloutWorker as AsyncRollout; "
+                   "assert Actor.run_training.__code__.co_name == 'train_with_receipt'; "
+                   "assert AsyncRollout.recv_from.__code__.co_name == 'governed_receive'; ")
     subprocess.run([sys.executable, "-B", "-c", script + "assert not torch.cuda.is_initialized()"],
                    env=env, check=True)
 
@@ -70,10 +81,12 @@ class UpdateCounts:
                             raise ValueError(f"Unexpected learner receipt at update {step}, rank {rank}")
                         rank_times[rank] = row["time_ns"]
         seed = os.environ.get("ACCERL_TRAINING_SEED")
-        if seed is not None and self.rollout_seeds != {rank: int(seed) + rank for rank in range(4)}:
+        ranks = 2 if os.environ.get("ACCERL_SYSTEM_ARM") == "separated" else 4
+        if seed is not None and self.rollout_seeds != {rank: int(seed) + rank for rank in range(ranks)}:
             raise ValueError("Missing or inconsistent per-rank rollout RNG receipts")
-        if set(rank_times) != set(range(4)):
-            raise ValueError(f"Missing four-rank receipts at update {step}: {sorted(rank_times)}")
+        if set(rank_times) != set(range(ranks)):
+            geometry = "two-rank" if ranks == 2 else "four-rank"
+            raise ValueError(f"Missing {geometry} learner receipts at update {step}: {sorted(rank_times)}")
         cutoff = max(rank_times.values())
         if cutoff <= self.last_cutoff:
             raise ValueError("Nonmonotonic learner completion time")

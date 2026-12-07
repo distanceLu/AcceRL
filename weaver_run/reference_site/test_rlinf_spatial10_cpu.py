@@ -88,6 +88,46 @@ class FakeCli:
 
 
 class RlinfSpatial10CpuTests(unittest.TestCase):
+    def test_paper_subset_is_pinned_in_queue_and_actual_training_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            original = cli.cpu
+            def admission(argv, **kwargs):
+                data = json.loads(original(argv, **kwargs))
+                data.update(task_ids=[5, 7, 8], system_arm="colocated")
+                return json.dumps(data)
+            opts = dict(mode="async224full", rlinf_commit=sp10_run.RLINF_COMMIT, native_recipe="tuned",
+                        match_generated_actions=True, task_ids="8,5,7", system_arm="colocated")
+            with patch.object(cli, "cpu", side_effect=admission):
+                sp10_queue.submit(cli, "paper", **opts)
+            argv = cli.created[0]["argv"]
+            self.assertEqual(argv[argv.index("--task-ids") + 1], "5,7,8")
+            self.assertEqual(argv[argv.index("--system-arm") + 1], "colocated")
+            with self.assertRaises(ValueError):
+                sp10_queue.submit(cli, "paper", **dict(opts, system_arm="separated"))
+            arm = sp10_run.training_arm("async224carry", "tuned", 41, "partial")
+            overrides = sp10_run.arm_hydra_overrides(arm, max_steps=10, save_interval=1, critic_warmup_steps=1,
+                                                      task_ids=(5, 7, 8), system_arm="partial")
+            self.assertIn("++env.train.task_id_filter=[5,7,8]", overrides)
+            self.assertIn("actor.micro_batch_size=16", overrides)
+
+    def test_paper_eval_rejects_duplicate_then_checks_150_cases_per_mode(self):
+        tasks, modes = (5, 7, 8), ["greedy", "stochastic"]
+        rows = [dict(task_id=t, initial_state_id=i, mode=m, success=True)
+                for t in tasks for i in range(50) for m in modes]
+        def simulate(cmd, **kwargs):
+            self.assertIn("--paired-stage1c-shard", cmd)
+            self.assertEqual(cmd[cmd.index("--task-ids") + 1], "5,7,8")
+            shard = int(cmd[cmd.index("--shard-index") + 1])
+            Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(dict(complete=True, rows=rows[shard::4])))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sp10_run.subprocess, "run", side_effect=simulate):
+            args = dict(config_name="test", all_spatial_tasks=True, preprocess="weaver", modes=modes, task_ids=tasks)
+            result = sp10_run._run_sharded_rlinf_eval(Path(tmp), "frozen", **args)
+            self.assertEqual(result["by_mode"]["stochastic"]["episodes"], 150)
+            rows[-1] = rows[0]
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                sp10_run._run_sharded_rlinf_eval(Path(tmp), "frozen", **args)
+
     def test_native_queue_pins_requested_source_without_passing_commit_to_old_script(self):
         head, old = "a" * 40, "b" * 40
         with tempfile.TemporaryDirectory() as tmp:

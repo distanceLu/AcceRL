@@ -53,23 +53,37 @@ class SavedFinalTests(unittest.TestCase):
             saved.load_saved_final(self.src, mode=self.mode)
 
     def test_reuses_terminal_weights_in_new_directory(self):
+        self.check_terminal_panel(list(range(10)), [])
+
+    def test_reuses_restricted_tasks_and_original_eval_batch(self):
+        record = json.loads((self.src / "experiment.json").read_bytes())
+        tasks = [5, 7, 8]
+        record["settings"].update(task_ids=tasks, eval_batch_size=8)
+        self.write("experiment.json", record)
+        path = self.src / "rollout_counters" / "worker-0.jsonl"
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        events[0]["task_valid_actions"] = {str(t): 7 for t in tasks}
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        self.check_terminal_panel(tasks, ["--task-ids", "5,7,8", "--eval-batch-size", "8"])
+
+    def check_terminal_panel(self, tasks, eval_flags):
         before = set(self.src.rglob("*"))
         modes = ["greedy", "stochastic"]
         def run_eval(root, phase, extra, **kwargs):
             self.assertEqual((root, phase), (self.dst, "eval-final-rlinf"))
-            self.assertEqual(extra, ["--weights", str(self.weights), "--policy-step", "1", "--mode", self.mode])
-            rows = [dict(task_id=t, initial_state_id=i, mode=m) for t in range(10) for i in range(50) for m in modes]
-            summary = dict(complete=True, total_episodes=1000, by_mode={m: {"episodes": 500} for m in modes})
+            self.assertEqual(extra, ["--weights", str(self.weights), "--policy-step", "1", "--mode", self.mode, *eval_flags])
+            rows = [dict(task_id=t, initial_state_id=i, mode=m) for t in tasks for i in range(50) for m in modes]
+            summary = dict(complete=True, total_episodes=len(rows), by_mode={m: {"episodes": 50 * len(tasks)} for m in modes})
             run.base_run.write_result(root / "frozen_final_rlinf_summary.json", summary)
             run.base_run.write_result(root / "frozen_final_rlinf_full.json", {**summary, "rows": rows})
             for i in range(4):
                 identity = dict(weights_path=str(self.weights), weights_sha256="a" * 64, policy_step=1,
-                                preprocess="weaver", modes=modes, shard_index=i)
+                                preprocess="weaver", modes=modes, shard_index=i, task_ids=tasks)
                 run.base_run.write_result(root / f"frozen_final_rlinf_shard{i}.json",
                                           dict(complete=True, identity=identity, load_audit=dict(strict=True, loaded_weights=True)))
         with patch.object(run, "_invoke_inside", side_effect=run_eval):
             summary = saved.evaluate(self.dst, self.src, self.mode)
-        self.assertEqual(1000, summary["total_episodes"])
+        self.assertEqual(100 * len(tasks), summary["total_episodes"])
         self.assertEqual(before, set(self.src.rglob("*")))
         record = json.loads((self.dst / "source_training.json").read_bytes())
         self.assertEqual(record["actual_action_counts"]["generated_valid_actions"], 21)

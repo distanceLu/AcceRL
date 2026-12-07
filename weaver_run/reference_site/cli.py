@@ -596,6 +596,8 @@ def main():
         from weaver_run.reference_site.spatial_fair import FAIR_MODES
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--source-commit', help='Full experiment commit on the published maintenance branch')
+        parser.add_argument('--task-ids', help='Three comma-separated LIBERO-Spatial IDs for training and frozen evaluation')
+        parser.add_argument('--system-arm', choices=('scheduled', 'mps', 'colocated', 'separated', 'partial', 'sync'))
         parser.add_argument('--id', dest='label', required=True)
         parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *MODES, *FAIR_MODES), required=True)
         parser.add_argument('--check-only', action='store_true')
@@ -648,6 +650,7 @@ def main():
                 final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from,
                 eval_batch_size=opts.eval_batch_size,
                 source_commit=opts.source_commit,
+                task_ids=opts.task_ids, system_arm=opts.system_arm,
             )
         print(json.dumps(result, indent=2))
         return
