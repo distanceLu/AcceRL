@@ -218,6 +218,24 @@ class ActionOnlyForwardTests(unittest.TestCase):
         self.assertTrue(torch.equal(logits_e1, logits_g1))
         self.assertTrue(torch.equal(val_e1, val_g1))
 
+        # Use a real pre-projector boundary and make the toy LM attend to patches.
+        ac.vla.vision_backbone = nn.Identity()
+        ac.vla.projector = ac.vla.vision
+        def mix_patches(embedded, patches, attention_mask):
+            shifted = embedded + patches.mean(dim=1, keepdim=True)
+            return torch.cat([shifted[:, :1], patches, shifted[:, 1:]], dim=1), None
+        with patch.object(ac.vla, "_build_multimodal_attention", side_effect=mix_patches):
+            with torch.no_grad():
+                direct = ac(b1)[0]
+                collected, _, raw = ac(b1, capture_vision_features=True)
+            torch.testing.assert_close(direct, collected, rtol=0, atol=0)
+            with patch.object(ac.vla.vision_backbone, "forward", side_effect=AssertionError("re-encoded")):
+                cached = ac(b1, vision_features=raw)[0]
+                torch.testing.assert_close(cached, direct, rtol=0, atol=0)
+                cached.square().sum().backward()
+            self.assertFalse(raw.requires_grad)
+            self.assertGreater(ac.vla.projector.weight.grad.abs().sum().item(), 0.)
+
 
 def _make_deferred_vote_fixture(model):
     store = SegmentReplay(256, FreshConfig.from_world_config({"backend": "model_free"}), rng=random.Random(7))

@@ -309,7 +309,8 @@ class ActorCritic(nn.Module):
             and inputs_batch["input_ids"].shape[0] == inputs_batch["pixel_values"].shape[0]
         )
 
-    def _forward_action_only(self, inputs_batch: Dict[str, Any], return_vit_out: bool = False):
+    def _forward_action_only(self, inputs_batch: Dict[str, Any], return_vit_out: bool = False, *,
+                             vision_features=None, capture_vision_features=False):
         """Skip 33-layer hidden-state tuples, full-sequence lm_head, and redundant CUDA syncs."""
         from contextlib import nullcontext
 
@@ -318,9 +319,14 @@ class ActorCritic(nn.Module):
         unpadded = bool(getattr(inputs_batch, "unpadded_action_layout", False))
         with ctx:
             embedded = self.vla.get_input_embeddings()(inputs_batch["input_ids"])
-            projected_patch_embeddings = self.vla._process_vision_features(
-                inputs_batch["pixel_values"].to(self.model_dtype), use_film=False
-            )
+            if capture_vision_features:
+                vision_features = self.vla.vision_backbone(inputs_batch["pixel_values"].to(self.model_dtype))
+            if vision_features is None:
+                projected_patch_embeddings = self.vla._process_vision_features(
+                    inputs_batch["pixel_values"].to(self.model_dtype), use_film=False
+                )
+            else:
+                projected_patch_embeddings = self.vla.projector(vision_features)
             if self.cfg.use_proprio and inputs_batch.get("proprio") is not None:
                 projected_patch_embeddings = self.vla._process_proprio_features(
                     projected_patch_embeddings,
@@ -375,11 +381,14 @@ class ActorCritic(nn.Module):
 
         actions_hidden_states = action_hidden.to(self.model_dtype)
         value = self._compute_value_from_hidden(actions_hidden_states.detach())
+        if capture_vision_features:
+            return action_logits, value.to(torch.float32), vision_features.detach()
         if return_vit_out:
             return action_logits, value.to(torch.float32), projected_patch_embeddings
         return action_logits, value.to(torch.float32)
 
-    def forward(self, inputs_batch: Dict[str, Any], return_vit_out=False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, inputs_batch: Dict[str, Any], return_vit_out=False, *,
+                vision_features=None, capture_vision_features=False):
         """
         Returns:
           action_logits: (B, NUM_ACTIONS_CHUNK * ACTION_DIM, n_action_bins)
@@ -391,7 +400,12 @@ class ActorCritic(nn.Module):
                 warnings.warn(f"inputs_batch missing key: {k}", UserWarning)
 
         if self._can_use_action_only_fast_path(inputs_batch):
-            return self._forward_action_only(inputs_batch, return_vit_out=return_vit_out)
+            if capture_vision_features and (vision_features is not None or return_vit_out):
+                raise ValueError("Specify one source and output layout for vision features")
+            return self._forward_action_only(inputs_batch, return_vit_out=return_vit_out,
+                                             vision_features=vision_features, capture_vision_features=capture_vision_features)
+        if vision_features is not None or capture_vision_features:
+            raise ValueError("Frozen vision feature reuse requires the native action-only path without FiLM")
 
         # 1. VLA前向传播获取隐藏状态和logits
         output = self._forward_vla(inputs_batch)

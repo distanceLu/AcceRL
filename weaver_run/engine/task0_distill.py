@@ -80,9 +80,38 @@ class MasterAdam:
 
 
 def pack_chunks(chunks, micro_batch):
+    import torch
     for offset in range(0, len(chunks), micro_batch):
         group = chunks[offset:offset + micro_batch]
-        yield combine_inputs([x[0] for x in group]), [x[1] for x in group]
+        features = None if group[0][3] is None else torch.cat([x[3] for x in group], dim=0)
+        yield combine_inputs([x[0] for x in group]), [x[1] for x in group], features
+
+
+def audit_vision_replay(model, calibration, micro_batch):
+    """Check the actual rollout/learner handoff against this model's native pixel forward."""
+    import torch
+    b1_max_diff = 0.
+    for batch, _, _, features in calibration:
+        if features is None or features.ndim != 3 or features.shape[0] != 1 or features.requires_grad:
+            raise ValueError("Expected detached single-observation visual patch features")
+        direct, cached = model(batch)[0], model(batch, vision_features=features)[0]
+        if not torch.isfinite(direct).all() or not torch.equal(direct, cached):
+            raise RuntimeError("Single-observation cached and direct action logits differ or are nonfinite")
+        b1_max_diff = max(b1_max_diff, (direct - cached).abs().max().item())
+    # The learner microbatch may select a different BF16 kernel for the visual backbone.
+    # Audit that effect separately from the identity test on the original rollout batch.
+    kl_sum = flips = tokens = 0
+    for batch, _, features in pack_chunks(calibration, micro_batch):
+        direct = model(batch)[0].double().log_softmax(-1)
+        cached = model(batch, vision_features=features)[0].double().log_softmax(-1)
+        kl_sum += (direct.exp() * (direct - cached)).sum().item()
+        flips += (direct.argmax(-1) != cached.argmax(-1)).sum().item()
+        tokens += direct.numel() // direct.shape[-1]
+    mean_kl = kl_sum / tokens
+    if not math.isfinite(mean_kl) or mean_kl > 0.02:
+        raise RuntimeError(f"Cached B=1 features shift native learner action distributions: KL={mean_kl}")
+    return dict(max_abs_logit_diff=b1_max_diff, native_to_cached_kl=mean_kl, top1_flip_fraction=flips/tokens,
+                action_token_count=tokens)
 
 
 def global_sum(values):
@@ -127,10 +156,27 @@ def run(args, runtime, rank, world):
                    provenance=runtime.provenance, started_unix=time.time())
     receipt_path = args.output / f"rank-{rank}.json"
     atomic_json(receipt_path, receipt)
+    replay_audit = []
+    bytes_per_chunk = 0
     with torch.no_grad():
         calibration = [runtime.next_chunk() for _ in range(args.chunks_per_rank)]
+        if args.reuse_student_vision:
+            import torch.distributed as dist
+            audit = audit_vision_replay(runtime.student, calibration, args.micro_batch)
+            audit["rank"] = rank
+            if args.reuse_teacher_vision:
+                teacher_audit = audit_vision_replay(runtime.teacher, calibration, args.micro_batch)
+                audit.update({"teacher_" + key: value for key, value in teacher_audit.items()})
+            features = calibration[0][3]
+            bytes_per_chunk = features.numel() * features.element_size()
+            audit.update(bytes_per_chunk=bytes_per_chunk, shape=list(features.shape), dtype=str(features.dtype))
+            del features
+            replay_audit = [None] * world
+            dist.all_gather_object(replay_audit, audit)
+            if rank == 0:
+                atomic_json(args.output / "vision_replay_audit.json", replay_audit)
         panel = [(batch, valid, runtime.teacher(batch)[0].detach())
-                 for batch, valid in pack_chunks(calibration, args.micro_batch)]
+                 for batch, valid, _ in pack_chunks(calibration, args.micro_batch)]
     before = monitor(runtime.student, panel)
     if before < 1e-7:
         raise ValueError("Initial teacher/student distributions are indistinguishable on the diagnostic panel")
@@ -138,7 +184,8 @@ def run(args, runtime, rank, world):
         atomic_json(args.output / "initial_panel.json", dict(reverse_kl=before, chunks=world * len(calibration)))
     del calibration
 
-    steps = effective_steps = total_actions = episodes = wins = 0
+    steps = effective_steps = total_actions = episodes = wins = reused_chunks = 0
+    torch.cuda.reset_peak_memory_stats()
     started = time.time()
     for step in range(1, args.updates + 1):
         # Reserve time for serializing the native snapshot. The outer worker separately budgets frozen eval.
@@ -151,17 +198,22 @@ def run(args, runtime, rank, world):
         local_actions = sum(x[1] for x in chunks)
         outcomes = [x[2] for x in chunks if x[2] is not None]
         actions, finished, successes = global_sum([local_actions, len(outcomes), sum(outcomes)])
+        rollout_seconds = time.monotonic() - started_step
         scale = effective_grad_scale(world, 7 * actions)
         local_kl = torch.zeros((), device="cuda", dtype=torch.float64)
-        for i, (batch, counts) in enumerate(pack_chunks(chunks, args.micro_batch)):
+        for i, (batch, counts, features) in enumerate(pack_chunks(chunks, args.micro_batch)):
+            if args.reuse_student_vision and features is None:
+                raise RuntimeError("Missing rollout vision features during training")
             last = (i + 1) * args.micro_batch >= len(chunks)
             with nullcontext() if last else student.no_sync():
                 with torch.no_grad():
-                    teacher_logits = runtime.teacher(batch)[0]
-                logits = student(batch)[0]
+                    teacher_logits = runtime.teacher(batch, vision_features=features if args.reuse_teacher_vision else None)[0]
+                logits = student(batch, vision_features=features)[0]
                 summed, _ = masked_reverse_kl_sum(logits, teacher_logits, counts)
                 (summed * scale).backward()
                 local_kl += summed.detach().double()
+            if features is not None:
+                reused_chunks += features.shape[0]
         norm = optimizer.step(1.).item()
         numerator, = global_sum([local_kl.item()])
         if not math.isfinite(numerator):
@@ -174,7 +226,7 @@ def run(args, runtime, rank, world):
         if rank == 0:
             row = dict(step=step, unix=time.time(), valid_actions=int(actions), total_actions=total_actions,
                        valid_tokens=int(actions)*7, reverse_kl=numerator/(7*actions), grad_norm=norm,
-                       seconds=time.monotonic()-started_step, episodes=episodes, successes=wins)
+                       seconds=time.monotonic()-started_step, rollout_seconds=rollout_seconds, episodes=episodes, successes=wins)
             with (args.output / "training_metrics.jsonl").open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps(row, allow_nan=False) + "\n")
             if step == 1 or step % 10 == 0:
@@ -184,6 +236,8 @@ def run(args, runtime, rank, world):
     if effective_steps == 0:
         raise RuntimeError("No nonzero optimizer update completed")
     after = monitor(runtime.student, panel)
+    total_reused, = global_sum([reused_chunks])
+    peak_memory = torch.cuda.max_memory_allocated()
     if rank == 0:
         runtime.save_student(args.output / "latest_weights.pt", steps)
         def state(path):
@@ -196,7 +250,8 @@ def run(args, runtime, rank, world):
             raise RuntimeError("Exported student did not change any trainable actor tensor")
     import torch.distributed as dist
     dist.barrier()
-    receipt.update(updates_completed=steps, effective_updates=effective_steps, finished_unix=time.time())
+    receipt.update(updates_completed=steps, effective_updates=effective_steps, finished_unix=time.time(),
+                   peak_training_allocated_bytes=peak_memory)
     atomic_json(receipt_path, receipt)
     dist.barrier()
     if rank == 0:
@@ -207,6 +262,10 @@ def run(args, runtime, rank, world):
                       final_panel_kl=after, changed_actor_tensors=changed,
                       trainable_actor_tensors=len(names), frozen_vision_tensors=len(runtime.frozen_vision_names),
                       changed_frozen_vision_tensors=changed_frozen, freeze_student_vision=args.freeze_student_vision,
+                      reuse_student_vision=args.reuse_student_vision, reuse_teacher_vision=args.reuse_teacher_vision,
+                      student_vision_reused_training_chunks=int(total_reused), student_vision_cache_bytes_per_chunk=bytes_per_chunk,
+                      teacher_vision_reused_training_chunks=int(total_reused) if args.reuse_teacher_vision else 0,
+                      vision_replay_audit=replay_audit, rank0_peak_training_allocated_bytes=peak_memory,
                       training_started_unix=started, completed_unix=time.time(),
                       stop_reason="target_updates" if steps == args.updates else "deadline",
                       checkpoint=str(args.output / "latest_weights.pt"))
@@ -224,11 +283,15 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=41)
     parser.add_argument("--freeze-student-vision", action="store_true")
+    parser.add_argument("--reuse-student-vision", action="store_true")
+    parser.add_argument("--reuse-teacher-vision", action="store_true")
     parser.add_argument("--deadline-unix", type=float, default=math.inf)
     args = parser.parse_args()
     if (not 0 < args.micro_batch <= args.chunks_per_rank or args.updates < 1
             or not math.isfinite(args.lr) or args.lr <= 0):
         parser.error("Require positive updates, lr and micro-batch <= chunks-per-rank")
+    if args.reuse_student_vision and not args.freeze_student_vision or args.reuse_teacher_vision and not args.reuse_student_vision:
+        parser.error("Student reuse requires frozen vision; teacher reuse also requires student reuse")
     if args.student.samefile(args.teacher):
         parser.error("Student and teacher checkpoints must differ")
     rank = int(os.environ["RANK"])
@@ -245,7 +308,8 @@ def main():
     try:
         args.output.mkdir(parents=True, exist_ok=True)
         runtime = Task0Runtime(args.student, args.teacher, rank=rank, world_size=world,
-                               seed=args.seed, deadline=args.deadline_unix, freeze_student_vision=args.freeze_student_vision)
+                               seed=args.seed, deadline=args.deadline_unix, freeze_student_vision=args.freeze_student_vision,
+                               reuse_student_vision=args.reuse_student_vision, reuse_teacher_vision=args.reuse_teacher_vision)
         try:
             run(args, runtime, rank, world)
         finally:

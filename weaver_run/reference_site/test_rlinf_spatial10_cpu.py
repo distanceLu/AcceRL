@@ -88,6 +88,44 @@ class FakeCli:
 
 
 class RlinfSpatial10CpuTests(unittest.TestCase):
+    def test_native_queue_pins_requested_source_without_passing_commit_to_old_script(self):
+        head, old = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp), commit=head)
+            with (patch.object(cli, "source_revision", create=True, return_value=old) as choose,
+                  patch.object(cli, "revision", return_value=old)):
+                receipt = sp10_queue.submit(cli, "historical", mode="sync224full", source_commit=old,
+                                            rlinf_commit=sp10_run.RLINF_COMMIT)
+                choose.assert_called_once_with(cli.CHECKOUT, head, old)
+                argv = cli.created[0]["argv"]
+                self.assertEqual(receipt["git_commit"], old)
+                self.assertEqual(Path(cli.created[0]["cwd"]).name, old)
+                self.assertNotIn("--source-commit", argv)
+                self.assertIn(argv + ["--check-only"], cli.cpu_calls)
+                with self.assertRaisesRegex(ValueError, "commit"):
+                    sp10_queue.submit(cli, "historical", mode="sync224full", source_commit=head,
+                                      rlinf_commit=sp10_run.RLINF_COMMIT)
+
+    def test_gpu_train_telemetry_accepts_optional_clock_and_records_measured_energy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = sp10_run.GpuTelemetryRecorder(Path(tmp) / "gpu_telemetry.jsonl")
+            sample = "4, 71, 1200, 100, 1485\n5, 72, 1300, 100, [N/A]\n6, 73, 1400, 100\n7, 74, 1500, 100, 1335"
+            no_power = sample.replace("1200, 100", "1200, [N/A]")
+            with (patch.object(sp10_run.subprocess, "check_output", side_effect=[sample, sample, no_power, sample]) as query,
+                  patch.object(sp10_run.time, "time", side_effect=[10., 12., 13., 15.]),
+                  patch.object(recorder._stop, "is_set", side_effect=[False] * 4 + [True]),
+                  patch.object(recorder._stop, "wait")):
+                recorder._run()
+            summary = recorder.stop()
+            row = json.loads(recorder.path.read_text().splitlines()[0])
+            self.assertIn("clocks.sm", query.call_args.args[0][1])
+            self.assertEqual(row["gpus"]["4"]["sm_clock_mhz"], 1485)
+            self.assertIsNone(row["gpus"]["5"]["sm_clock_mhz"])
+            self.assertIsNone(row["gpus"]["6"]["sm_clock_mhz"])
+            self.assertEqual(summary["samples"], 4)
+            self.assertEqual(summary["measured_energy_j"], 800)
+            self.assertEqual(summary["energy_coverage_s"], 2)
+
     def test_saved_final_admission_binds_source_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             cli = FakeCli(Path(tmp))

@@ -91,10 +91,17 @@ def open_env(payload):
 
 
 class Task0Runtime:
-    def __init__(self, student_path, teacher_path, *, rank, world_size, seed, deadline, freeze_student_vision=False):
+    def __init__(self, student_path, teacher_path, *, rank, world_size, seed, deadline, freeze_student_vision=False,
+                 reuse_student_vision=False, reuse_teacher_vision=False):
         import torch
 
         self.deadline = deadline
+        if reuse_student_vision and not freeze_student_vision:
+            raise ValueError("Feature reuse requires a frozen student vision backbone")
+        if reuse_teacher_vision and not reuse_student_vision:
+            raise ValueError("Teacher feature reuse requires student feature reuse")
+        self.reuse_student_vision = reuse_student_vision
+        self.reuse_teacher_vision = reuse_teacher_vision
         self.payload, student = frozen.load_snapshot(student_path, deadline)
         teacher_payload, teacher = frozen.load_snapshot(teacher_path, deadline)
         verify_recipes(student, teacher)
@@ -108,10 +115,21 @@ class Task0Runtime:
             parameter.requires_grad_(name in names)
         if freeze_student_vision and names != {n for n, p in self.student.named_parameters() if p.requires_grad}:
             raise ValueError("Trainable student parameters differ from the selected checkpoint parameters")
+        if reuse_student_vision and any(p.requires_grad for p in self.student.vla.vision_backbone.parameters()):
+            raise ValueError("Student vision backbone has trainable parameters")
+        shared_identity = None
+        if reuse_teacher_vision:
+            from weaver_run.engine.task0_vision_identity import verify_shared_vision
+            self.student.eval()
+            self.teacher.eval()
+            shared_identity = verify_shared_vision(self.payload, teacher_payload, student_model=self.student,
+                                                   teacher_model=self.teacher)
         self.env, protocol = open_env(self.payload)
         self.provenance = dict(student_sha256=student["sha256"], teacher_sha256=teacher["sha256"],
                                trainable_actor_tensors=len(names), freeze_student_vision=freeze_student_vision,
-                               frozen_vision_tensors=len(self.frozen_vision_names), training_rank=rank, **protocol)
+                               frozen_vision_tensors=len(self.frozen_vision_names), training_rank=rank,
+                               reuse_student_vision=reuse_student_vision, reuse_teacher_vision=reuse_teacher_vision,
+                               shared_vision_identity=shared_identity, **protocol)
         self.obs = None
         self.states = list(range(rank, 50, world_size))
         self.rng = random.Random(seed + rank)
@@ -135,13 +153,17 @@ class Task0Runtime:
         inp = prepare_one_obs(self.cfg, self.student.processor, self.obs, self.env.task_description, self.dtype)
         batch = self.student.prepare_inputs_batch([inp])
         with torch.no_grad():
-            logits, _ = self.student(batch)
+            features = None
+            if self.reuse_student_vision:
+                logits, _, features = self.student(batch, capture_vision_features=True)
+            else:
+                logits, _ = self.student(batch)
             _, _, actions = self.student.post_process(logits, deterministic=[False])
             actions = self.student.vla._unnormalize_actions(actions[0], self.cfg.unnorm_key).astype(np.float32)
         self.obs, n, finished = apply_chunk(self.env, actions)
         if finished is not None:
             self.obs = None
-        return batch, n, finished
+        return batch, n, finished, features
 
     def save_student(self, path, updates):
         """Publish only the new student; preserve the native evaluator's tensor contract."""
@@ -160,6 +182,10 @@ class Task0Runtime:
         manifest["metadata"]["distillation"]["updates"] = updates
         if self.frozen_vision_names:
             manifest["metadata"]["distillation"]["freeze_student_vision"] = True
+        if self.reuse_student_vision:
+            manifest["metadata"]["distillation"]["reuse_student_vision"] = True
+        if self.reuse_teacher_vision:
+            manifest["metadata"]["distillation"]["reuse_teacher_vision"] = True
         new = dict(self.payload, manifest=manifest, models={"policy": dict(state, state_dict=tensors)})
         temp = path.with_suffix(".incomplete")
         with temp.open("wb") as stream:

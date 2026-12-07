@@ -16,6 +16,7 @@ sys.path[:0] = [str(REPO), str(ENGINE)]
 from weaver_run.engine.frozen_policy_eval import APPROVED_GPUS, atomic_json, file_sha, load_snapshot
 from weaver_run.engine.spatial_action_comparison import ENGINE as MUJOCO_DIR, engine_overlay
 from weaver_run.git_version import revision
+from weaver_run.reference_site.rlinf_spatial10_run import GpuTelemetryRecorder
 from weaver_run.reference_site.task0_distill_queue import TIMEOUT_SECONDS, options, parameter_args, parse
 
 
@@ -28,6 +29,7 @@ def check_inputs(parameters):
     import torch
 
     inputs = {}
+    shared_vision_payloads = []
     for name in ("student", "teacher"):
         path = Path(parameters[name])
         if not any(path.is_relative_to(root) for root in ("/mnt/data/lcx1", "/cpfs01")):
@@ -39,6 +41,8 @@ def check_inputs(parameters):
             if not vision_count:
                 raise ValueError("No saved vision backbone tensors for the student freeze ablation")
             inputs[name]["frozen_vision_tensors"] = vision_count
+        if parameters.get("reuse_teacher_vision"):
+            shared_vision_payloads.append(data)
         del data
     student, teacher = (v["metadata"] for v in (inputs["student"], inputs["teacher"]))
     if (inputs["student"]["sha256"] == inputs["teacher"]["sha256"]
@@ -56,7 +60,11 @@ def check_inputs(parameters):
             raise ValueError(f"Missing Task 0 entry point {name}")
     if torch.cuda.is_initialized():
         raise RuntimeError("CPU admission initialized CUDA")
-    return dict(valid=True, cuda_initialized=False, inputs=inputs)
+    admission = dict(valid=True, cuda_initialized=False, inputs=inputs)
+    if shared_vision_payloads:
+        from weaver_run.engine.task0_vision_identity import verify_shared_vision
+        admission["shared_vision"] = verify_shared_vision(*shared_vision_payloads)
+    return admission
 
 
 def environment(root):
@@ -98,6 +106,24 @@ def paired_result(initial, teacher, final):
                 teacher_successes=sum(r["success"] for r in b.values()), student_final_successes=sum(r["success"] for r in c.values()),
                 gained=sum(not a[i]["success"] and c[i]["success"] for i in a),
                 lost=sum(a[i]["success"] and not c[i]["success"] for i in a))
+
+
+def verify_vision_reuse(training, parameters):
+    ranks = len(APPROVED_GPUS)
+    expected_chunks = ranks * parameters["chunks_per_rank"] * parameters["updates"]
+    audits = training.get("vision_replay_audit", [])
+    if (training.get("reuse_student_vision") is not True or training.get("world_size") != ranks
+            or training.get("student_vision_reused_training_chunks") != expected_chunks
+            or training.get("student_vision_cache_bytes_per_chunk", 0) <= 0
+            or len(audits) != ranks or {a.get("rank") for a in audits} != set(range(ranks))
+            or any(a.get("max_abs_logit_diff") != 0 for a in audits)):
+        raise ValueError("Student vision reuse counts or rollout-logit equivalence checks failed")
+    if parameters.get("reuse_teacher_vision") and (
+        training.get("reuse_teacher_vision") is not True
+        or training.get("teacher_vision_reused_training_chunks") != expected_chunks
+        or any(a.get("teacher_max_abs_logit_diff") != 0 for a in audits)
+    ):
+        raise ValueError("Teacher vision reuse counts or rollout-logit equivalence checks failed")
 
 
 def phase_run(root, phase, args, env, deadline):
@@ -161,7 +187,12 @@ def run(root, parameters):
         teacher = evaluate("teacher", parameters["teacher"], approved["teacher"]["sha256"])
         train_root = root / "train"
         train_args = [ENGINE / "task0_distill.py", "--output", train_root, *parameter_args(parameters)]
-        invoke("train", train_args, deadline - FINAL_EVAL_RESERVE)
+        telemetry = GpuTelemetryRecorder(root / "gpu_telemetry.jsonl")
+        telemetry.start()
+        try:
+            invoke("train", train_args, deadline - FINAL_EVAL_RESERVE)
+        finally:
+            atomic_json(root / "hardware_summary.json", telemetry.stop())
         training = json.loads((train_root / "training_result.json").read_bytes())
         if not 0 < training["updates_completed"] <= parameters["updates"]:
             raise ValueError("Missing optimizer updates")
@@ -171,6 +202,12 @@ def run(root, parameters):
             or training["changed_frozen_vision_tensors"] != 0
         ):
             raise ValueError("Frozen vision ablation did not complete with the admitted student backbone")
+        if parameters.get("reuse_student_vision"):
+            verify_vision_reuse(training, parameters)
+            result["student_vision_reused_training_chunks"] = training["student_vision_reused_training_chunks"]
+            result["student_vision_cache_bytes_per_chunk"] = training["student_vision_cache_bytes_per_chunk"]
+            if parameters.get("reuse_teacher_vision"):
+                result["teacher_vision_reused_training_chunks"] = training["teacher_vision_reused_training_chunks"]
         trained = train_root / "latest_weights.pt"
         final = evaluate("student_final", trained, file_sha(trained, deadline))
         result.update(status="completed", phase="done", paired=paired_result(initial, teacher, final),

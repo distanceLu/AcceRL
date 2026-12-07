@@ -59,6 +59,7 @@ def submit(
     final_eval_only=False,
     evaluate_from=None,
     eval_batch_size=1,
+    source_commit=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
@@ -132,6 +133,8 @@ def submit(
     if root.exists() or found:
         cli.require(record_path.is_file(), "Missing RLinf Spatial-10 experiment identity for this label")
         previous = json.loads(record_path.read_bytes())
+        cli.require(source_commit is None or previous.get("git_commit") == source_commit,
+                    "Requested commit differs from existing RLinf experiment")
         if settings is not None:
             cli.require(previous.get("settings") == settings, "Different rollout settings for existing label")
         cli.require(
@@ -155,7 +158,8 @@ def submit(
             return receipt
         cli.require(set(root.iterdir()) == {record_path}, "Output has artifacts without a queue row")
 
-    commit = cli.published(cli.CHECKOUT, push=not check_only)
+    branch_head = cli.published(cli.CHECKOUT, push=not check_only)
+    commit = cli.source_revision(cli.CHECKOUT, branch_head, source_commit) if source_commit is not None else branch_head
     runtime = cli.HOME / "library" / "rlinf-spatial10-code" / commit
     runtime.parent.mkdir(parents=True, exist_ok=True)
     if runtime.exists():
@@ -205,13 +209,17 @@ def submit(
                      timeout=1200 if mode == "fair-short-batch" else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
+    if commit != branch_head and admission.get("rlinf_git_commit") != rlinf_commit:
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "from weaver_run.reference_site.rlinf_spatial10_run import RLINF_COMMIT; print(RLINF_COMMIT)")
+        rlinf_commit = cli.cpu([cli.PYTHON, "-IB", "-c", code, str(runtime)], cwd=runtime).strip()
     cli.require(
         admission.get("valid") is True
         and admission.get("cuda_initialized") is False
         and admission.get("rlinf_git_commit") == rlinf_commit,
         "RLinf Spatial-10 CPU admission or pinned revision failed",
     )
-    cli.require(cli.published(cli.CHECKOUT) == commit, "Published maintenance branch changed during admission")
+    cli.require(cli.published(cli.CHECKOUT) == branch_head, "Published maintenance branch changed during admission")
     cli.revision(runtime, commit)
     if check_only:
         return dict(

@@ -196,7 +196,7 @@ def environment_for(root, gpu, *, model_dir=PUBLIC_MODEL, lora_dir=None, output_
 
 
 class GpuTelemetryRecorder:
-    """Background 1 Hz nvidia-smi recorder on the host for GPU 4-7 util and VRAM peaks."""
+    """Sample the four leased GPUs and integrate power over valid adjacent observations."""
 
     def __init__(self, path: Path, interval: float = 1.0):
         self.path = path
@@ -206,6 +206,8 @@ class GpuTelemetryRecorder:
         self.peaks_mib = {}
         self.util_sum = {}
         self.samples = 0
+        self.energy_j = 0.
+        self.energy_coverage_s = 0.
 
     def start(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -213,13 +215,16 @@ class GpuTelemetryRecorder:
         self._thread.start()
 
     def _run(self):
+        fields = "index,utilization.gpu,memory.used,power.draw"
+        include_clock = True
+        previous = None
         with self.path.open("a", encoding="utf-8", buffering=1) as fh:
             while not self._stop.is_set():
                 try:
                     out = subprocess.check_output(
                         [
                             "nvidia-smi",
-                            "--query-gpu=index,utilization.gpu,memory.used,power.draw",
+                            "--query-gpu=" + fields + (",clocks.sm" if include_clock else ""),
                             "--format=csv,noheader,nounits",
                             "-i", "4,5,6,7",
                         ],
@@ -237,19 +242,40 @@ class GpuTelemetryRecorder:
                                 pwr = float(parts[3])
                             except ValueError:
                                 pwr = None
-                            row["gpus"][idx] = {"util": util, "mem_mib": mem, "power_w": pwr}
+                            try:
+                                sm_clock = float(parts[4])
+                            except (IndexError, ValueError):
+                                sm_clock = None
+                            row["gpus"][idx] = {"util": util, "mem_mib": mem, "power_w": pwr,
+                                                "sm_clock_mhz": sm_clock}
                             self.peaks_mib[idx] = max(self.peaks_mib.get(idx, 0.0), mem)
                             self.util_sum[idx] = self.util_sum.get(idx, 0.0) + util
                     self.samples += 1
                     fh.write(json.dumps(row) + "\n")
+                    powers = [r["power_w"] for r in row["gpus"].values()]
+                    if (set(row["gpus"]) == {"4", "5", "6", "7"}
+                            and all(p is not None and math.isfinite(p) and p >= 0 for p in powers)):
+                        total = sum(powers)
+                        if previous is not None:
+                            elapsed = row["ts"] - previous[0]
+                            if 0 < elapsed <= self.interval + 5:
+                                self.energy_j += elapsed * (previous[1] + total) / 2
+                                self.energy_coverage_s += elapsed
+                        previous = (row["ts"], total)
+                    else:
+                        previous = None
+                except subprocess.CalledProcessError:
+                    # Drivers that reject the optional clock field still report power and memory.
+                    include_clock = False
+                    previous = None
                 except Exception:
-                    pass
+                    previous = None
                 self._stop.wait(self.interval)
 
     def stop(self):
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join()
         mean_util = {
             k: round(v / self.samples, 2) for k, v in self.util_sum.items()
         } if self.samples else {}
@@ -257,6 +283,8 @@ class GpuTelemetryRecorder:
             "samples": self.samples,
             "peak_mem_mib": {k: round(v, 1) for k, v in sorted(self.peaks_mib.items())},
             "mean_gpu_util_pct": dict(sorted(mean_util.items())),
+            "measured_energy_j": round(self.energy_j, 2) if self.energy_coverage_s else None,
+            "energy_coverage_s": round(self.energy_coverage_s, 2),
         }
 
 
