@@ -484,7 +484,7 @@ def _verify_inside_gpus(root):
     base_run.write_result(root / "gpu_binding.json", {"inventory": inventory.splitlines(), "cuda_uuids": torch_uuids})
 
 
-def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, preprocess, modes, weights=None, policy_step=0):
+def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, preprocess, modes, weights=None, policy_step=0, eval_batch_size=1):
     evaluator = Path(__file__).with_name("rlinf_spatial_eval.py")
     num_shards = 4 if all_spatial_tasks else 1
 
@@ -503,6 +503,8 @@ def _run_sharded_rlinf_eval(root, tag, *, config_name, all_spatial_tasks, prepro
             "--output", str(out_path),
             "--modes", *modes,
         ]
+        if eval_batch_size > 1:
+            cmd += ["--eval-batch-size", str(int(eval_batch_size))]
         if all_spatial_tasks:
             cmd.append("--all-spatial-tasks")
         if tag == "paired_public_rlinf" or (weights is not None and preprocess == "weaver" and all_spatial_tasks):
@@ -839,6 +841,7 @@ def inner(root, args):
             preprocess="weaver" if args.mode in MODES else "rlinf",
             modes=["greedy"] if intermediate else ["greedy", "stochastic"],
             weights=checkpoint, policy_step=args.policy_step,
+            eval_batch_size=args.eval_batch_size,
         )
         return
     raise ValueError(f"Unknown inside phase: {phase!r}")
@@ -865,11 +868,14 @@ def main():
     parser.add_argument("--update-epoch", type=int)
     parser.add_argument("--fix-carry-chunk-reward", action="store_true")
     parser.add_argument("--final-eval-only", action="store_true")
+    parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
     parser.add_argument("--hydra-override", action="append", default=[])
     args = parser.parse_args()
+    if args.eval_batch_size < 1:
+        parser.error("--eval-batch-size must be >= 1")
     root = args.output.resolve()
     native_args = ["--native-recipe", args.native_recipe]
     if args.training_seed is not None:
@@ -951,7 +957,10 @@ def main():
 
             mark("eval-final-rlinf")
             t0 = time.monotonic()
-            evaluate(root, args.evaluate_from, args.mode)
+            if args.eval_batch_size > 1:
+                evaluate(root, args.evaluate_from, args.mode, eval_batch_size=args.eval_batch_size)
+            else:
+                evaluate(root, args.evaluate_from, args.mode)
             timings[phase] = round(time.monotonic() - t0, 2)
         elif args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
             phase = "weaver-task5-p0" if args.mode == "task5-p0-mj337" else "weaver-suite-p0"
@@ -1067,6 +1076,7 @@ def main():
                 "schedule": sched,
                 "overrides": overrides,
                 "final_eval_only": args.final_eval_only,
+                **({"eval_batch_size": args.eval_batch_size} if args.eval_batch_size > 1 else {}),
                 **({"fix_carry_chunk_reward": True} if args.fix_carry_chunk_reward else {}),
             })
             _link_tensorboard(root)
@@ -1142,6 +1152,8 @@ def main():
                 mark(phase_name)
                 t0 = time.monotonic()
                 extra = ["--weights", str(checkpoint), "--policy-step", str(step), "--mode", args.mode]
+                if args.eval_batch_size > 1:
+                    extra += ["--eval-batch-size", str(args.eval_batch_size)]
                 if intermediate:
                     extra.append("--intermediate-eval")
                 _invoke_inside(root, "eval-final-rlinf", extra,

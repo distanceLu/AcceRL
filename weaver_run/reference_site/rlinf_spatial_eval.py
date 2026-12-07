@@ -3,10 +3,13 @@
 import argparse
 import hashlib
 import json
+import math
+import multiprocessing as mp
 import os
 from pathlib import Path
 import sys
 import time
+import traceback
 
 
 TASK0_POOL_SHA = "d6c90cf807e9ed78cab49de59fe56ade565b000e0c1dbd7d85e0b7d8a448204e"
@@ -110,6 +113,315 @@ def request_actions(model, observation, description, case):
     if actions.shape != (1, 8, 7) or tokens.shape != (1, 8, 7) or not np.isfinite(actions).all():
         raise ValueError("RLinf OFT returned an invalid action chunk or token layout")
     return actions[0], tokens[0]
+
+
+def request_actions_batch(model, observations, descriptions, deterministic):
+    import numpy as np
+    import torch
+
+    bsz = len(observations)
+    batch = {
+        key: torch.from_numpy(np.stack([obs[key] for obs in observations], axis=0))
+        for key in observations[0]
+    }
+    batch["task_descriptions"] = list(descriptions)
+    with torch.inference_mode():
+        actions, info = model.predict_action_batch(
+            env_obs=batch,
+            do_sample=not deterministic,
+            temperature=1.0,
+            top_k=0,
+            calculate_logprobs=False,
+            calculate_values=False,
+        )
+    actions = torch.as_tensor(actions).detach().float().cpu().numpy()
+    tokens = info["forward_inputs"]["action_tokens"].detach().cpu().numpy()
+    if actions.shape != (bsz, 8, 7) or tokens.shape != (bsz, 8, 7) or not np.isfinite(actions).all():
+        raise ValueError(f"RLinf OFT returned an invalid batched action chunk: {actions.shape}, {tokens.shape}")
+    return actions, tokens
+
+
+def group_case_batches(cases, batch_size):
+    """Partition ordered cases into contiguous same-(task_id, mode) batches of size <= batch_size."""
+    if batch_size < 1:
+        raise ValueError(f"eval_batch_size must be >= 1, got {batch_size}")
+    batches = []
+    current = []
+    current_key = None
+    for case in cases:
+        key = (int(case.get("task_id", 0)), case["mode"])
+        if current and (key != current_key or len(current) >= batch_size):
+            batches.append(current)
+            current = []
+        current.append(case)
+        current_key = key
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _env_worker_main(conn, weaver_root_str, preprocess_mode, mujoco_337_str, all_spatial_tasks):
+    env = None
+    current_tid = None
+    try:
+        # Env workers use CPU MuJoCo + hardware EGL via inherited MUJOCO_EGL_DEVICE_ID /
+        # ACCERL_RENDER_BINDING. Clearing CUDA_VISIBLE_DEVICES prevents robosuite 1.4 from
+        # rejecting non-zero EGL ordinals against a single-GPU UUID mask and ensures zero CUDA VRAM use.
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+        os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+        os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+        weaver_root = Path(weaver_root_str).resolve()
+        sys.path[:] = [p for p in sys.path if Path(p).resolve() != weaver_root]
+        sys.path.insert(0, str(weaver_root / "weaver_run" / "engine"))
+        LiberoEnvWrapper = wire_native_and_weaver(weaver_root)
+        from environment_rendering import verify_environment_renderer
+        from initial_state_env import initial_state_pool_metadata, reset_with_initial_state
+
+        if mujoco_337_str:
+            from weaver_run.reference_site.weaver_spatial_p0_eval import engine_identity
+            engine_identity(Path(mujoco_337_str))
+
+        class SpatialInputEnv(LiberoEnvWrapper):
+            def _prepare_obs(self, raw):
+                return native_observation(raw, preprocess=preprocess_mode)
+
+        renderer_info = None
+        verified_tasks = set()
+        steps = 0
+        total_return = 0.0
+        conn.send(("ready", None))
+
+        while True:
+            msg = conn.recv()
+            cmd = msg[0]
+            if cmd == "close":
+                break
+            if cmd == "reset":
+                _, tid, state_id, env_seed, expected_state_hash, pair_id = msg
+                if current_tid != tid:
+                    if env is not None:
+                        env.close()
+                        env = None
+                    env = SpatialInputEnv(
+                        benchmark_name="libero_spatial",
+                        task_id=tid,
+                        image_size=224,
+                        render_mode="rgb_array",
+                    )
+                    current_tid = tid
+                    if renderer_info is None:
+                        renderer_info = verify_environment_renderer()
+                    if tid not in verified_tasks:
+                        pool = initial_state_pool_metadata(env)
+                        if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
+                            raise ValueError(f"Simulator or initial states differ for task {tid}")
+                        if tid == 0 and not all_spatial_tasks and pool["sha256"] != TASK0_POOL_SHA:
+                            raise ValueError("Task 0 initial-state pool SHA differs from reference")
+                        verified_tasks.add(tid)
+                obs, reset_info = reset_with_initial_state(env, state_id, env_seed)
+                if reset_info["reset_env_steps"] != 10 or (
+                    expected_state_hash is not None
+                    and reset_info["initial_state_hash"] != expected_state_hash
+                ):
+                    raise ValueError(f"Reset differs from the paired evaluation protocol: {pair_id}")
+                steps = 0
+                total_return = 0.0
+                conn.send(("reset_ok", obs, reset_info, env.task_description, renderer_info))
+            elif cmd == "step_chunk":
+                _, actions = msg
+                done_payload = None
+                obs = None
+                for action in actions:
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    steps += 1
+                    total_return += float(reward)
+                    if not math.isfinite(total_return):
+                        raise ValueError("Nonfinite evaluation return")
+                    if terminated or truncated:
+                        if truncated and not terminated and steps != 220:
+                            raise ValueError("Unexpected early truncation")
+                        done_payload = dict(
+                            steps=steps,
+                            episode_return=total_return,
+                            success=bool(info["is_success"]),
+                            termination="success" if info["is_success"] else "horizon" if truncated else "terminated",
+                        )
+                        break
+                    if steps == 220:
+                        raise ValueError("Spatial environment did not truncate at action 220")
+                conn.send(("step_ok", obs, done_payload))
+            else:
+                raise ValueError(f"Unknown env worker command: {cmd!r}")
+    except BaseException as exc:
+        try:
+            conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"))
+        except Exception:
+            pass
+    finally:
+        if env is not None:
+            try:
+                env.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class SubprocSpatialEnvPool:
+    """Spawned CPU/EGL environment worker pool for batched GPU evaluation."""
+
+    def __init__(self, num_workers, weaver_root, preprocess_mode, mujoco_337_package, all_spatial_tasks, deadline):
+        ctx = mp.get_context("spawn")
+        self._conns = []
+        self._procs = []
+        mujoco_str = str(mujoco_337_package) if mujoco_337_package else None
+        try:
+            for _ in range(num_workers):
+                parent_conn, child_conn = ctx.Pipe(duplex=True)
+                proc = ctx.Process(
+                    target=_env_worker_main,
+                    args=(child_conn, str(weaver_root), preprocess_mode, mujoco_str, bool(all_spatial_tasks)),
+                    daemon=True,
+                )
+                proc.start()
+                child_conn.close()
+                self._conns.append(parent_conn)
+                self._procs.append(proc)
+            for idx in range(num_workers):
+                tag, payload = self._recv(idx, deadline)
+                if tag != "ready":
+                    raise RuntimeError(f"Eval env worker {idx} failed to initialize: {payload}")
+        except BaseException:
+            self.close()
+            raise
+
+    def _recv(self, idx, deadline):
+        conn = self._conns[idx]
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Frozen evaluation timed out waiting for environment worker")
+            if conn.poll(min(1.0, remaining)):
+                msg = conn.recv()
+                if msg[0] == "error":
+                    raise RuntimeError(f"Eval env worker {idx} error: {msg[1]}")
+                return msg
+            if not self._procs[idx].is_alive():
+                raise RuntimeError(
+                    f"Eval env worker {idx} exited unexpectedly with code {self._procs[idx].exitcode}"
+                )
+
+    def reset_batch(self, cases, reference, deadline):
+        for idx, case in enumerate(cases):
+            tid = int(case.get("task_id", 0))
+            expected_hash = reference.get(case["pair_id"]) if reference else None
+            self._conns[idx].send(("reset", tid, case["initial_state_id"], case["env_seed"], expected_hash, case["pair_id"]))
+        results = []
+        for idx in range(len(cases)):
+            tag, obs, reset_info, desc, renderer_info = self._recv(idx, deadline)
+            if tag != "reset_ok":
+                raise RuntimeError(f"Unexpected reset reply from worker {idx}: {tag}")
+            results.append((obs, reset_info, desc, renderer_info))
+        return results
+
+    def step_batch(self, worker_indices, actions_batch, deadline):
+        for idx, actions in zip(worker_indices, actions_batch):
+            self._conns[idx].send(("step_chunk", actions))
+        results = []
+        for idx in worker_indices:
+            tag, obs, done_payload = self._recv(idx, deadline)
+            if tag != "step_ok":
+                raise RuntimeError(f"Unexpected step reply from worker {idx}: {tag}")
+            results.append((obs, done_payload))
+        return results
+
+    def close(self):
+        for conn in self._conns:
+            try:
+                conn.send(("close",))
+            except Exception:
+                pass
+        for proc in self._procs:
+            try:
+                proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=2)
+            except Exception:
+                pass
+        for conn in self._conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._conns.clear()
+        self._procs.clear()
+
+
+def run_cases_batched(pool, model, batch_cases, deadline, device="cuda", *,
+                      action_batch_fn=request_actions_batch, reference=None):
+    import numpy as np
+    import torch
+
+    if not batch_cases:
+        return [], None
+    deterministic = bool(batch_cases[0]["deterministic"])
+    if any(bool(c["deterministic"]) != deterministic for c in batch_cases):
+        raise ValueError("Batched cases must share the same deterministic mode")
+
+    torch.manual_seed(batch_cases[0]["action_seed"])
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(batch_cases[0]["action_seed"])
+
+    resets = pool.reset_batch(batch_cases, reference, deadline)
+    observations = [r[0] for r in resets]
+    reset_infos = [r[1] for r in resets]
+    descriptions = [r[2] for r in resets]
+    renderer_info = next((r[3] for r in resets if r[3] is not None), None)
+
+    chunks = [0] * len(batch_cases)
+    token_hashes = [hashlib.sha256() for _ in batch_cases]
+    completed = [None] * len(batch_cases)
+    active = list(range(len(batch_cases)))
+
+    while active:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Frozen evaluation timed out")
+        actions_batch, tokens_batch = action_batch_fn(
+            model,
+            [observations[i] for i in active],
+            [descriptions[i] for i in active],
+            deterministic,
+        )
+        for pos, slot in enumerate(active):
+            chunks[slot] += 1
+            token_hashes[slot].update(np.ascontiguousarray(tokens_batch[pos]).tobytes())
+        step_results = pool.step_batch(active, actions_batch, deadline)
+        next_active = []
+        for slot, (next_obs, done_payload) in zip(active, step_results):
+            if done_payload is not None:
+                completed[slot] = dict(
+                    batch_cases[slot],
+                    initial_state_hash=reset_infos[slot]["initial_state_hash"],
+                    reset_env_steps=reset_infos[slot]["reset_env_steps"],
+                    steps=done_payload["steps"],
+                    action_chunks=chunks[slot],
+                    action_tokens_sha256=token_hashes[slot].hexdigest(),
+                    episode_return=done_payload["episode_return"],
+                    success=done_payload["success"],
+                    termination=done_payload["termination"],
+                )
+            else:
+                observations[slot] = next_obs
+                next_active.append(slot)
+        active = next_active
+
+    if any(row is None for row in completed):
+        raise AssertionError("Batched episode finished without a terminal record")
+    return completed, renderer_info
 
 
 def run_case(env, model, case, deadline, device="cuda", *, action_fn=request_actions, expected_state_hash=None):
@@ -234,11 +546,14 @@ def main():
     parser.add_argument("--paired-stage1c-shard", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--modes", nargs="+", choices=["greedy", "stochastic"], default=["greedy"])
+    parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--override", action="append", default=[], help="Extra Hydra override(s)")
     parser.add_argument("--timeout-seconds", type=int, default=7200)
     args = parser.parse_args()
     if (args.weights is None) != (args.policy_step == 0) or args.policy_step < 0:
         parser.error("Supply --weights and a positive --policy-step together for the endpoint")
+    if args.eval_batch_size < 1:
+        parser.error("--eval-batch-size must be >= 1")
 
     weaver_root = args.weaver_root.resolve()
     sys.path[:] = [p for p in sys.path if Path(p).resolve() != weaver_root]
@@ -294,6 +609,8 @@ def main():
     reference = {}
     if engine:
         identity["engine"] = engine
+    if args.eval_batch_size > 1:
+        identity["eval_batch_size"] = args.eval_batch_size
     if args.paired_stage1c_shard:
         if not engine or args.modes != ["greedy", "stochastic"] or args.preprocess != "weaver":
             raise ValueError("Full paired Spatial evaluation requires both modes, matched images, and MuJoCo 3.3.7")
@@ -320,38 +637,75 @@ def main():
         return
 
     envs = {}
+    pool = None
     verified_renderer = False
     try:
         deadline = time.monotonic() + args.timeout_seconds
-        for case in cases[len(rows):]:
-            tid = int(case.get("task_id", 0))
-            if tid not in envs:
-                env = SpatialInputEnv(benchmark_name="libero_spatial", task_id=tid, image_size=224, render_mode="rgb_array")
-                if not verified_renderer:
-                    result["renderer"] = verify_environment_renderer()
+        pending = cases[len(rows):]
+        if args.eval_batch_size > 1 and pending:
+            batches = group_case_batches(pending, args.eval_batch_size)
+            pool_size = max(len(batch) for batch in batches)
+            pool = SubprocSpatialEnvPool(
+                pool_size,
+                weaver_root,
+                preprocess_mode,
+                args.mujoco_337_package,
+                args.all_spatial_tasks,
+                deadline,
+            )
+            for batch_cases in batches:
+                batch_rows, renderer_info = run_cases_batched(
+                    pool,
+                    model,
+                    batch_cases,
+                    deadline,
+                    reference=reference,
+                )
+                if not verified_renderer and renderer_info is not None:
+                    result["renderer"] = renderer_info
                     verified_renderer = True
-                pool = initial_state_pool_metadata(env)
-                if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
-                    raise ValueError(f"Simulator or initial states differ for task {tid}")
-                if tid == 0 and not args.all_spatial_tasks and pool["sha256"] != TASK0_POOL_SHA:
-                    raise ValueError("Task 0 initial-state pool SHA differs from reference")
-                envs[tid] = env
-            row = run_case(envs[tid], model, case, deadline, expected_state_hash=reference.get(case["pair_id"]))
-            rows.append(row)
-            atomic_json(args.output, result)
-            if len(rows) % 10 == 0 or len(rows) == len(cases):
+                rows.extend(batch_rows)
+                atomic_json(args.output, result)
+                tid = int(batch_cases[0].get("task_id", 0))
+                succ_batch = sum(1 for r in batch_rows if r["success"])
                 print(
-                    f"[shard {args.shard_index}/{args.num_shards} {args.preprocess}] "
-                    f"{len(rows)}/{len(cases)} T{tid} {case['pair_id']} "
-                    f"success={row['success']} steps={row['steps']}",
+                    f"[shard {args.shard_index}/{args.num_shards} {args.preprocess} bs={len(batch_cases)}] "
+                    f"{len(rows)}/{len(cases)} T{tid} {batch_cases[0]['mode']} "
+                    f"batch_wins={succ_batch}/{len(batch_rows)}",
                     flush=True,
                 )
+        else:
+            for case in pending:
+                tid = int(case.get("task_id", 0))
+                if tid not in envs:
+                    env = SpatialInputEnv(benchmark_name="libero_spatial", task_id=tid, image_size=224, render_mode="rgb_array")
+                    if not verified_renderer:
+                        result["renderer"] = verify_environment_renderer()
+                        verified_renderer = True
+                    pool_meta = initial_state_pool_metadata(env)
+                    if pool_meta["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
+                        raise ValueError(f"Simulator or initial states differ for task {tid}")
+                    if tid == 0 and not args.all_spatial_tasks and pool_meta["sha256"] != TASK0_POOL_SHA:
+                        raise ValueError("Task 0 initial-state pool SHA differs from reference")
+                    envs[tid] = env
+                row = run_case(envs[tid], model, case, deadline, expected_state_hash=reference.get(case["pair_id"]))
+                rows.append(row)
+                atomic_json(args.output, result)
+                if len(rows) % 10 == 0 or len(rows) == len(cases):
+                    print(
+                        f"[shard {args.shard_index}/{args.num_shards} {args.preprocess}] "
+                        f"{len(rows)}/{len(cases)} T{tid} {case['pair_id']} "
+                        f"success={row['success']} steps={row['steps']}",
+                        flush=True,
+                    )
         result["complete"] = True
         by_mode, per_task = summarize_rows(rows, args.modes)
         result["by_mode"] = by_mode
         result["per_task"] = per_task
         atomic_json(args.output, result)
     finally:
+        if pool is not None:
+            pool.close()
         for env in envs.values():
             try:
                 env.close()

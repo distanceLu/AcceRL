@@ -44,7 +44,7 @@ def load_saved_final(source_root, *, mode):
                 action_budget=budget, actual_action_counts=counts)
 
 
-def evaluate(root, source_root, mode):
+def evaluate(root, source_root, mode, *, eval_batch_size=1):
     from weaver_run.reference_site import rlinf_spatial10_run as run
 
     root = Path(root).resolve()
@@ -57,7 +57,10 @@ def evaluate(root, source_root, mode):
     step = training["global_step"]
     weights = training["full_weights"]
     start = time.monotonic()
-    run._invoke_inside(root, "eval-final-rlinf", ["--weights", weights, "--policy-step", str(step), "--mode", mode],
+    eval_extra = ["--weights", weights, "--policy-step", str(step), "--mode", mode]
+    if eval_batch_size > 1:
+        eval_extra += ["--eval-batch-size", str(int(eval_batch_size))]
+    run._invoke_inside(root, "eval-final-rlinf", eval_extra,
                        model_dir=run.PUBLIC_MODEL, output_dir=root, enable_gpu=True)
     seconds = time.monotonic() - start
     summary = json.loads((root / "frozen_final_rlinf_summary.json").read_bytes())

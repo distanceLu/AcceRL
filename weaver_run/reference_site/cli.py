@@ -619,6 +619,8 @@ def main():
                             help='Override algorithm.update_epoch')
         parser.add_argument('--fix-carry-chunk-reward', action='store_true',
                             help='Mask post-done sub-step rewards and align terminal reward with auto_reset done[:, -1]')
+        parser.add_argument('--eval-batch-size', type=int, default=1,
+                            help='Batched parallel env count per GPU during frozen RLinf evaluation')
         opts = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
@@ -643,6 +645,7 @@ def main():
                 temperature_train=opts.temperature_train, update_epoch=opts.update_epoch,
                 fix_carry_chunk_reward=opts.fix_carry_chunk_reward,
                 final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from,
+                eval_batch_size=opts.eval_batch_size,
             )
         print(json.dumps(result, indent=2))
         return

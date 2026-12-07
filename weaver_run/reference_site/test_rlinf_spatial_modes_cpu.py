@@ -276,3 +276,89 @@ class SpatialModesTests(unittest.TestCase):
                 queue.submit(cli, "fixed-carry", **dict(args, temperature_train=1.0))
             with self.assertRaises(ValueError):
                 queue.submit(cli, "bad-fix-sync", **dict(args, mode="sync224full"))
+
+    def test_eval_batch_grouping_batched_loop_and_queue_admission(self):
+        import numpy as np
+        from weaver_run.reference_site import rlinf_spatial_eval as sp_eval
+
+        cases = [
+            {"task_id": 0, "initial_state_id": i, "mode": "greedy", "deterministic": True,
+             "env_seed": 100 + i, "action_seed": 200 + i, "pair_id": f"r0:t0:s{i}:greedy"}
+            for i in range(5)
+        ] + [
+            {"task_id": 1, "initial_state_id": i, "mode": "greedy", "deterministic": True,
+             "env_seed": 300 + i, "action_seed": 400 + i, "pair_id": f"r0:t1:s{i}:greedy"}
+            for i in range(3)
+        ] + [
+            {"task_id": 1, "initial_state_id": 0, "mode": "stochastic", "deterministic": False,
+             "env_seed": 500, "action_seed": 600, "pair_id": "r0:t1:s0:stochastic"}
+        ]
+        batches = sp_eval.group_case_batches(cases, 3)
+        self.assertEqual([len(b) for b in batches], [3, 2, 3, 1])
+        self.assertEqual([c["pair_id"] for b in batches for c in b], [c["pair_id"] for c in cases])
+
+        class FakePool:
+            def __init__(self, target_chunks):
+                self.target_chunks = target_chunks
+                self.counts = {}
+
+            def reset_batch(self, batch_cases, reference, deadline):
+                self.counts = {i: 0 for i in range(len(batch_cases))}
+                return [
+                    ({"main_images": np.zeros((4, 4, 3), dtype=np.uint8)},
+                     {"initial_state_hash": f"h{c['initial_state_id']}", "reset_env_steps": 10},
+                     f"task {c['task_id']}",
+                     {"backend": "egl"})
+                    for c in batch_cases
+                ]
+
+            def step_batch(self, worker_indices, actions_batch, deadline):
+                out = []
+                for idx in worker_indices:
+                    self.counts[idx] += 1
+                    if self.counts[idx] >= self.target_chunks[idx]:
+                        done = dict(
+                            steps=self.counts[idx] * 8,
+                            episode_return=float(idx % 2),
+                            success=bool(idx % 2),
+                            termination="success" if idx % 2 else "horizon",
+                        )
+                        out.append((None, done))
+                    else:
+                        out.append(({"main_images": np.ones((4, 4, 3), dtype=np.uint8)}, None))
+                return out
+
+        observed_batch_sizes = []
+
+        def fake_action_batch(model, observations, descriptions, deterministic):
+            bsz = len(observations)
+            observed_batch_sizes.append(bsz)
+            return np.zeros((bsz, 8, 7), dtype=np.float32), np.arange(bsz * 56).reshape(bsz, 8, 7)
+
+        rows, renderer = sp_eval.run_cases_batched(
+            FakePool([1, 3, 2]), None, batches[0], deadline=1e18, device="cpu",
+            action_batch_fn=fake_action_batch,
+        )
+        # Active batch shrinks dynamically as shorter episodes finish: 3 -> 2 -> 1.
+        self.assertEqual(observed_batch_sizes, [3, 2, 1])
+        self.assertEqual(renderer, {"backend": "egl"})
+        self.assertEqual([r["initial_state_id"] for r in rows], [0, 1, 2])
+        self.assertEqual([r["action_chunks"] for r in rows], [1, 3, 2])
+        self.assertEqual([r["success"] for r in rows], [False, True, False])
+
+        with TemporaryDirectory() as temp:
+            cli = FakeCli(Path(temp))
+            args = dict(
+                mode="async224carry", native_recipe="tuned", training_seed=41,
+                match_generated_actions=True, target_env_steps=500_000,
+                lr=5e-5, temperature_train=1.0, fix_carry_chunk_reward=True,
+                final_eval_only=True, eval_batch_size=16,
+                rlinf_commit=run.RLINF_COMMIT,
+            )
+            queue.submit(cli, "batched-eval", **args)
+            cmd = cli.created[-1]["argv"]
+            self.assertEqual(cmd[cmd.index("--eval-batch-size") + 1], "16")
+            with self.assertRaises(ValueError):
+                queue.submit(cli, "batched-eval", **dict(args, eval_batch_size=8))
+            with self.assertRaises(ValueError):
+                queue.submit(cli, "bad-bs", **dict(args, eval_batch_size=0))

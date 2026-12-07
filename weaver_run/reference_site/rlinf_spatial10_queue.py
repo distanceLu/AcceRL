@@ -58,6 +58,7 @@ def submit(
     fix_carry_chunk_reward=False,
     final_eval_only=False,
     evaluate_from=None,
+    eval_batch_size=1,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
@@ -70,6 +71,8 @@ def submit(
         raise ValueError("temperature_train must be positive")
     if update_epoch is not None and update_epoch < 1:
         raise ValueError("update_epoch must be at least 1")
+    if eval_batch_size < 1:
+        raise ValueError("eval_batch_size must be at least 1")
     if fix_carry_chunk_reward and mode != "async224carry":
         raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
     if final_eval_only and mode not in MODES:
@@ -114,8 +117,12 @@ def submit(
             settings["fix_carry_chunk_reward"] = True
         if final_eval_only:
             settings["final_eval_only"] = True
+        if eval_batch_size > 1:
+            settings["eval_batch_size"] = int(eval_batch_size)
         if source_root is not None:
             settings = {"evaluate_from": str(source_root), "final_eval_only": True}
+            if eval_batch_size > 1:
+                settings["eval_batch_size"] = int(eval_batch_size)
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -186,6 +193,8 @@ def submit(
         argv.append("--fix-carry-chunk-reward")
     if final_eval_only:
         argv.append("--final-eval-only")
+    if eval_batch_size > 1:
+        argv += ["--eval-batch-size", str(int(eval_batch_size))]
     if source_root is not None:
         argv += ["--evaluate-from", str(source_root)]
 
