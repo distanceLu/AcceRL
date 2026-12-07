@@ -53,6 +53,9 @@ def submit(
     native_recipe="reference",
     training_seed=None,
     match_generated_actions=False,
+    temperature_train=None,
+    update_epoch=None,
+    fix_carry_chunk_reward=False,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
@@ -61,6 +64,12 @@ def submit(
         reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
     elif native_recipe != "reference" or training_seed is not None or match_generated_actions:
         raise ValueError("Native recipe, training seed and action matching require a native rollout comparison mode")
+    if temperature_train is not None and temperature_train <= 0:
+        raise ValueError("temperature_train must be positive")
+    if update_epoch is not None and update_epoch < 1:
+        raise ValueError("update_epoch must be at least 1")
+    if fix_carry_chunk_reward and mode != "async224carry":
+        raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
     if match_generated_actions and target_env_steps < 4:
         raise ValueError("Invalid generated-action target")
     if save_interval is None:
@@ -82,6 +91,12 @@ def submit(
             settings["training_seed"] = training_seed
         if match_generated_actions:
             settings["match_generated_actions"] = True
+        if temperature_train is not None:
+            settings["temperature_train"] = temperature_train
+        if update_epoch is not None:
+            settings["update_epoch"] = int(update_epoch)
+        if fix_carry_chunk_reward:
+            settings["fix_carry_chunk_reward"] = True
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -144,6 +159,12 @@ def submit(
         argv += ["--value-lr", str(value_lr)]
     if staleness_threshold is not None:
         argv += ["--staleness-threshold", str(staleness_threshold)]
+    if temperature_train is not None:
+        argv += ["--temperature-train", str(temperature_train)]
+    if update_epoch is not None:
+        argv += ["--update-epoch", str(int(update_epoch))]
+    if fix_carry_chunk_reward:
+        argv.append("--fix-carry-chunk-reward")
 
     if mode in FAIR_MODES:
         runner = runtime / "weaver_run/reference_site/spatial_fair.py"

@@ -96,7 +96,8 @@ DEFAULT_FALLBACK_ARM = {
 }
 
 
-def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, lr=None, value_lr=None, staleness_threshold=None):
+def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, lr=None, value_lr=None,
+                        staleness_threshold=None, temperature_train=None, update_epoch=None):
     overrides = [
         f"runner.max_steps={int(max_steps)}",
         f"runner.save_interval={int(save_interval)}",
@@ -127,6 +128,14 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         overrides.append(f"actor.optim.value_lr={value_lr}")
     if staleness_threshold is not None:
         overrides.append(f"algorithm.staleness_threshold={int(staleness_threshold)}")
+    if temperature_train is not None:
+        if temperature_train <= 0:
+            raise ValueError(f"temperature_train must be positive, got {temperature_train}")
+        overrides.append(f"rollout.sampling_params.temperature_train={temperature_train}")
+    if update_epoch is not None:
+        if int(update_epoch) < 1:
+            raise ValueError(f"update_epoch must be >= 1, got {update_epoch}")
+        overrides.append(f"algorithm.update_epoch={int(update_epoch)}")
     return overrides
 
 
@@ -328,7 +337,8 @@ def summarize_paired_ab(path_a, path_b):
 
 def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None,
                   target_env_steps=1_000_000, save_interval=50, native_recipe="reference",
-                  training_seed=None, match_generated_actions=False):
+                  training_seed=None, match_generated_actions=False,
+                  temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -372,6 +382,8 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 lr=lr,
                 value_lr=value_lr,
                 staleness_threshold=staleness_threshold,
+                temperature_train=temperature_train,
+                update_epoch=update_epoch,
             )
             with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
                 cfg = compose(config_name=PUBLIC_CONFIG_NAME, overrides=overrides)
@@ -400,6 +412,20 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 if match_generated_actions:
                     from weaver_run.reference_site.rlinf_counters.matched import verify_native_hooks
                     verify_native_hooks(mode, training_seed)
+                if fix_carry_chunk_reward:
+                    if mode != "async224carry":
+                        raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
+                    from weaver_run.reference_site.rlinf_counters.counts import fix_carry_chunk_rewards
+                    probe_r = torch.tensor([[0.0, 1.0, -1.0, 0.0]])
+                    probe_m = torch.tensor([[True, True, False, False]])
+                    probe_d = torch.tensor([True])
+                    fixed_probe = fix_carry_chunk_rewards(probe_r, probe_m, probe_d)
+                    if not torch.equal(fixed_probe, torch.tensor([[0.0, 0.0, 0.0, 1.0]])):
+                        raise ValueError("Carry chunk reward fix self-check failed")
+                if temperature_train is not None and float(cfg.rollout.sampling_params.temperature_train) != float(temperature_train):
+                    raise ValueError("temperature_train override did not resolve")
+                if update_epoch is not None and int(cfg.algorithm.update_epoch) != int(update_epoch):
+                    raise ValueError("update_epoch override did not resolve")
                 if native_recipe == "tuned":
                     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
                     from rlinf.envs.layout import EnvLayout
@@ -752,6 +778,9 @@ def inner(root, args):
             target_env_steps=args.target_env_steps, save_interval=args.save_interval,
             native_recipe=args.native_recipe, training_seed=args.training_seed,
             match_generated_actions=args.match_generated_actions,
+            temperature_train=args.temperature_train,
+            update_epoch=args.update_epoch,
+            fix_carry_chunk_reward=args.fix_carry_chunk_reward,
         )))
         return
     _verify_inside_gpus(root)
@@ -790,6 +819,8 @@ def inner(root, args):
             if args.match_generated_actions:
                 env["ACCERL_MATCH_ACTION_TARGET"] = str(args.target_env_steps)
                 env["ACCERL_MATCH_MODE"] = args.mode
+            if args.fix_carry_chunk_reward:
+                env["ACCERL_FIX_CARRY_CHUNK_REWARD"] = "1"
         command = [
             str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment" / entry),
             "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
@@ -829,6 +860,9 @@ def main():
     parser.add_argument("--native-recipe", choices=("reference", "tuned"), default="reference")
     parser.add_argument("--training-seed", type=int)
     parser.add_argument("--match-generated-actions", action="store_true")
+    parser.add_argument("--temperature-train", type=float)
+    parser.add_argument("--update-epoch", type=int)
+    parser.add_argument("--fix-carry-chunk-reward", action="store_true")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
@@ -840,6 +874,12 @@ def main():
         native_args += ["--training-seed", str(args.training_seed)]
     if args.match_generated_actions:
         native_args.append("--match-generated-actions")
+    if args.temperature_train is not None:
+        native_args += ["--temperature-train", str(args.temperature_train)]
+    if args.update_epoch is not None:
+        native_args += ["--update-epoch", str(args.update_epoch)]
+    if args.fix_carry_chunk_reward:
+        native_args.append("--fix-carry-chunk-reward")
 
     if args.inside:
         inner(root, args)
@@ -1002,12 +1042,15 @@ def main():
                 lr=args.lr,
                 value_lr=args.value_lr,
                 staleness_threshold=args.staleness_threshold,
+                temperature_train=args.temperature_train,
+                update_epoch=args.update_epoch,
             )
             base_run.write_result(root / "resolved_training_plan.json", {
                 "arm": arm,
                 "arm_source": arm_source,
                 "schedule": sched,
                 "overrides": overrides,
+                **({"fix_carry_chunk_reward": True} if args.fix_carry_chunk_reward else {}),
             })
             _link_tensorboard(root)
             mark("train-rlinf")

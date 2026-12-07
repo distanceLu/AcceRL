@@ -605,6 +605,12 @@ def main():
         parser.add_argument('--training-seed', type=int)
         parser.add_argument('--match-generated-actions', action='store_true',
                             help='Save and evaluate weights at each quarter of the generated-action target')
+        parser.add_argument('--temperature-train', type=float,
+                            help='Override rollout.sampling_params.temperature_train')
+        parser.add_argument('--update-epoch', type=int,
+                            help='Override algorithm.update_epoch')
+        parser.add_argument('--fix-carry-chunk-reward', action='store_true',
+                            help='Mask post-done sub-step rewards and align terminal reward with auto_reset done[:, -1]')
         opts = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
@@ -626,6 +632,8 @@ def main():
                 target_env_steps=opts.target_env_steps,
                 save_interval=opts.save_interval, native_recipe=opts.native_recipe,
                 training_seed=opts.training_seed, match_generated_actions=opts.match_generated_actions,
+                temperature_train=opts.temperature_train, update_epoch=opts.update_epoch,
+                fix_carry_chunk_reward=opts.fix_carry_chunk_reward,
             )
         print(json.dumps(result, indent=2))
         return

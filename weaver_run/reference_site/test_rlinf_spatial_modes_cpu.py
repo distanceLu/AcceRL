@@ -213,3 +213,66 @@ class SpatialModesTests(unittest.TestCase):
             self.assertEqual(run.exact_checkpoint(root / run.PUBLIC_CONFIG_NAME, 70), expected)
             with self.assertRaises(FileNotFoundError):
                 run.exact_checkpoint(root / run.PUBLIC_CONFIG_NAME, 140)
+
+    def test_fix_carry_chunk_rewards_cancels_post_done_penalties_and_duplicates(self):
+        import torch
+        from weaver_run.reference_site.rlinf_counters.counts import fix_carry_chunk_rewards
+
+        # Row 0: mid-chunk success (+1) then bump-out (-1) under use_rel_reward=True
+        # Row 1: mid-chunk success (+1 repeated) under use_rel_reward=False
+        # Row 2: ongoing episode (not done)
+        # Row 3: truncated failure (done, reward 0)
+        rewards = torch.tensor([
+            [0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ])
+        valid_mask = torch.tensor([
+            [True, True, True, False, False, False, False, False],
+            [True, True, False, False, False, False, False, False],
+            [True, True, True, True, True, True, True, True],
+            [True, True, True, True, False, False, False, False],
+        ])
+        past_dones = torch.tensor([True, True, False, True])
+        fixed = fix_carry_chunk_rewards(rewards, valid_mask, past_dones)
+        expected = torch.tensor([
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ])
+        self.assertTrue(torch.equal(fixed, expected))
+        # Original tensor must not be mutated in-place.
+        self.assertEqual(float(rewards[0, 4]), -1.0)
+
+    def test_tuning_overrides_and_carry_reward_fix_queue_admission(self):
+        arm = run.reference_arm("async224carry", native_recipe="tuned", training_seed=41)
+        opts = run.arm_hydra_overrides(
+            arm, max_steps=140, save_interval=1, critic_warmup_steps=10,
+            lr=1e-4, temperature_train=1.6, update_epoch=2,
+        )
+        self.assertIn("rollout.sampling_params.temperature_train=1.6", opts)
+        self.assertIn("algorithm.update_epoch=2", opts)
+        with self.assertRaises(ValueError):
+            run.arm_hydra_overrides(arm, max_steps=10, save_interval=1, critic_warmup_steps=1, temperature_train=0.0)
+        with self.assertRaises(ValueError):
+            run.arm_hydra_overrides(arm, max_steps=10, save_interval=1, critic_warmup_steps=1, update_epoch=0)
+
+        with TemporaryDirectory() as temp:
+            cli = FakeCli(Path(temp))
+            args = dict(
+                mode="async224carry", native_recipe="tuned", training_seed=41,
+                match_generated_actions=True, target_env_steps=250_000,
+                lr=1e-4, temperature_train=1.6, update_epoch=2, fix_carry_chunk_reward=True,
+                rlinf_commit=run.RLINF_COMMIT,
+            )
+            queue.submit(cli, "fixed-carry", **args)
+            cmd = cli.created[-1]["argv"]
+            self.assertEqual(cmd[cmd.index("--temperature-train") + 1], "1.6")
+            self.assertEqual(cmd[cmd.index("--update-epoch") + 1], "2")
+            self.assertIn("--fix-carry-chunk-reward", cmd)
+            with self.assertRaises(ValueError):
+                queue.submit(cli, "fixed-carry", **dict(args, temperature_train=1.0))
+            with self.assertRaises(ValueError):
+                queue.submit(cli, "bad-fix-sync", **dict(args, mode="sync224full"))

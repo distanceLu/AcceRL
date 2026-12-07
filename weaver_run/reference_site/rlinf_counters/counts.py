@@ -13,6 +13,17 @@ def valid_actions_before_reset(prefix_mask, done, alive, auto_reset):
     return counts
 
 
+def fix_carry_chunk_rewards(chunk_rewards, valid_action_mask, past_dones):
+    """Mask post-done sub-step rewards and align terminal reward with auto_reset done[:, -1]."""
+    if not past_dones.any():
+        return chunk_rewards
+    fixed = chunk_rewards.clone()
+    masked_sum = (chunk_rewards * valid_action_mask.to(chunk_rewards.dtype)).sum(dim=1)
+    fixed[past_dones] = 0
+    fixed[past_dones, -1] = masked_sum[past_dones]
+    return fixed
+
+
 def summarize_receipts(events):
     sim = valid = consumed = updates = 0
     unique = {}
@@ -102,9 +113,14 @@ def observe_environment(env_class):
         result = chunk_step(env, *args, **kwargs)
         if env.is_eval:
             return result
-        _, _, terminals, truncations, infos = result
-        mask = infos[-1]["valid_action_mask"].numpy()
-        done = (terminals | truncations).any(dim=1).numpy()
+        obs_list, chunk_rewards, terminals, truncations, infos = result
+        valid_mask_tensor = infos[-1]["valid_action_mask"]
+        past_dones_tensor = (terminals | truncations).any(dim=1)
+        if env.auto_reset and os.environ.get("ACCERL_FIX_CARRY_CHUNK_REWARD") == "1":
+            chunk_rewards = fix_carry_chunk_rewards(chunk_rewards, valid_mask_tensor, past_dones_tensor)
+            result = (obs_list, chunk_rewards, terminals, truncations, infos)
+        mask = valid_mask_tensor.numpy()
+        done = past_dones_tensor.numpy()
         counts = valid_actions_before_reset(mask, done, env._accerl_alive, env.auto_reset)
         ids = np.arange(_next_row, _next_row + len(counts), dtype=np.int64)
         _next_row += len(counts)
