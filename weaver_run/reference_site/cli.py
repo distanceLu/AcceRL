@@ -608,7 +608,11 @@ def main():
         parser.add_argument('--native-recipe', choices=('reference', 'tuned'), default='reference')
         parser.add_argument('--training-seed', type=int)
         parser.add_argument('--match-generated-actions', action='store_true',
-                            help='Save and evaluate weights at each quarter of the generated-action target')
+                            help='Save weights at each quarter of the generated-action target')
+        parser.add_argument('--final-eval-only', action='store_true',
+                            help='Keep intermediate weights and evaluate only the final checkpoint')
+        parser.add_argument('--evaluate-from', metavar='EXPERIMENT',
+                            help='Evaluate the saved final checkpoint of a completed training run')
         parser.add_argument('--temperature-train', type=float,
                             help='Override rollout.sampling_params.temperature_train')
         parser.add_argument('--update-epoch', type=int,
@@ -638,6 +642,7 @@ def main():
                 training_seed=opts.training_seed, match_generated_actions=opts.match_generated_actions,
                 temperature_train=opts.temperature_train, update_epoch=opts.update_epoch,
                 fix_carry_chunk_reward=opts.fix_carry_chunk_reward,
+                final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from,
             )
         print(json.dumps(result, indent=2))
         return

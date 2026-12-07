@@ -56,6 +56,8 @@ def submit(
     temperature_train=None,
     update_epoch=None,
     fix_carry_chunk_reward=False,
+    final_eval_only=False,
+    evaluate_from=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
@@ -70,6 +72,19 @@ def submit(
         raise ValueError("update_epoch must be at least 1")
     if fix_carry_chunk_reward and mode != "async224carry":
         raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
+    if final_eval_only and mode not in MODES:
+        raise ValueError("--final-eval-only requires a native rollout comparison mode")
+    source_root = None
+    if evaluate_from is not None:
+        cli.require(mode in MODES and cli.LABEL.fullmatch(evaluate_from) and label != evaluate_from,
+                    "Expected a distinct native training experiment as the source")
+        cli.require(not any((lr is not None, value_lr is not None, staleness_threshold is not None,
+                             speed_sweep_dir is not None, native_recipe != "reference", training_seed is not None,
+                             match_generated_actions, temperature_train is not None, update_epoch is not None,
+                             fix_carry_chunk_reward, save_interval is not None, target_env_steps != 1_000_000,
+                             critic_warmup_steps != 10)), "A saved final evaluation takes its training settings from the source")
+        source_root = cli.EXPERIMENTS / evaluate_from
+        cli.require(source_root.resolve() == source_root, "Redirected evaluation source")
     if match_generated_actions and target_env_steps < 4:
         raise ValueError("Invalid generated-action target")
     if save_interval is None:
@@ -97,6 +112,10 @@ def submit(
             settings["update_epoch"] = int(update_epoch)
         if fix_carry_chunk_reward:
             settings["fix_carry_chunk_reward"] = True
+        if final_eval_only:
+            settings["final_eval_only"] = True
+        if source_root is not None:
+            settings = {"evaluate_from": str(source_root), "final_eval_only": True}
     root = cli.EXPERIMENTS / label
     cli.require(root.resolve() == root, "Redirected RLinf Spatial-10 output directory")
     sid = "weaver-rlinf-sp10-" + label
@@ -165,6 +184,10 @@ def submit(
         argv += ["--update-epoch", str(int(update_epoch))]
     if fix_carry_chunk_reward:
         argv.append("--fix-carry-chunk-reward")
+    if final_eval_only:
+        argv.append("--final-eval-only")
+    if source_root is not None:
+        argv += ["--evaluate-from", str(source_root)]
 
     if mode in FAIR_MODES:
         runner = runtime / "weaver_run/reference_site/spatial_fair.py"
@@ -196,6 +219,8 @@ def submit(
     timeout_seconds = TIMEOUT_BY_MODE[mode]
     if match_generated_actions and native_recipe == "tuned":
         timeout_seconds = (4 if target_env_steps <= 250_000 else 12) * 3600
+    if source_root is not None:
+        timeout_seconds = 2 * 3600
     job = dict(
         name=f"RLinf Spatial10 ({mode}) {label}",
         submission_id=sid,

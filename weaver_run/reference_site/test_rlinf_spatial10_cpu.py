@@ -1,10 +1,14 @@
 """CPU-only unit tests for RLinf Spatial-10 public traj1 probes, sweeps, and 1M admission."""
 import json
+import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -84,6 +88,97 @@ class FakeCli:
 
 
 class RlinfSpatial10CpuTests(unittest.TestCase):
+    def test_saved_final_admission_binds_source_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            args = dict(mode="async224carry", evaluate_from="training", rlinf_commit=sp10_run.RLINF_COMMIT)
+            checked = sp10_queue.submit(cli, "evaluation", check_only=True, **args)
+            self.assertEqual(checked["state"], "checked")
+            self.assertEqual(cli.created, [])
+            admitted = sp10_queue.submit(cli, "evaluation", **args)
+            self.assertEqual(admitted["job_id"], sp10_queue.submit(cli, "evaluation", **args)["job_id"])
+            self.assertEqual(len(cli.created), 1)
+            command = cli.created[0]["argv"]
+            self.assertEqual(command[command.index("--evaluate-from") + 1], str(cli.EXPERIMENTS / "training"))
+            self.assertEqual(cli.cpu_calls[0], command + ["--check-only"])
+            with self.assertRaisesRegex(ValueError, "Different rollout settings"):
+                sp10_queue.submit(cli, "evaluation", **dict(args, evaluate_from="other"))
+            with self.assertRaisesRegex(ValueError, "training settings from the source"):
+                sp10_queue.submit(cli, "evaluation", **args, lr=1e-4)
+
+    def test_saved_final_worker_checks_on_cpu_then_runs_only_frozen_evaluation(self):
+        from weaver_run.reference_site import rlinf_saved_final
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            argv = ["runner", "--output", str(root), "--mode", "async224carry", "--evaluate-from", str(source)]
+            with (patch.object(sys, "argv", [*argv, "--check-only"]),
+                  patch.dict(os.environ, CUDA_VISIBLE_DEVICES=""),
+                  patch.object(rlinf_saved_final, "load_saved_final", return_value={"global_step": 69}) as validate,
+                  patch.object(sp10_run, "_invoke_inside") as launch,
+                  redirect_stdout(io.StringIO()) as out):
+                sp10_run.main()
+            validate.assert_called_once_with(source, mode="async224carry")
+            launch.assert_not_called()
+            self.assertFalse(json.loads(out.getvalue())["cuda_initialized"])
+            with (patch.object(sys, "argv", argv),
+                  patch.dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(sp10_run.GPU_UUIDS)),
+                  patch.object(rlinf_saved_final, "evaluate") as evaluate,
+                  patch.object(sp10_run, "_invoke_inside") as launch):
+                sp10_run.main()
+            evaluate.assert_called_once_with(root, source, "async224carry")
+            launch.assert_not_called()
+            result = json.loads((root / "worker_result.json").read_bytes())
+            self.assertEqual(result["state"], "completed")
+            self.assertEqual(set(result["elapsed_seconds_by_phase"]), {"eval-final-rlinf"})
+
+    def test_final_eval_only_admission_keeps_checkpoint_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            args = dict(mode="sync224full", rlinf_commit=sp10_run.RLINF_COMMIT,
+                        match_generated_actions=True)
+            sp10_queue.submit(cli, "final", **args, final_eval_only=True)
+            argv = cli.created[0]["argv"]
+            self.assertIn("--final-eval-only", argv)
+            self.assertEqual(argv[argv.index("--save-interval") + 1], "1")
+            with self.assertRaisesRegex(ValueError, "Different rollout settings"):
+                sp10_queue.submit(cli, "final", **args)
+
+    def test_final_eval_only_audits_all_saved_action_boundaries(self):
+        from weaver_run.reference_site.rlinf_counters import counts, matched
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            boundaries = []
+            for step in range(1, 5):
+                ckpt = root / sp10_run.PUBLIC_CONFIG_NAME / "checkpoints" / f"global_step_{step}"
+                weights = ckpt / "actor/model_state_dict/full_weights.pt"
+                weights.parent.mkdir(parents=True)
+                weights.write_bytes(b"weights")
+                boundaries.append(dict(global_step=step, update_completed_ns=step, generated_valid_actions=step))
+            (root / "frozen_final_rlinf_summary.json").write_text(json.dumps({"by_mode": {"greedy": {}, "stochastic": {}}}))
+            argv = ["runner", "--output", str(root), "--mode", "sync224full", "--save-interval", "1",
+                    "--match-generated-actions", "--target-env-steps", "4", "--final-eval-only"]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(sp10_run.GPU_UUIDS)),
+                patch.object(sp10_run, "_link_tensorboard"),
+                patch.object(sp10_run, "GpuTelemetryRecorder") as telemetry,
+                patch.object(sp10_run, "_invoke_inside") as invoke,
+                patch.object(matched, "read_boundaries", return_value=boundaries),
+                patch.object(counts, "counts_at_checkpoints",
+                             return_value=[{"generated_valid_actions": step} for step in range(1, 5)]) as count,
+            ):
+                telemetry.return_value.stop.return_value = {}
+                sp10_run.main()
+            self.assertEqual(count.call_args.args[1], [(step, step) for step in range(1, 5)])
+            self.assertEqual([call.args[1] for call in invoke.call_args_list], ["train-rlinf", "eval-final-rlinf"])
+            self.assertNotIn("--intermediate-eval", invoke.call_args.args[2])
+            report = json.loads((root / "frozen_milestones.json").read_bytes())
+            self.assertEqual([row["global_step"] for row in report["checkpoints"]], [4])
+            self.assertEqual([row["global_step"] for row in report["action_targets"]], [1, 2, 3, 4])
+
     def test_task5_replay_reads_only_greedy_cases_from_original_gpu(self):
         gpu = "GPU-test-4"
         identity = dict(shard_index=0, num_shards=4, pretrained_checkpoint="/test/actor", num_images_in_input=1,

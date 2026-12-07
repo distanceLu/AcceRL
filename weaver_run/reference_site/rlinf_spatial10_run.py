@@ -847,6 +847,7 @@ def inner(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--evaluate-from", type=Path)
     parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "rlinf-suite-p0-mj337", "speed-sweep", "train-1m", *MODES), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "paired-public-rlinf", "train-rlinf", "eval-final-rlinf"))
@@ -863,6 +864,7 @@ def main():
     parser.add_argument("--temperature-train", type=float)
     parser.add_argument("--update-epoch", type=int)
     parser.add_argument("--fix-carry-chunk-reward", action="store_true")
+    parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
@@ -885,6 +887,13 @@ def main():
         inner(root, args)
         return
     if args.check_only:
+        if args.evaluate_from is not None:
+            from weaver_run.reference_site.rlinf_saved_final import load_saved_final
+
+            saved = load_saved_final(args.evaluate_from, mode=args.mode)
+            print(json.dumps({"valid": True, "cuda_initialized": False, "rlinf_git_commit": RLINF_COMMIT,
+                              "saved_final": saved}))
+            return
         with tempfile.TemporaryDirectory(dir=root.parent, prefix=".rlinf-sp10-check-") as scratch:
             if args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
                 groups = _stage1c_reference(all_cases=args.mode == "suite-p0-mj337")
@@ -937,7 +946,14 @@ def main():
                 "elapsed_seconds_by_phase": timings,
             })
 
-        if args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
+        if args.evaluate_from is not None:
+            from weaver_run.reference_site.rlinf_saved_final import evaluate
+
+            mark("eval-final-rlinf")
+            t0 = time.monotonic()
+            evaluate(root, args.evaluate_from, args.mode)
+            timings[phase] = round(time.monotonic() - t0, 2)
+        elif args.mode in ("task5-p0-mj337", "suite-p0-mj337"):
             phase = "weaver-task5-p0" if args.mode == "task5-p0-mj337" else "weaver-suite-p0"
             mark(phase)
             t0 = time.monotonic()
@@ -1050,6 +1066,7 @@ def main():
                 "arm_source": arm_source,
                 "schedule": sched,
                 "overrides": overrides,
+                "final_eval_only": args.final_eval_only,
                 **({"fix_carry_chunk_reward": True} if args.fix_carry_chunk_reward else {}),
             })
             _link_tensorboard(root)
@@ -1089,22 +1106,22 @@ def main():
             step_num = int(final_ckpt.parents[2].name.removeprefix("global_step_"))
             base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
 
-            steps_to_eval = reference_checkpoints(sched) if args.mode in MODES else [step_num]
+            saved_steps = reference_checkpoints(sched) if args.mode in MODES else [step_num]
             if args.match_generated_actions:
-                steps_to_eval = [item["global_step"] for item in matched]
+                saved_steps = [item["global_step"] for item in matched]
             counts_by_step = {}
             action_targets = None
             if args.mode in MODES:
                 from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints
 
                 cutoffs = [(step, exact_checkpoint(root / PUBLIC_CONFIG_NAME, step).stat().st_mtime_ns)
-                           for step in steps_to_eval]
+                           for step in saved_steps]
                 if args.match_generated_actions:
                     cutoffs = [(row["global_step"], row["update_completed_ns"]) for row in matched]
                 actual_counts = counts_at_checkpoints(root / "rollout_counters", cutoffs)
-                if len(actual_counts) != len(steps_to_eval):
+                if len(actual_counts) != len(saved_steps):
                     raise ValueError("Missing executed-action counts for a frozen RLinf checkpoint")
-                counts_by_step = dict(zip(steps_to_eval, actual_counts))
+                counts_by_step = dict(zip(saved_steps, actual_counts))
                 if args.match_generated_actions:
                     if any(counts_by_step[row["global_step"]]["generated_valid_actions"] != row["generated_valid_actions"]
                            for row in matched):
@@ -1117,6 +1134,7 @@ def main():
                         "boundaries": matched, "milestones": action_targets,
                     })
             milestones = []
+            steps_to_eval = [step_num] if args.final_eval_only else saved_steps
             for step in steps_to_eval:
                 intermediate = step != step_num
                 checkpoint = exact_checkpoint(root / PUBLIC_CONFIG_NAME, step)
