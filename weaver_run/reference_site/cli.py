@@ -116,7 +116,7 @@ def handoff_verified():
                 "前序训练或 P0 回放队列记录不匹配")
 
 
-def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None):
+def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     from launch import reference_default_eval_workers
     require(profile=="restore", "This branch manages the original training profile")
     if eval_workers_per_gpu is None:
@@ -147,7 +147,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
     spec = benchmark_spec(benchmark)
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     if model_free:
         selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -279,6 +279,8 @@ def check_record(record):
                 'Validated pretrained policy differs from the job')
         require(validation.get('policy_train_start_step', 0) == record.get('policy_train_start_step', 0),
                 'Validated policy train start step differs from the job')
+        for key in ('policy_lr', 'value_lr', 'kl_coef', 'policy_warmup_steps', 'value_warmup_steps'):
+            require(validation.get(key) == record.get(key), f'Validated {key} differs from the job')
         require(validation.get('max_policy_updates') == record.get('max_policy_updates'),
                 'Validated max policy updates differs from the job')
         require(validation.get('initial_weights') == record.get('initial_weights'),
@@ -347,6 +349,9 @@ def summary(record, job):
             result['pretrained_policy'] = record['pretrained_policy']
         if record.get('policy_train_start_step', 0) > 0:
             result['policy_train_start_step'] = record['policy_train_start_step']
+        for key in ('policy_lr', 'value_lr', 'kl_coef', 'policy_warmup_steps', 'value_warmup_steps'):
+            if record.get(key) is not None:
+                result[key] = record[key]
         if record.get('max_policy_updates') is not None:
             result['max_policy_updates'] = record['max_policy_updates']
         if record.get('initial_weights') is not None:
@@ -383,11 +388,11 @@ def save_submission(root, item):
         json_write(path,receipt)
 
 
-def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None):
+def start(profile,label, *, source_commit=None, model_free=False, num_eval_workers=None, fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     from launch import rollout_options, real_sampling_options, mode_options, fixed_validation_options, batch_autotune_options, trajectory_jit_options
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     if model_free:
         selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
@@ -396,7 +401,7 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     selected['fixed_validation_config']=fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
     # 旧实验记录没有采样开关，沿用原来的 chunk 抽样。
     defaults = dict(model_free=False, batch_autotune=False, trajectory_jit=False, trainer_mps_percent=100,
-                    num_eval_workers=3, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, fp8_base_linear=False, fp8_bf16_forward=False, real_episodes_per_minute=0.0, benchmark='libero_spatial', real_env_step_budget=None, train_task_id=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None)
+                    num_eval_workers=3, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, fp8_base_linear=False, fp8_bf16_forward=False, real_episodes_per_minute=0.0, benchmark='libero_spatial', real_env_step_budget=None, train_task_id=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None)
     def same_mode(record):
         if record.get('train_task_ids') != (None if train_task_ids is None else list(train_task_ids)):
             return False
@@ -421,6 +426,10 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
         if record.get('pretrained_policy', 'default') != pretrained_policy:
             return False
         if record.get('policy_train_start_step', 0) != policy_train_start_step:
+            return False
+        if (record.get('policy_lr') != policy_lr or record.get('value_lr') != value_lr
+                or record.get('kl_coef') != kl_coef or record.get('policy_warmup_steps') != policy_warmup_steps
+                or record.get('value_warmup_steps') != value_warmup_steps):
             return False
         if record.get('max_policy_updates') != max_policy_updates:
             return False
@@ -510,13 +519,13 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
     return summary(r,item)
 
 
-def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None):
+def offline_check(profile, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, evaluation_modes='greedy,stochastic', eval_workers_per_gpu=None, train_task_id=None, spatial_comparison=False, spatial_short_run=False, model_free_opt=None, spatial_startup_probe=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     with tempfile.TemporaryDirectory(prefix=".cpu-check-",dir=EXPERIMENTS) as d:
         temp=Path(d)
         root=temp/"output"
         root.mkdir()
         r=make_spec(profile,"validation-"+profile,root,root,checkout=CHECKOUT,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu, spatial_comparison=spatial_comparison, spatial_short_run=spatial_short_run, spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt, training_seed=training_seed, train_task_ids=train_task_ids, policy_action_budget=policy_action_budget)
+                    real_workers=real_workers,no_micro_cache_trim=no_micro_cache_trim,rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, evaluation_modes=evaluation_modes, eval_workers_per_gpu=eval_workers_per_gpu, spatial_comparison=spatial_comparison, spatial_short_run=spatial_short_run, spatial_startup_probe=spatial_startup_probe, model_free_opt=model_free_opt, training_seed=training_seed, train_task_ids=train_task_ids, policy_action_budget=policy_action_budget, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
         check_record(r)
         # Production agent.py is pinned to its live root. Exercise the same
         # QueueStore.create used by the create API in a private workerless DB.
@@ -640,6 +649,22 @@ def main():
                             help='Override algorithm.update_epoch')
         parser.add_argument('--fix-carry-chunk-reward', action='store_true',
                             help='Mask post-done sub-step rewards and align terminal reward with auto_reset done[:, -1]')
+        parser.add_argument('--total-num-envs', type=int,
+                            help='Override env.train.total_num_envs and scale actor.global_batch_size proportionally')
+        parser.add_argument('--clip-grad', type=float,
+                            help='Override actor.optim.clip_grad')
+        parser.add_argument('--clip-ratio-high', type=float,
+                            help='Override algorithm.clip_ratio_high')
+        parser.add_argument('--use-fp32-master-params', action='store_true',
+                            help='Enable FP32MasterAdamW (actor.optim.use_fp32_master_params=true)')
+        parser.add_argument('--lr-scheduler', choices=('constant', 'cosine', 'openpi_cosine'),
+                            help='Override actor.optim.lr_scheduler')
+        parser.add_argument('--lr-warmup-steps', type=int,
+                            help='Override actor.optim.lr_warmup_steps (defaults lr_scheduler to constant)')
+        parser.add_argument('--recompute-logprobs', action='store_true',
+                            help='Enable algorithm.recompute_logprobs=true in sync224full to log rollout/actor logprob gap')
+        parser.add_argument('--weight-syncer', choices=('patch', 'bucket'),
+                            help='Override weight_syncer transport (patch or bucket)')
         parser.add_argument('--eval-batch-size', type=int, default=1,
                             help='Batched parallel env count per GPU during frozen RLinf evaluation')
         opts = parser.parse_args(sys.argv[2:])
@@ -665,6 +690,11 @@ def main():
                 training_seed=opts.training_seed, match_generated_actions=opts.match_generated_actions,
                 temperature_train=opts.temperature_train, update_epoch=opts.update_epoch,
                 fix_carry_chunk_reward=opts.fix_carry_chunk_reward,
+                total_num_envs=opts.total_num_envs, clip_grad=opts.clip_grad,
+                clip_ratio_high=opts.clip_ratio_high,
+                use_fp32_master_params=opts.use_fp32_master_params,
+                lr_scheduler=opts.lr_scheduler, lr_warmup_steps=opts.lr_warmup_steps,
+                recompute_logprobs=opts.recompute_logprobs, weight_syncer=opts.weight_syncer,
                 final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from,
                 eval_batch_size=opts.eval_batch_size,
                 source_commit=opts.source_commit,
@@ -749,6 +779,8 @@ def main():
                               opts.rollout_inventory_gate, real_episodes_per_minute=opts.real_episodes_per_minute, trainer_mps_percent=opts.trainer_mps_percent, all_spatial_tasks=opts.all_spatial_tasks, trainer_compile=opts.trainer_compile, compile_action_inference=opts.compile_action_inference, fp8_base_linear=opts.fp8_base_linear, fp8_bf16_forward=opts.fp8_bf16_forward,
                               benchmark=opts.benchmark, train_task_id=opts.train_task_id, real_env_step_budget=opts.real_env_step_budget,
                               pretrained_policy=opts.pretrained_policy, policy_train_start_step=opts.policy_train_start_step,
+                              policy_lr=opts.policy_lr, value_lr=opts.value_lr, kl_coef=opts.kl_coef,
+                              policy_warmup_steps=opts.policy_warmup_steps, value_warmup_steps=opts.value_warmup_steps,
                               max_policy_updates=opts.max_policy_updates, initial_weights=opts.initial_weights,
                               trajectory_jit=opts.trajectory_jit,
                               real_sampling=opts.real_sampling)

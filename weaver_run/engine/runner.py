@@ -148,13 +148,21 @@ def collect(data, state):
         result['compile_action_inference'] = state.get('compile_action_inference', False)
         result['fp8_base_linear'] = state.get('fp8_base_linear', False)
         result['fp8_bf16_forward'] = state.get('fp8_bf16_forward', False)
+        for key in ('policy_lr', 'value_lr', 'kl_coef', 'policy_warmup_steps', 'value_warmup_steps'):
+            if state.get(key) is not None:
+                result[key] = state[key]
     result['batch_autotune']=state.get('batch_autotune',False)
     activity=data/'training/fixed_validation_activity.json'
     if activity.exists():
         result['fixed_validation_activity']=json.loads(activity.read_text())
     result['policy_batch_schedule']=state.get('policy_batch_schedule',{'ordinary_micro_GAS':[8,18],'joint_micro_GAS':[4,36],
                                     'joint_interval':5,'global_batch':576,'local_batch':144})
-    result['warmup_steps']={kind: value for kind, value in {'policy':100,'value':100,'ctrl':20,'reward':20}.items()
+    policy_warmup = state.get('policy_warmup_steps')
+    value_warmup = state.get('value_warmup_steps')
+    result['warmup_steps']={kind: value for kind, value in {
+                                'policy': 100 if policy_warmup is None else policy_warmup,
+                                'value': 100 if value_warmup is None else value_warmup,
+                                'ctrl': 20, 'reward': 20}.items()
                             if kind == 'value' or kind in plan.active_kinds}
     result['service_plan'] = plan.to_dict()
     result['world_backend_config'] = state.get('world_backend_config', {})
@@ -383,6 +391,15 @@ def formal_environment(state, data, pre):
         env['ACCERL_PRETRAINED_POLICY'] = state['pretrained_policy']
     if state.get('policy_train_start_step', 0) > 0:
         env['ACCERL_POLICY_TRAIN_START_STEP'] = str(state['policy_train_start_step'])
+    for env_key, state_key in (
+        ('ACCERL_POLICY_LR', 'policy_lr'),
+        ('ACCERL_VALUE_LR', 'value_lr'),
+        ('ACCERL_KL_COEF', 'kl_coef'),
+        ('ACCERL_POLICY_WARMUP_STEPS', 'policy_warmup_steps'),
+        ('ACCERL_VALUE_WARMUP_STEPS', 'value_warmup_steps'),
+    ):
+        if state.get(state_key) is not None:
+            env[env_key] = str(state[state_key])
     if state.get('max_policy_updates') is not None:
         env['ACCERL_MAX_POLICY_UPDATES'] = str(state['max_policy_updates'])
     if state.get('train_task_id') is not None:
@@ -439,7 +456,7 @@ def enforce_stop_window(data, state, child, now=None):
         raise SaveGraceExpired('Manual-stop GPU save grace of900seconds expired')
 
 
-def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     if mode != 'manual' or stop_on_target:
         raise RuntimeError('This source only permits a fresh manual-stop formal run')
     if data.resolve() != (safe.MASTER/'formal_v3').resolve():
@@ -464,7 +481,7 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     from launch import real_sampling_options, real_sampling_arguments, rollout_options, rollout_arguments
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     selected['trajectory_jit']=trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
@@ -536,7 +553,9 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
             state['initial_policy'] = verify_reference_policy(safe.MASTER)
         state['policy_batch_schedule'].update(ordinary_micro_GAS=[16,9], candidates_micro_GAS=[[16,9]],
             critic_refresh_candidates=[], context_micro=2, advantage_normalization='ema_zscore')
-    state['warmup_steps']={'policy':100,'value':100,'ctrl':20,'reward':20}
+    state['warmup_steps']={'policy': 100 if policy_warmup_steps is None else policy_warmup_steps,
+                           'value': 100 if value_warmup_steps is None else value_warmup_steps,
+                           'ctrl': 20, 'reward': 20}
     state['world_backend_config'] = config.to_dict()
     state['service_plan'] = plan.to_dict()
     frozen_pipeline = data / 'pipeline_config.json'
@@ -850,4 +869,4 @@ if __name__ == '__main__':
     elif args.mode == 'sample':
         safe.sample(args.data, args.run_id)
     else:
-        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward, benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget, pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step, max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights)
+        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward, benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget, pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step, max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights, policy_lr=args.policy_lr, value_lr=args.value_lr, kl_coef=args.kl_coef, policy_warmup_steps=args.policy_warmup_steps, value_warmup_steps=args.value_warmup_steps)

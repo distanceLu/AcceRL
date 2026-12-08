@@ -62,6 +62,14 @@ def submit(
     source_commit=None,
     task_ids=None,
     system_arm=None,
+    total_num_envs=None,
+    clip_grad=None,
+    clip_ratio_high=None,
+    use_fp32_master_params=False,
+    lr_scheduler=None,
+    lr_warmup_steps=None,
+    recompute_logprobs=False,
+    weight_syncer=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
@@ -87,6 +95,24 @@ def submit(
         raise ValueError("eval_batch_size must be at least 1")
     if fix_carry_chunk_reward and mode != "async224carry":
         raise ValueError("--fix-carry-chunk-reward requires mode async224carry")
+    if recompute_logprobs and mode != "sync224full":
+        raise ValueError("--recompute-logprobs requires mode sync224full")
+    if weight_syncer is not None and weight_syncer not in ("patch", "bucket"):
+        raise ValueError("weight_syncer must be patch or bucket")
+    if clip_grad is not None and clip_grad <= 0:
+        raise ValueError("clip_grad must be positive")
+    if clip_ratio_high is not None and clip_ratio_high <= 0:
+        raise ValueError("clip_ratio_high must be positive")
+    if lr_scheduler is not None and lr_scheduler not in ("constant", "cosine", "openpi_cosine"):
+        raise ValueError("lr_scheduler must be constant, cosine, or openpi_cosine")
+    if lr_warmup_steps is not None and lr_warmup_steps < 0:
+        raise ValueError("lr_warmup_steps must be nonnegative")
+    if total_num_envs is not None and (type(total_num_envs) is not int or total_num_envs <= 0 or total_num_envs % 4 != 0):
+        raise ValueError("total_num_envs must be a positive multiple of 4")
+    if any((total_num_envs is not None, clip_grad is not None, clip_ratio_high is not None,
+            use_fp32_master_params, lr_scheduler is not None, lr_warmup_steps is not None,
+            recompute_logprobs, weight_syncer is not None)) and mode not in MODES:
+        raise ValueError("PPO/diagnostic training overrides require a native rollout comparison mode")
     if final_eval_only and mode not in MODES:
         raise ValueError("--final-eval-only requires a native rollout comparison mode")
     source_root = None
@@ -96,7 +122,10 @@ def submit(
         cli.require(not any((lr is not None, value_lr is not None, staleness_threshold is not None,
                              speed_sweep_dir is not None, native_recipe != "reference", training_seed is not None,
                              match_generated_actions, temperature_train is not None, update_epoch is not None,
-                             fix_carry_chunk_reward, save_interval is not None, target_env_steps != 1_000_000,
+                             fix_carry_chunk_reward, total_num_envs is not None, clip_grad is not None,
+                             clip_ratio_high is not None, use_fp32_master_params, lr_scheduler is not None,
+                             lr_warmup_steps is not None, recompute_logprobs, weight_syncer is not None,
+                             save_interval is not None, target_env_steps != 1_000_000,
                              critic_warmup_steps != 10)), "A saved final evaluation takes its training settings from the source")
         source_root = cli.EXPERIMENTS / evaluate_from
         cli.require(source_root.resolve() == source_root, "Redirected evaluation source")
@@ -127,6 +156,22 @@ def submit(
             settings["update_epoch"] = int(update_epoch)
         if fix_carry_chunk_reward:
             settings["fix_carry_chunk_reward"] = True
+        if total_num_envs is not None:
+            settings["total_num_envs"] = int(total_num_envs)
+        if clip_grad is not None:
+            settings["clip_grad"] = float(clip_grad)
+        if clip_ratio_high is not None:
+            settings["clip_ratio_high"] = float(clip_ratio_high)
+        if use_fp32_master_params:
+            settings["use_fp32_master_params"] = True
+        if lr_scheduler is not None:
+            settings["lr_scheduler"] = lr_scheduler
+        if lr_warmup_steps is not None:
+            settings["lr_warmup_steps"] = int(lr_warmup_steps)
+        if recompute_logprobs:
+            settings["recompute_logprobs"] = True
+        if weight_syncer is not None:
+            settings["weight_syncer"] = weight_syncer
         if final_eval_only:
             settings["final_eval_only"] = True
         if task_ids is not None:
@@ -212,6 +257,22 @@ def submit(
         argv += ["--update-epoch", str(int(update_epoch))]
     if fix_carry_chunk_reward:
         argv.append("--fix-carry-chunk-reward")
+    if total_num_envs is not None:
+        argv += ["--total-num-envs", str(int(total_num_envs))]
+    if clip_grad is not None:
+        argv += ["--clip-grad", str(clip_grad)]
+    if clip_ratio_high is not None:
+        argv += ["--clip-ratio-high", str(clip_ratio_high)]
+    if use_fp32_master_params:
+        argv.append("--use-fp32-master-params")
+    if lr_scheduler is not None:
+        argv += ["--lr-scheduler", lr_scheduler]
+    if lr_warmup_steps is not None:
+        argv += ["--lr-warmup-steps", str(int(lr_warmup_steps))]
+    if recompute_logprobs:
+        argv.append("--recompute-logprobs")
+    if weight_syncer is not None:
+        argv += ["--weight-syncer", weight_syncer]
     if final_eval_only:
         argv.append("--final-eval-only")
     if task_ids is not None:

@@ -407,7 +407,10 @@ def run_comparison_evaluation(args, receipt, receipt_path):
         run_comparison_worker(args, abort=lambda: bool(signals))
         receipt.update(state="succeeded", all_owned_exited=True)
         num_tasks = len(getattr(args, "train_task_ids", None) or range(10))
-        receipt["evaluation"]["completed_episode_records"] = 50 * num_tasks * 5
+        report = training.read_json(args.root / "spatial_comparison.json")
+        receipt["evaluation"]["completed_episode_records"] = sum(
+            50 * num_tasks * len(entry.get("scores", {})) for entry in report.get("milestones", [])
+        )
         return 0
     except Exception as error:
         receipt.update(state="failed", evaluation_error=repr(error))

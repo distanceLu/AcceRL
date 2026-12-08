@@ -103,16 +103,32 @@ def verify_system_mode(system_arm, mode, task_ids, native_recipe):
         raise ValueError(f"System arm {system_arm!r} requires three tasks, tuned geometry, mode {expected}")
 
 
-def training_arm(mode, native_recipe, training_seed, system_arm):
+def training_arm(mode, native_recipe, training_seed, system_arm, *, total_num_envs=None):
     arm = reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
     if system_arm is not None:
         # All matrix arms see the same per-update action slots, global and micro batch.
         arm["micro_batch_size"] = 16
+    if total_num_envs is not None:
+        if type(total_num_envs) is not int or total_num_envs <= 0 or total_num_envs % 4 != 0:
+            raise ValueError(f"total_num_envs must be a positive multiple of 4, got {total_num_envs}")
+        stages = int(arm.get("pipeline_stage_num", 1))
+        if total_num_envs % (4 * stages) != 0:
+            raise ValueError(f"total_num_envs={total_num_envs} must be divisible by 4 * pipeline_stage_num ({4 * stages})")
+        arm["total_num_envs"] = total_num_envs
+        arm["global_batch_size"] = total_num_envs * (int(arm["max_steps_per_rollout_epoch"]) // 8)
+        actor_ranks = 2 if system_arm == "separated" else 4
+        if (arm["global_batch_size"] // actor_ranks) % int(arm["micro_batch_size"]) != 0:
+            raise ValueError(
+                f"Scaled global_batch_size={arm['global_batch_size']} per {actor_ranks} ranks is not divisible by "
+                f"micro_batch_size={arm['micro_batch_size']}"
+            )
     return arm
 
 
 def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, lr=None, value_lr=None,
-                        staleness_threshold=None, temperature_train=None, update_epoch=None, task_ids=None, system_arm=None):
+                        staleness_threshold=None, temperature_train=None, update_epoch=None, task_ids=None,
+                        system_arm=None, clip_grad=None, clip_ratio_high=None, use_fp32_master_params=False,
+                        lr_scheduler=None, lr_warmup_steps=None, recompute_logprobs=False, weight_syncer=None):
     overrides = [
         f"runner.max_steps={int(max_steps)}",
         f"runner.save_interval={int(save_interval)}",
@@ -151,6 +167,42 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         if int(update_epoch) < 1:
             raise ValueError(f"update_epoch must be >= 1, got {update_epoch}")
         overrides.append(f"algorithm.update_epoch={int(update_epoch)}")
+    if clip_grad is not None:
+        if clip_grad <= 0:
+            raise ValueError(f"clip_grad must be positive, got {clip_grad}")
+        overrides.append(f"actor.optim.clip_grad={clip_grad}")
+    if clip_ratio_high is not None:
+        if clip_ratio_high <= 0:
+            raise ValueError(f"clip_ratio_high must be positive, got {clip_ratio_high}")
+        overrides.append(f"algorithm.clip_ratio_high={clip_ratio_high}")
+    if use_fp32_master_params:
+        overrides.append("++actor.optim.use_fp32_master_params=true")
+    effective_scheduler = lr_scheduler if lr_scheduler is not None else ("constant" if lr_warmup_steps is not None else None)
+    if effective_scheduler is not None:
+        if effective_scheduler not in ("constant", "cosine", "openpi_cosine"):
+            raise ValueError(f"Unsupported lr_scheduler: {effective_scheduler!r}")
+        overrides.append(f"++actor.optim.lr_scheduler={effective_scheduler}")
+        if effective_scheduler in ("cosine", "openpi_cosine"):
+            overrides.append(f"++actor.optim.total_training_steps={int(max_steps)}")
+    if lr_warmup_steps is not None:
+        if int(lr_warmup_steps) < 0:
+            raise ValueError(f"lr_warmup_steps must be nonnegative, got {lr_warmup_steps}")
+        overrides.append(f"++actor.optim.lr_warmup_steps={int(lr_warmup_steps)}")
+    if recompute_logprobs:
+        if arm["name"] != "sync224full":
+            raise ValueError("--recompute-logprobs requires mode sync224full")
+        overrides.append("++algorithm.recompute_logprobs=true")
+    if weight_syncer is not None:
+        if weight_syncer not in ("patch", "bucket"):
+            raise ValueError(f"Unsupported weight_syncer: {weight_syncer!r}")
+        if weight_syncer == "bucket":
+            overrides.extend([
+                "weight_syncer.type=bucket",
+                "+weight_syncer.bucket.bucket_size=536870912",
+                "+weight_syncer.bucket.bucket_dtype=null",
+                "+weight_syncer.bucket.is_agent=false",
+                "+weight_syncer.bucket.load_instant=true",
+            ])
     if task_ids is not None:
         overrides.append("++env.train.task_id_filter=[" + ",".join(map(str, task_ids)) + "]")
     if system_arm is not None:
@@ -386,7 +438,9 @@ def summarize_paired_ab(path_a, path_b):
 def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, staleness_threshold=None,
                   target_env_steps=1_000_000, save_interval=50, native_recipe="reference",
                   training_seed=None, match_generated_actions=False,
-                  temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False, task_ids=None, system_arm=None):
+                  temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False, task_ids=None, system_arm=None,
+                  total_num_envs=None, clip_grad=None, clip_ratio_high=None, use_fp32_master_params=False,
+                  lr_scheduler=None, lr_warmup_steps=None, recompute_logprobs=False, weight_syncer=None):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -416,7 +470,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         import mujoco
         if mujoco.__version__ != "3.3.7":
             raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
-        arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm)]
+        arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm, total_num_envs=total_num_envs)]
     shape = {"actor": 4, "env": 4, "rollout": 4}
     placement = {"env,rollout,actor": "0-3"}
     if system_arm is not None:
@@ -441,6 +495,10 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 temperature_train=temperature_train,
                 update_epoch=update_epoch,
                 task_ids=task_ids, system_arm=system_arm,
+                clip_grad=clip_grad, clip_ratio_high=clip_ratio_high,
+                use_fp32_master_params=use_fp32_master_params,
+                lr_scheduler=lr_scheduler, lr_warmup_steps=lr_warmup_steps,
+                recompute_logprobs=recompute_logprobs, weight_syncer=weight_syncer,
             )
             with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
                 cfg = compose(config_name=PUBLIC_CONFIG_NAME, overrides=overrides)
@@ -484,6 +542,31 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                     raise ValueError("temperature_train override did not resolve")
                 if update_epoch is not None and int(cfg.algorithm.update_epoch) != int(update_epoch):
                     raise ValueError("update_epoch override did not resolve")
+                if clip_grad is not None and float(cfg.actor.optim.clip_grad) != float(clip_grad):
+                    raise ValueError("clip_grad override did not resolve")
+                if clip_ratio_high is not None and float(cfg.algorithm.clip_ratio_high) != float(clip_ratio_high):
+                    raise ValueError("clip_ratio_high override did not resolve")
+                if use_fp32_master_params and not bool(cfg.actor.optim.get("use_fp32_master_params", False)):
+                    raise ValueError("use_fp32_master_params override did not resolve")
+                if lr_scheduler is not None and cfg.actor.optim.get("lr_scheduler") != lr_scheduler:
+                    raise ValueError("lr_scheduler override did not resolve")
+                if lr_warmup_steps is not None and (
+                    int(cfg.actor.optim.get("lr_warmup_steps", -1)) != int(lr_warmup_steps)
+                    or cfg.actor.optim.get("lr_scheduler") not in ("constant", "cosine", "openpi_cosine")
+                ):
+                    raise ValueError("lr_warmup_steps override did not resolve")
+                if recompute_logprobs and not bool(cfg.algorithm.get("recompute_logprobs", False)):
+                    raise ValueError("recompute_logprobs override did not resolve")
+                if weight_syncer is not None:
+                    from rlinf.hybrid_engines.weight_syncer import BucketWeightSyncer, PatchWeightSyncer, WeightSyncer
+                    syncer_cfg = OmegaConf.create(OmegaConf.to_container(cfg.weight_syncer, resolve=True))
+                    if weight_syncer == "bucket" and OmegaConf.select(syncer_cfg, "bucket.bucket_device") is None:
+                        # CPU-only admission has CUDA_VISIBLE_DEVICES="", where Worker.torch_device_type is None.
+                        syncer_cfg.bucket.bucket_device = "cpu"
+                    syncer = WeightSyncer.create(syncer_cfg)
+                    expected_cls = BucketWeightSyncer if weight_syncer == "bucket" else PatchWeightSyncer
+                    if not isinstance(syncer, expected_cls):
+                        raise ValueError(f"weight_syncer={weight_syncer!r} resolved to {type(syncer).__name__}")
                 if native_recipe == "tuned":
                     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
                     from rlinf.envs.layout import EnvLayout
@@ -869,6 +952,11 @@ def inner(root, args):
             update_epoch=args.update_epoch,
             fix_carry_chunk_reward=args.fix_carry_chunk_reward,
             task_ids=args.task_ids, system_arm=args.system_arm,
+            total_num_envs=args.total_num_envs, clip_grad=args.clip_grad,
+            clip_ratio_high=args.clip_ratio_high,
+            use_fp32_master_params=args.use_fp32_master_params,
+            lr_scheduler=args.lr_scheduler, lr_warmup_steps=args.lr_warmup_steps,
+            recompute_logprobs=args.recompute_logprobs, weight_syncer=args.weight_syncer,
         )))
         return
     _verify_inside_gpus(root)
@@ -959,6 +1047,14 @@ def main():
     parser.add_argument("--temperature-train", type=float)
     parser.add_argument("--update-epoch", type=int)
     parser.add_argument("--fix-carry-chunk-reward", action="store_true")
+    parser.add_argument("--total-num-envs", type=int)
+    parser.add_argument("--clip-grad", type=float)
+    parser.add_argument("--clip-ratio-high", type=float)
+    parser.add_argument("--use-fp32-master-params", action="store_true")
+    parser.add_argument("--lr-scheduler", choices=("constant", "cosine", "openpi_cosine"))
+    parser.add_argument("--lr-warmup-steps", type=int)
+    parser.add_argument("--recompute-logprobs", action="store_true")
+    parser.add_argument("--weight-syncer", choices=("patch", "bucket"))
     parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--task-ids")
@@ -987,6 +1083,22 @@ def main():
         native_args += ["--update-epoch", str(args.update_epoch)]
     if args.fix_carry_chunk_reward:
         native_args.append("--fix-carry-chunk-reward")
+    if args.total_num_envs is not None:
+        native_args += ["--total-num-envs", str(args.total_num_envs)]
+    if args.clip_grad is not None:
+        native_args += ["--clip-grad", str(args.clip_grad)]
+    if args.clip_ratio_high is not None:
+        native_args += ["--clip-ratio-high", str(args.clip_ratio_high)]
+    if args.use_fp32_master_params:
+        native_args.append("--use-fp32-master-params")
+    if args.lr_scheduler is not None:
+        native_args += ["--lr-scheduler", args.lr_scheduler]
+    if args.lr_warmup_steps is not None:
+        native_args += ["--lr-warmup-steps", str(args.lr_warmup_steps)]
+    if args.recompute_logprobs:
+        native_args.append("--recompute-logprobs")
+    if args.weight_syncer is not None:
+        native_args += ["--weight-syncer", args.weight_syncer]
     if args.task_ids is not None:
         native_args += ["--task-ids", ",".join(map(str, args.task_ids))]
     if args.system_arm is not None:
@@ -1161,7 +1273,8 @@ def main():
 
         elif args.mode == "train-1m" or args.mode in MODES:
             if args.mode in MODES:
-                arm = training_arm(args.mode, args.native_recipe, args.training_seed, args.system_arm)
+                arm = training_arm(args.mode, args.native_recipe, args.training_seed, args.system_arm,
+                                   total_num_envs=args.total_num_envs)
                 arm_source = "rlinf-upstream"
             else:
                 arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
@@ -1178,6 +1291,10 @@ def main():
                 temperature_train=args.temperature_train,
                 update_epoch=args.update_epoch,
                 task_ids=args.task_ids, system_arm=args.system_arm,
+                clip_grad=args.clip_grad, clip_ratio_high=args.clip_ratio_high,
+                use_fp32_master_params=args.use_fp32_master_params,
+                lr_scheduler=args.lr_scheduler, lr_warmup_steps=args.lr_warmup_steps,
+                recompute_logprobs=args.recompute_logprobs, weight_syncer=args.weight_syncer,
             )
             base_run.write_result(root / "resolved_training_plan.json", {
                 "arm": arm,
@@ -1188,6 +1305,14 @@ def main():
                 **({"task_ids": list(args.task_ids), "system_arm": args.system_arm} if args.task_ids else {}),
                 **({"eval_batch_size": args.eval_batch_size} if args.eval_batch_size > 1 else {}),
                 **({"fix_carry_chunk_reward": True} if args.fix_carry_chunk_reward else {}),
+                **({"total_num_envs": args.total_num_envs} if args.total_num_envs is not None else {}),
+                **({"clip_grad": args.clip_grad} if args.clip_grad is not None else {}),
+                **({"clip_ratio_high": args.clip_ratio_high} if args.clip_ratio_high is not None else {}),
+                **({"use_fp32_master_params": True} if args.use_fp32_master_params else {}),
+                **({"lr_scheduler": args.lr_scheduler} if args.lr_scheduler is not None else {}),
+                **({"lr_warmup_steps": args.lr_warmup_steps} if args.lr_warmup_steps is not None else {}),
+                **({"recompute_logprobs": True} if args.recompute_logprobs else {}),
+                **({"weight_syncer": args.weight_syncer} if args.weight_syncer is not None else {}),
             })
             _link_tensorboard(root)
             mark("train-rlinf")

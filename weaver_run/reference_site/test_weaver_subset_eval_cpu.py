@@ -68,6 +68,49 @@ class SubsetPanelTests(unittest.TestCase):
                     self.assertTrue(Path(proof['full']).is_relative_to(site/'library'))
                 generate.assert_called_once()
 
+    def test_early_manual_stop_evaluates_reached_milestones_and_final_weights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            training = root / 'formal_v3' / 'training'
+            ms1 = training / 'action_milestones' / '240000'
+            ms1.mkdir(parents=True)
+            (ms1 / 'latest_weights.pt').write_bytes(b'w1')
+            (ms1 / 'measurement.json').write_text(json.dumps(dict(
+                target_policy_actions=240000, policy_step=180, known_action_steps=240500, known_reset_steps=1000)))
+            ckpt = training / 'checkpoints'
+            ckpt.mkdir(parents=True)
+            (ckpt / 'latest_weights.pt').write_bytes(b'wf')
+            (ckpt / 'manifest.json').write_text(json.dumps(dict(
+                steps=dict(policy=320), metadata=dict(budget_status=dict(known_action_steps=410000, known_reset_steps=1800)))))
+            render_dir = root / 'rendering'
+            render_dir.mkdir()
+            (render_dir / 'real-0.json').write_text(json.dumps(dict(backend='egl', physics_engine=dict(version='3.3.7'))))
+            (root / 'training_queue_receipt.json').write_text(json.dumps(dict(
+                all_owned_exited=True, acceptance=dict(passed=True), real_workers=1,
+                started_ns=1, runner_final_state='stopped_by_user')))
+            (root / 'experiment.json').write_text(json.dumps(dict(
+                train_task_ids=[5, 7, 8], policy_action_budget=960000,
+                action_milestones=[240000, 480000, 720000, 960000])))
+            calls = []
+            def fake_eval(out, *, suite337, weights, policy_step, greedy_only, task_ids, deadline_unix):
+                calls.append((out.name, Path(weights).name, policy_step, greedy_only, task_ids))
+                modes = {'greedy': {'successes': 105, 'episodes': 150, 'success_rate': 0.7}}
+                if not greedy_only:
+                    modes['stochastic'] = {'successes': 110, 'episodes': 150, 'success_rate': 0.733333}
+                return {'by_mode': modes}
+            with patch.object(campaign, '_run_weaver_public_p0_host', side_effect=fake_eval):
+                campaign.run(root, time.time() + 100)
+            self.assertEqual(calls, [
+                ('frozen_actions_240000', 'latest_weights.pt', 180, True, (5, 7, 8)),
+                ('frozen_stopped_step_320', 'latest_weights.pt', 320, False, (5, 7, 8)),
+            ])
+            report = json.loads((root / 'spatial_comparison.json').read_bytes())
+            self.assertTrue(report['complete'])
+            self.assertTrue(report['stopped_early'])
+            self.assertEqual(len(report['milestones']), 2)
+            self.assertTrue(report['milestones'][1]['stopped_early'])
+            self.assertIn('stochastic', report['milestones'][1]['scores'])
+
 
 if __name__ == '__main__':
     unittest.main()

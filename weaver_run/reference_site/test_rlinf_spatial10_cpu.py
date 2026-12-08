@@ -437,6 +437,78 @@ class RlinfSpatial10CpuTests(unittest.TestCase):
         self.assertIn("lora_path: null", text)
         self.assertIn("max_episode_steps: 220", text)
 
+    def test_rlinf_diagnostic_and_ppo_fix_overrides_and_queue_admission(self):
+        # Step 3a: sync diagnostic with recompute_logprobs + bucket weight_syncer
+        sync_arm = sp10_run.training_arm("sync224full", "tuned", 41, "sync")
+        sync_ovs = sp10_run.arm_hydra_overrides(
+            sync_arm, max_steps=20, save_interval=1, critic_warmup_steps=10,
+            lr=2e-5, task_ids=(5, 7, 8), system_arm="sync",
+            recompute_logprobs=True, weight_syncer="bucket",
+        )
+        self.assertIn("++algorithm.recompute_logprobs=true", sync_ovs)
+        self.assertIn("weight_syncer.type=bucket", sync_ovs)
+        self.assertIn("+weight_syncer.bucket.bucket_size=536870912", sync_ovs)
+
+        # recompute_logprobs is rejected for async modes
+        async_arm = sp10_run.training_arm("async224carry", "tuned", 41, "partial", total_num_envs=32)
+        self.assertEqual(async_arm["total_num_envs"], 32)
+        self.assertEqual(async_arm["global_batch_size"], 896)
+        with self.assertRaisesRegex(ValueError, "sync224full"):
+            sp10_run.arm_hydra_overrides(
+                async_arm, max_steps=20, save_interval=1, critic_warmup_steps=5,
+                recompute_logprobs=True,
+            )
+
+        # Step 3b: fixed PPO recipe overrides
+        ppo_ovs = sp10_run.arm_hydra_overrides(
+            async_arm, max_steps=120, save_interval=1, critic_warmup_steps=5,
+            lr=2e-5, value_lr=3e-4, clip_grad=1.0, clip_ratio_high=0.2,
+            use_fp32_master_params=True, lr_warmup_steps=15, task_ids=(5, 7, 8),
+            system_arm="partial",
+        )
+        for expected in (
+            "env.train.total_num_envs=32",
+            "actor.global_batch_size=896",
+            "actor.optim.lr=2e-05",
+            "actor.optim.value_lr=0.0003",
+            "actor.optim.clip_grad=1.0",
+            "algorithm.clip_ratio_high=0.2",
+            "++actor.optim.use_fp32_master_params=true",
+            "++actor.optim.lr_scheduler=constant",
+            "++actor.optim.lr_warmup_steps=15",
+        ):
+            self.assertIn(expected, ppo_ovs)
+
+        # Queue submission pins new settings and forwards CLI flags
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            original = cli.cpu
+            def admission(argv, **kwargs):
+                data = json.loads(original(argv, **kwargs))
+                data.update(task_ids=[5, 7, 8], system_arm="partial")
+                return json.dumps(data)
+            with patch.object(cli, "cpu", side_effect=admission):
+                sp10_queue.submit(
+                    cli, "ppo_fix", mode="async224carry", rlinf_commit=sp10_run.RLINF_COMMIT,
+                    native_recipe="tuned", match_generated_actions=True, task_ids="5,7,8",
+                    system_arm="partial", training_seed=41, target_env_steps=480_000,
+                    lr=2e-5, value_lr=3e-4, critic_warmup_steps=5, clip_grad=1.0,
+                    clip_ratio_high=0.2, use_fp32_master_params=True, lr_warmup_steps=15,
+                    total_num_envs=32, fix_carry_chunk_reward=True,
+                )
+            argv = cli.created[0]["argv"]
+            self.assertIn("--use-fp32-master-params", argv)
+            self.assertEqual(argv[argv.index("--total-num-envs") + 1], "32")
+            self.assertEqual(argv[argv.index("--clip-grad") + 1], "1.0")
+            self.assertEqual(argv[argv.index("--clip-ratio-high") + 1], "0.2")
+            self.assertEqual(argv[argv.index("--lr-warmup-steps") + 1], "15")
+            with self.assertRaises(ValueError):
+                sp10_queue.submit(
+                    cli, "bad_recompute", mode="async224carry", rlinf_commit=sp10_run.RLINF_COMMIT,
+                    native_recipe="tuned", match_generated_actions=True, task_ids="5,7,8",
+                    system_arm="partial", recompute_logprobs=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

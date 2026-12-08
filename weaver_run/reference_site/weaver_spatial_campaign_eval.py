@@ -70,24 +70,45 @@ def run(root, deadline):
     if len(renderers) != receipt["real_workers"] or any(
             r["backend"] != "egl" or r["physics_engine"]["version"] != "3.3.7" for r in renderers):
         raise ValueError("Missing expected training-worker hardware EGL or MuJoCo receipts")
+    stopped_early = receipt.get("runner_final_state") == "stopped_by_user"
     record = dict(complete=False, milestones=evidence, renderers=renderers, training_started_ns=receipt["started_ns"],
-                  evaluation_started_unix=time.time(), wall_deadline_unix=deadline)
+                  evaluation_started_unix=time.time(), wall_deadline_unix=deadline,
+                  **({"stopped_early": True} if stopped_early else {}))
     base_run.write_result(report, record)
     for target in milestones:
         directory = training / "action_milestones" / str(target)
-        measure = json.loads((directory / "measurement.json").read_bytes())
+        measure_path = directory / "measurement.json"
+        if stopped_early and not measure_path.is_file():
+            continue
+        measure = json.loads(measure_path.read_bytes())
         actions = measure["known_action_steps"]
         if (measure["target_policy_actions"] != target or not target <= actions <= budget
-                or target == budget and actions != budget):
+                or (not stopped_early and target == budget and actions != budget)):
             raise ValueError(f"Checkpoint action count disagrees with milestone {target}")
         out = root / ("frozen_actions_%d" % target)
         out.mkdir(exist_ok=True)
         started = time.time()
         summary = _run_weaver_public_p0_host(out, suite337=True, weights=directory / "latest_weights.pt",
-                                             policy_step=measure["policy_step"], greedy_only=target < budget,
+                                             policy_step=measure["policy_step"], greedy_only=(stopped_early or target < budget),
                                              task_ids=tasks,
                                              deadline_unix=deadline)
         evidence.append(dict(**measure, scores=summary["by_mode"], output=str(out), evaluation_seconds=time.time()-started))
+        base_run.write_result(report, record)
+    if stopped_early:
+        final_dir = training / "checkpoints"
+        final_manifest = json.loads((final_dir / "manifest.json").read_bytes())
+        final_step = int(final_manifest["steps"]["policy"])
+        budget_status = final_manifest.get("metadata", {}).get("budget_status", {})
+        out = root / f"frozen_stopped_step_{final_step}"
+        out.mkdir(exist_ok=True)
+        started = time.time()
+        summary = _run_weaver_public_p0_host(out, suite337=True, weights=final_dir / "latest_weights.pt",
+                                             policy_step=final_step, greedy_only=False,
+                                             task_ids=tasks, deadline_unix=deadline)
+        evidence.append(dict(target_policy_actions=None, stopped_early=True, policy_step=final_step,
+                             known_action_steps=budget_status.get("known_action_steps"),
+                             known_reset_steps=budget_status.get("known_reset_steps"),
+                             scores=summary["by_mode"], output=str(out), evaluation_seconds=time.time()-started))
         base_run.write_result(report, record)
     record.update(complete=True, finished_unix=time.time())
     base_run.write_result(report, record)

@@ -200,7 +200,7 @@ def fixed_validation_arguments(config):
             for part in ('--fixed-validation-'+key.replace('_','-'),str(value))]
 
 
-def training_arguments(values, *, model_free=False, num_eval_workers=None, template=None, fixed_validation=None, batch_autotune=False, real_sampling='chunks', real_workers=4, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0):
+def training_arguments(values, *, model_free=False, num_eval_workers=None, template=None, fixed_validation=None, batch_autotune=False, real_sampling='chunks', real_workers=4, all_spatial_tasks=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     options = mode_options(model_free, num_eval_workers)
     batch_autotune_options(model_free, num_eval_workers, batch_autotune)
     validation = fixed_validation_options(model_free,num_eval_workers,fixed_validation,all_spatial_tasks=all_spatial_tasks,real_sampling=real_sampling)
@@ -230,6 +230,16 @@ def training_arguments(values, *, model_free=False, num_eval_workers=None, templ
             })
         if policy_train_start_step > 0:
             changes['--policy-train-start-step'] = str(policy_train_start_step)
+        if policy_lr is not None:
+            changes['--policy-lr'] = str(policy_lr)
+        if value_lr is not None:
+            changes['--value-lr'] = str(value_lr)
+        if kl_coef is not None:
+            changes['--kl-coef'] = str(kl_coef)
+        if policy_warmup_steps is not None:
+            changes['--policy-warmup-steps'] = str(policy_warmup_steps)
+        if value_warmup_steps is not None:
+            changes['--value-warmup-steps'] = str(value_warmup_steps)
     remove = (set(changes)
               | ({'--world-backend-config'} if model_free else set())
               | ({'--checkpoint2'} if (model_free and not recipe['uses_distilled_checkpoint2']) else set()))
@@ -284,6 +294,16 @@ def add_rollout_arguments(parser):
                         help='Base SFT policy variant for the selected LIBERO benchmark (traj1 requires libero_spatial; trajall requires libero_10).')
     parser.add_argument('--policy-train-start-step', type=int, default=0,
                         help='Warm up value/critic heads before updating the actor for N optimizer steps.')
+    parser.add_argument('--policy-lr', type=float, default=None,
+                        help='Override peak policy learning rate for model-free training.')
+    parser.add_argument('--value-lr', type=float, default=None,
+                        help='Override peak value/critic learning rate for model-free training.')
+    parser.add_argument('--kl-coef', type=float, default=None,
+                        help='Override KL penalty coefficient for model-free training.')
+    parser.add_argument('--policy-warmup-steps', type=int, default=None,
+                        help='Override policy LR linear warmup steps for model-free training.')
+    parser.add_argument('--value-warmup-steps', type=int, default=None,
+                        help='Override value LR linear warmup steps for model-free training.')
     parser.add_argument('--max-policy-updates', type=int, default=None,
                         help='Stop model-free training cleanly after completing N synchronized policy updates.')
     parser.add_argument('--initial-weights', type=str, default=None,
@@ -317,7 +337,7 @@ def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_poli
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
@@ -330,6 +350,21 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(type(policy_train_start_step) is int and policy_train_start_step >= 0
             and (policy_train_start_step == 0 or model_free),
             '--policy-train-start-step requires a nonnegative integer and --model-free')
+    require(policy_lr is None
+            or (type(policy_lr) in (float, int) and math.isfinite(policy_lr) and policy_lr > 0 and model_free),
+            '--policy-lr must be a positive finite float and requires --model-free')
+    require(value_lr is None
+            or (type(value_lr) in (float, int) and math.isfinite(value_lr) and value_lr > 0 and model_free),
+            '--value-lr must be a positive finite float and requires --model-free')
+    require(kl_coef is None
+            or (type(kl_coef) in (float, int) and math.isfinite(kl_coef) and kl_coef >= 0 and model_free),
+            '--kl-coef must be a nonnegative finite float and requires --model-free')
+    require(policy_warmup_steps is None
+            or (type(policy_warmup_steps) is int and policy_warmup_steps >= 0 and model_free),
+            '--policy-warmup-steps must be a nonnegative integer and requires --model-free')
+    require(value_warmup_steps is None
+            or (type(value_warmup_steps) is int and value_warmup_steps >= 0 and model_free),
+            '--value-warmup-steps must be a nonnegative integer and requires --model-free')
     require(max_policy_updates is None
             or (type(max_policy_updates) is int and max_policy_updates > 0 and model_free),
             '--max-policy-updates must be a positive integer and requires --model-free')
@@ -382,6 +417,16 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['pretrained_policy'] = pretrained_policy
     if policy_train_start_step > 0:
         explicit['policy_train_start_step'] = policy_train_start_step
+    if policy_lr is not None:
+        explicit['policy_lr'] = float(policy_lr)
+    if value_lr is not None:
+        explicit['value_lr'] = float(value_lr)
+    if kl_coef is not None:
+        explicit['kl_coef'] = float(kl_coef)
+    if policy_warmup_steps is not None:
+        explicit['policy_warmup_steps'] = policy_warmup_steps
+    if value_warmup_steps is not None:
+        explicit['value_warmup_steps'] = value_warmup_steps
     if max_policy_updates is not None:
         explicit['max_policy_updates'] = max_policy_updates
     if initial_weights is not None:
@@ -398,7 +443,7 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
@@ -408,6 +453,16 @@ def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_invento
         args.extend(['--pretrained-policy', pretrained_policy])
     if policy_train_start_step > 0:
         args.extend(['--policy-train-start-step', str(policy_train_start_step)])
+    if policy_lr is not None:
+        args.extend(['--policy-lr', str(policy_lr)])
+    if value_lr is not None:
+        args.extend(['--value-lr', str(value_lr)])
+    if kl_coef is not None:
+        args.extend(['--kl-coef', str(kl_coef)])
+    if policy_warmup_steps is not None:
+        args.extend(['--policy-warmup-steps', str(policy_warmup_steps)])
+    if value_warmup_steps is not None:
+        args.extend(['--value-warmup-steps', str(value_warmup_steps)])
     if max_policy_updates is not None:
         args.extend(['--max-policy-updates', str(max_policy_updates)])
     if initial_weights is not None:
@@ -490,6 +545,8 @@ def exec_managed_driver(overrides=()):
                     selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear, fp8_bf16_forward=selected.fp8_bf16_forward,
                     benchmark=selected.benchmark, train_task_id=selected.train_task_id, real_env_step_budget=selected.real_env_step_budget,
                     pretrained_policy=selected.pretrained_policy, policy_train_start_step=selected.policy_train_start_step,
+                    policy_lr=selected.policy_lr, value_lr=selected.value_lr, kl_coef=selected.kl_coef,
+                    policy_warmup_steps=selected.policy_warmup_steps, value_warmup_steps=selected.value_warmup_steps,
                     max_policy_updates=selected.max_policy_updates, initial_weights=selected.initial_weights,
                     trajectory_jit=selected.trajectory_jit,
                     real_sampling=selected.real_sampling)
@@ -505,7 +562,9 @@ def exec_managed_driver(overrides=()):
                 agent=str(ROOT/"envs/config/agent.yaml"),trainer=str(ROOT/"envs/config/trainer.yaml"))
     argv=training_arguments(values,model_free=selected.model_free,num_eval_workers=selected.num_eval_workers,
                             fixed_validation=fixed_validation_overrides(selected),batch_autotune=selected.batch_autotune,real_sampling=selected.real_sampling,real_workers=workers,all_spatial_tasks=selected.all_spatial_tasks,benchmark=selected.benchmark,real_env_step_budget=selected.real_env_step_budget,
-                            pretrained_policy=selected.pretrained_policy,policy_train_start_step=selected.policy_train_start_step) + other
+                            pretrained_policy=selected.pretrained_policy,policy_train_start_step=selected.policy_train_start_step,
+                            policy_lr=selected.policy_lr,value_lr=selected.value_lr,kl_coef=selected.kl_coef,
+                            policy_warmup_steps=selected.policy_warmup_steps,value_warmup_steps=selected.value_warmup_steps) + other
     env=dict(os.environ)
     env.update(read(RECIPE/"env.json"))
     env.update(ACCERL_BATCH_AUTOTUNE=str(int(selected.batch_autotune)),ACCERL_MODEL_FREE=str(int(selected.model_free)),
@@ -522,6 +581,17 @@ def exec_managed_driver(overrides=()):
         env['ACCERL_POLICY_TRAIN_START_STEP'] = str(selected.policy_train_start_step)
     else:
         env.pop('ACCERL_POLICY_TRAIN_START_STEP', None)
+    for env_key, attr in (
+        ('ACCERL_POLICY_LR', selected.policy_lr),
+        ('ACCERL_VALUE_LR', selected.value_lr),
+        ('ACCERL_KL_COEF', selected.kl_coef),
+        ('ACCERL_POLICY_WARMUP_STEPS', selected.policy_warmup_steps),
+        ('ACCERL_VALUE_WARMUP_STEPS', selected.value_warmup_steps),
+    ):
+        if attr is not None:
+            env[env_key] = str(attr)
+        else:
+            env.pop(env_key, None)
     if selected.max_policy_updates is not None:
         env['ACCERL_MAX_POLICY_UPDATES'] = str(selected.max_policy_updates)
     else:
@@ -559,9 +629,9 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights)
+                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
@@ -584,7 +654,7 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         put(Path(values['pipeline']),effective_pipeline(True, real_workers=real_workers, all_spatial_tasks=all_spatial_tasks, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=spatial_comparison, training_seed=training_seed, train_task_ids=train_task_ids))
     else:
         put(work/"world.json", expand(read(RECIPE/"world_backend_config.json"),values))
-    argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget,pretrained_policy=pretrained_policy,policy_train_start_step=policy_train_start_step)
+    argv=training_arguments(values,model_free=model_free,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,real_sampling=real_sampling,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,real_env_step_budget=real_env_step_budget,pretrained_policy=pretrained_policy,policy_train_start_step=policy_train_start_step,policy_lr=policy_lr,value_lr=value_lr,kl_coef=kl_coef,policy_warmup_steps=policy_warmup_steps,value_warmup_steps=value_warmup_steps)
     env={k:v for k,v in os.environ.items() if not k.startswith(("ACCERL_","ACCE_CAPTURE_","NSYS_","CUDA_INJECTION","NVTX_INJECTION","EXPERIMENT_QUEUE_"))}
     for key in ("RAY_ADDRESS","SOFT_STOP_AT","MEASURE_STOP_AFTER_EPOCHS","SHORT_TEST_DEADLINE",
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE","CUDA_MPS_PINNED_DEVICE_MEM_LIMIT","CUDA_MPS_CLIENT_PRIORITY"):
@@ -626,6 +696,16 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         env['ACCERL_PRETRAINED_POLICY'] = pretrained_policy
     if policy_train_start_step > 0:
         env['ACCERL_POLICY_TRAIN_START_STEP'] = str(policy_train_start_step)
+    if policy_lr is not None:
+        env['ACCERL_POLICY_LR'] = str(policy_lr)
+    if value_lr is not None:
+        env['ACCERL_VALUE_LR'] = str(value_lr)
+    if kl_coef is not None:
+        env['ACCERL_KL_COEF'] = str(kl_coef)
+    if policy_warmup_steps is not None:
+        env['ACCERL_POLICY_WARMUP_STEPS'] = str(policy_warmup_steps)
+    if value_warmup_steps is not None:
+        env['ACCERL_VALUE_WARMUP_STEPS'] = str(value_warmup_steps)
     if max_policy_updates is not None:
         env['ACCERL_MAX_POLICY_UPDATES'] = str(max_policy_updates)
     if initial_weights is not None:
@@ -804,6 +884,8 @@ def main():
                               args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward,
                               benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget,
                               pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step,
+                              policy_lr=args.policy_lr, value_lr=args.value_lr, kl_coef=args.kl_coef,
+                              policy_warmup_steps=args.policy_warmup_steps, value_warmup_steps=args.value_warmup_steps,
                               max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights,
                               trajectory_jit=args.trajectory_jit,
                               real_sampling=args.real_sampling)

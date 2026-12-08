@@ -90,6 +90,16 @@ def main():
             )
         if os.environ.get('ACCERL_POLICY_TRAIN_START_STEP'):
             expected['policy_train_start_step'] = int(os.environ['ACCERL_POLICY_TRAIN_START_STEP'])
+        if os.environ.get('ACCERL_POLICY_LR'):
+            expected['policy_lr'] = float(os.environ['ACCERL_POLICY_LR'])
+        if os.environ.get('ACCERL_VALUE_LR'):
+            expected['value_lr'] = float(os.environ['ACCERL_VALUE_LR'])
+        if os.environ.get('ACCERL_KL_COEF'):
+            expected['kl_coef'] = float(os.environ['ACCERL_KL_COEF'])
+        if os.environ.get('ACCERL_POLICY_WARMUP_STEPS'):
+            expected['policy_warmup_steps'] = int(os.environ['ACCERL_POLICY_WARMUP_STEPS'])
+        if os.environ.get('ACCERL_VALUE_WARMUP_STEPS'):
+            expected['value_warmup_steps'] = int(os.environ['ACCERL_VALUE_WARMUP_STEPS'])
         validation = fixed_validation_options(True, count, fixed_validation_overrides(args),
                                               all_spatial_tasks=(os.environ.get('ACCERL_ALL_SPATIAL_TASKS','0')=='1'),
                                               real_sampling=os.environ.get('ACCERL_REAL_SAMPLING','chunks'))

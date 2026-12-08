@@ -105,3 +105,37 @@ class SpatialQueueTest(unittest.TestCase):
                          real_env_step_budget=11_000_000, spatial_comparison=compared,
                          pipeline_config=runtime.to_dict(), pipeline_config_path=str(root/'formal_v3/pipeline_config.json'))
             check_cost_scheduler_state(state, None, root)
+
+    def test_accerl_recipe_overrides_reach_manifest_and_train_argv(self):
+        from spatial_startup_probe import RECIPE, validate_recipe
+        from launch import rollout_options, training_arguments, settings
+        repo = Path(__file__).resolve().parents[2]
+        overrides = dict(policy_lr=2.5e-5, value_lr=2e-4, kl_coef=0.03, policy_warmup_steps=20, value_warmup_steps=20)
+        recipe = dict(RECIPE, spatial_short_run=False, training_seed=41, train_task_ids=(5, 7, 8),
+                      real_env_step_budget=10_560_000, policy_action_budget=960_000, **overrides)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'mps.json').write_bytes(b'{}')
+            with (patch.object(cli, 'PARENT', root),
+                  patch.dict(cli.PROFILES, {'restore': {'mps_receipt': cli.digest(b'{}')}}),
+                  patch.object(cli, 'revision', return_value='e' * 40)):
+                record = cli.make_spec('restore', 'boost3', root, root, checkout=repo, **recipe)
+            for key, val in overrides.items():
+                self.assertEqual(record[key], val)
+                flag = '--' + key.replace('_', '-')
+                self.assertEqual(record['job']['argv'][record['job']['argv'].index(flag) + 1], str(val))
+            self.assertEqual(record['action_milestones'], [240000, 480000, 720000, 960000])
+            with self.assertRaises(ValueError):
+                validate_recipe(dict(RECIPE, policy_lr=2.5e-5))
+            with self.assertRaises(ValueError):
+                rollout_options(False, policy_lr=2.5e-5)
+            with self.assertRaises(ValueError):
+                rollout_options(True, kl_coef=-0.1)
+            values = dict(settings(), ids='4,5,6,7', world='', pipeline='p.json', checkpoints='c',
+                          agent='a.yaml', trainer='t.yaml')
+            train_argv = training_arguments(values, model_free=True, all_spatial_tasks=True,
+                                            pretrained_policy='traj1', **overrides)
+            for key, val in overrides.items():
+                flag = '--' + key.replace('_', '-')
+                self.assertEqual(train_argv.count(flag), 1)
+                self.assertEqual(train_argv[train_argv.index(flag) + 1], str(val))
