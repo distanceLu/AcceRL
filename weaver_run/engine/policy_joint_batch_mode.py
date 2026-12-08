@@ -14,6 +14,7 @@ from pathlib import Path
 GLOBAL_BATCH = 576
 LOCAL_BATCH = 144
 WORLD_SIZE = 4
+SUPPORTED_AUTOTUNE_MICROS = (8, 16, 24, 36, 48)
 INSTALLED_SOURCE_HASHES = {
     'engine': ('/mnt/data/lcx3/envs/merged-env/lib/python3.11/site-packages/deepspeed/runtime/engine.py',
                '310443345985c10ef9b5e8eea4176bb03d981e26fe3671054b331138c7ababdc'),
@@ -100,8 +101,8 @@ class PolicyJointBatchMode:
         scheduled = mode_for_step(policy_step, model_free=self.model_free)
         if self.autotune:
             micro = self._last_mode[0] if micro is None else micro
-            if type(micro) is not int or micro not in (8, 16, 24):
-                raise ValueError('Autotuned Policy micro must be 8, 16 or 24')
+            if type(micro) is not int or micro not in SUPPORTED_AUTOTUNE_MICROS:
+                raise ValueError('Autotuned Policy micro must be 8, 16, 24, 36 or 48')
             gas = LOCAL_BATCH // micro
         else:
             if micro is not None:

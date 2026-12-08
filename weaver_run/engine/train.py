@@ -5421,12 +5421,23 @@ def main(args):
     autotune_runtime = None
     if batch_autotune:
         from batch_autotune_runtime import BatchAutotuneRuntime
+        raw_jit_micro = os.environ.get('ACCERL_JIT_TRAIN_MICRO')
+        if raw_jit_micro not in (None, ''):
+            if not trajectory_jit:
+                raise ValueError('ACCERL_JIT_TRAIN_MICRO requires ACCERL_TRAJECTORY_JIT=1')
+            jit_train_micro = int(raw_jit_micro)
+            if jit_train_micro not in (16, 24, 36, 48):
+                raise ValueError('ACCERL_JIT_TRAIN_MICRO must be 16, 24, 36 or 48')
+        else:
+            jit_train_micro = 16
         autotune_runtime = BatchAutotuneRuntime(ray=ray, trainers=training_groups['policy'],
             inference_pool=inference_pool,replay=replay_buffers[0],writer=writer,
-            experiment=experiment,directory=os.environ['ACCERL_DATA_DIR'],trajectory_jit=trajectory_jit)
+            experiment=experiment,directory=os.environ['ACCERL_DATA_DIR'],trajectory_jit=trajectory_jit,
+            fixed_train_micro=jit_train_micro if trajectory_jit else None)
         if trajectory_jit:
             experiment.event('trajectory_jit_training_started', details=dict(
-                train_micro=16, gradient_accumulation=9, global_batch=576, context_micro=2,
+                train_micro=jit_train_micro, gradient_accumulation=144 // jit_train_micro, global_batch=576, context_micro=2,
+                distributed_deferred_forward_vote=os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE') == '1',
                 advantage_normalization='ema_zscore', advantage_ema_beta=.9, real_sampling=real_sampling,
                 real_rollout_workers=len(rollout_workers), eval_workers=len(eval_workers)))
             experiment.flush()

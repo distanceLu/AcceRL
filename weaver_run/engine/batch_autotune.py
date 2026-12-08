@@ -14,6 +14,7 @@ from statistics import median
 GIB = 1024 ** 3
 MIN_IMPROVEMENT = .03
 MAX_LATENCY_RATIO = 1.25
+SUPPORTED_FIXED_TRAIN_MICROS = (8, 16, 24, 36, 48)
 
 
 def _positive_number(value):
@@ -151,7 +152,11 @@ class BatchAutotuner:
         self.phase = 'refresh' if config.enabled else 'disabled'
         self._current = dict(train_micro=8, refresh_micro=2)
         if fixed_train_micro is not None:
-            if type(fixed_train_micro) is not int or fixed_train_micro not in config.train_candidates or not config.enabled:
+            allowed_fixed = set(config.train_candidates) | {36, 48}
+            if (type(fixed_train_micro) is not int
+                    or fixed_train_micro not in SUPPORTED_FIXED_TRAIN_MICROS
+                    or fixed_train_micro not in allowed_fixed
+                    or not config.enabled):
                 raise ValueError('Fixed training batch requires an enabled, supported microbatch')
             self._current['train_micro'] = fixed_train_micro
             self.phase = 'frozen'

@@ -43,13 +43,17 @@ class DeviceMemoryMeter:
                     activation_bytes=max(0,self.activation))
 
 
+SUPPORTED_TRAIN_MICROS = (8, 16, 24, 36, 48)
+SUPPORTED_JIT_TRAIN_MICROS = (16, 24, 36, 48)
+
+
 def configure_training(owner, policy_step, micro):
     if (not getattr(owner, '_batch_autotune_enabled', False)
             or owner.training_role != 'policy' or owner.world_config.backend != 'model_free'):
         raise ValueError('Batch autotuning is restricted to opted-in model-free Policy owners')
     if owner._policy_joint_batch_mode.active is not None:
         raise RuntimeError('Cannot change a batch during an active update')
-    if type(policy_step) is not int or policy_step != owner.global_step+1 or type(micro) is not int or micro not in (8,16,24):
+    if type(policy_step) is not int or policy_step != owner.global_step+1 or type(micro) is not int or micro not in SUPPORTED_TRAIN_MICROS:
         raise ValueError('Batch choice must name the next update and a supported micro')
     owner._autobatch_next = (policy_step,micro)
     owner._autobatch_train_report = None
@@ -205,11 +209,20 @@ def aggregate_sample(policy_step, update_seconds, trainers, inference):
 
 class BatchAutotuneRuntime:
     def __init__(self, *, ray, trainers, inference_pool, replay, writer, experiment, directory,
-                 trajectory_jit=False):
+                 trajectory_jit=False, fixed_train_micro=None):
         from batch_autotune import BatchAutotuneConfig, BatchAutotuner
         self.trajectory_jit = trajectory_jit
+        if trajectory_jit:
+            jit_micro = 16 if fixed_train_micro is None else fixed_train_micro
+            if type(jit_micro) is not int or jit_micro not in SUPPORTED_JIT_TRAIN_MICROS:
+                raise ValueError('Trajectory JIT fixed training micro must be 16, 24, 36 or 48')
+            self.fixed_train_micro = jit_micro
+        else:
+            if fixed_train_micro is not None:
+                raise ValueError('Fixed training micro override requires trajectory JIT')
+            self.fixed_train_micro = None
         self.controller = BatchAutotuner(BatchAutotuneConfig(enabled=True),
-                                         fixed_train_micro=16 if trajectory_jit else None)
+                                         fixed_train_micro=self.fixed_train_micro)
         self.ray,self.trainers,self.inference,self.replay = ray,trainers,inference_pool,replay
         self.writer,self.experiment,self.directory = writer,experiment,Path(directory)
         self.started = None
@@ -237,8 +250,8 @@ class BatchAutotuneRuntime:
         inference = self.ray.get([x.get_batch_autotune_stats.remote(policy_step) for x in self.inference],timeout=30)
         sample = aggregate_sample(policy_step,seconds,training,inference)
         if self.trajectory_jit:
-            if sample['refresh_observations'] or any(t['micro'] != 16 for t in training):
-                raise RuntimeError('Trajectory JIT requires local GAE and a training microbatch of 16')
+            if sample['refresh_observations'] or any(t['micro'] != self.fixed_train_micro for t in training):
+                raise RuntimeError(f'Trajectory JIT requires local GAE and a training microbatch of {self.fixed_train_micro}')
             sample['rollout_action_requests_by_rank'] = {
                 str(x['rank']): len(x['action_latencies']) for x in inference}
         chosen = dict(self.controller.current)

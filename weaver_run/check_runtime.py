@@ -69,6 +69,19 @@ def main():
         raise ValueError('ACCERL_FP8_BF16_FORWARD must be 0 or 1')
     if fp8_bf16_fwd == '1' and fp8_base != '1':
         raise ValueError('ACCERL_FP8_BF16_FORWARD=1 requires ACCERL_FP8_BASE_LINEAR=1')
+    jit_micro = os.environ.get('ACCERL_JIT_TRAIN_MICRO')
+    if jit_micro not in (None, ''):
+        if not (args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'):
+            raise ValueError('ACCERL_JIT_TRAIN_MICRO requires model-free trajectory JIT')
+        if jit_micro not in ('16', '24', '36', '48'):
+            raise ValueError('ACCERL_JIT_TRAIN_MICRO must be 16, 24, 36, or 48')
+    dist_deferred = os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE', '0')
+    if dist_deferred not in ('0', '1'):
+        raise ValueError('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE must be 0 or 1')
+    if dist_deferred == '1' and not (
+            args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
+            and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'):
+        raise ValueError('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 requires model-free trajectory JIT with fast JIT boundaries')
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:

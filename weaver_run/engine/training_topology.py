@@ -92,6 +92,9 @@ def ray_init_options(bindings, layout=DUAL_LAYOUT, active_kinds=None, inference_
             **{key: os.environ[key] for key in ("ACCERL_MODEL_FREE_OPT", "ACCERL_MF_H2D_PREFETCH",
                                                  "ACCERL_MF_MLP_RECOMPUTE")
                if kinds == ("policy",) and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1" and key in os.environ},
+            **{key: os.environ[key] for key in ("ACCERL_JIT_TRAIN_MICRO",
+                                                 "ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE")
+               if kinds == ("policy",) and os.environ.get(key)},
             "CUDA_VISIBLE_DEVICES": "",
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         }},

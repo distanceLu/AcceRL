@@ -5,7 +5,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-from policy_joint_batch_mode import mode_for_step, expected_completed_microsteps
+from policy_joint_batch_mode import (SUPPORTED_AUTOTUNE_MICROS, mode_for_step,
+                                     expected_completed_microsteps)
 
 
 def validate_policy_batch_mode_receipts(rows, *, run_id, steps, model_free=False, autotune=False):
@@ -41,7 +42,7 @@ def validate_policy_batch_mode_receipts(rows, *, run_id, steps, model_free=False
         if autotune:
             micro,gas = details.get('micro'), details.get('gas')
             if (details.get('autotune') is not True or type(micro) is not int
-                    or micro not in (8,16,24) or type(gas) is not int or gas != 144//micro
+                    or micro not in SUPPORTED_AUTOTUNE_MICROS or type(gas) is not int or gas != 144//micro
                     or cumulative[rank] % gas != 0):
                 raise RuntimeError('Invalid autotuned Policy geometry or unsafe GAS boundary')
             old_micro,old_gas = last_modes[rank]

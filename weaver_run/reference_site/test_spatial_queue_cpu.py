@@ -139,3 +139,56 @@ class SpatialQueueTest(unittest.TestCase):
                 flag = '--' + key.replace('_', '-')
                 self.assertEqual(train_argv.count(flag), 1)
                 self.assertEqual(train_argv[train_argv.index(flag) + 1], str(val))
+
+    def test_jit_micro_and_distributed_deferred_vote_reach_manifest_and_queue_argv(self):
+        from spatial_startup_probe import RECIPE
+        from reference_site.queue_wrapper import training_entry
+        repo = Path(__file__).resolve().parents[2]
+        recipe = dict(RECIPE, spatial_short_run=False, training_seed=41, train_task_ids=(5, 7, 8),
+                      real_env_step_budget=2_640_000, policy_action_budget=240_000,
+                      jit_train_micro=24, distributed_deferred_forward_vote=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'mps.json').write_bytes(b'{}')
+            with (patch.object(cli, 'PARENT', root),
+                  patch.dict(cli.PROFILES, {'restore': {'mps_receipt': cli.digest(b'{}')}}),
+                  patch.object(cli, 'revision', return_value='f' * 40)):
+                record = cli.make_spec('restore', 'sat24', root, root, checkout=repo, **recipe)
+            self.assertEqual(record['jit_train_micro'], 24)
+            self.assertTrue(record['distributed_deferred_forward_vote'])
+            argv = record['job']['argv']
+            self.assertEqual(argv[argv.index('--jit-train-micro') + 1], '24')
+            self.assertIn('--distributed-deferred-forward-vote', argv)
+            brief = cli.summary(record, None)
+            self.assertEqual(brief['jit_train_micro'], 24)
+            self.assertTrue(brief['distributed_deferred_forward_vote'])
+            parsed_args = types.SimpleNamespace(
+                source=repo / 'weaver_run/engine', root=root, git_commit='f' * 40,
+                model_free=True, num_eval_workers=0, batch_autotune=True, trajectory_jit=True,
+                real_sampling='uniform_blocks', real_workers=12, no_micro_cache_trim=True,
+                rollout_inventory_gate=True, compile_action_inference=True, real_episodes_per_minute=0.0,
+                trainer_mps_percent=95, trainer_compile='on', all_spatial_tasks=True,
+                fp8_base_linear=True, fp8_bf16_forward=True, benchmark='libero_spatial',
+                real_env_step_budget=2_640_000, pretrained_policy='traj1', policy_train_start_step=0,
+                fixed_validation_interval_env_steps=0, fixed_validation_patience=3,
+                fixed_validation_min_env_steps=300000, fixed_validation_min_delta_successes=1,
+                jit_train_micro=24, distributed_deferred_forward_vote=True,
+            )
+            mk = training_entry.mode_kwargs(parsed_args)
+            self.assertEqual(mk['jit_train_micro'], 24)
+            self.assertTrue(mk['distributed_deferred_forward_vote'])
+            runner_cmd = training_entry.runner_command(parsed_args)
+            self.assertEqual(runner_cmd[runner_cmd.index('--jit-train-micro') + 1], '24')
+            self.assertIn('--distributed-deferred-forward-vote', runner_cmd)
+            # check_state rejects mismatched overrides.
+            with self.assertRaises(ValueError):
+                training_entry.check_state(
+                    dict(jit_train_micro=16, distributed_deferred_forward_vote=True,
+                         model_free=True, num_eval_workers=0, batch_autotune=True, trajectory_jit=True,
+                         real_sampling='uniform_blocks', real_workers=12, no_micro_cache_trim=True,
+                         rollout_inventory_gate=True, compile_action_inference=True,
+                         real_episodes_per_minute=0.0, trainer_mps_percent=95, trainer_compile='on',
+                         all_spatial_tasks=True, fp8_base_linear=True, fp8_bf16_forward=True,
+                         benchmark='libero_spatial', real_env_step_budget=2_640_000,
+                         pretrained_policy='traj1', policy_train_start_step=0),
+                    repo / 'weaver_run/engine', root, **mk)

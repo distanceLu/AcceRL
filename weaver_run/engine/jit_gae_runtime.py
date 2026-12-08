@@ -19,6 +19,24 @@ from jit_gae import ReverseGAE, masked_policy_loss
 from jit_gae_plan import build_plan
 
 
+SUPPORTED_JIT_TRAIN_MICROS = (16, 24, 36, 48)
+
+
+def _expected_jit_train_micro(paired_micro):
+    if paired_micro is not None:
+        return paired_micro
+    raw = os.environ.get('ACCERL_JIT_TRAIN_MICRO')
+    if raw in (None, ''):
+        return 16
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f'Invalid ACCERL_JIT_TRAIN_MICRO: {raw!r}') from exc
+    if value not in SUPPORTED_JIT_TRAIN_MICROS:
+        raise ValueError(f'ACCERL_JIT_TRAIN_MICRO must be one of {SUPPORTED_JIT_TRAIN_MICROS}, got {value}')
+    return value
+
+
 def _distributed():
     return dist.is_available() and dist.is_initialized()
 
@@ -232,7 +250,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             # After DeepSpeed divides by GAS = 144/micro, the multiplier of
             # each original eight-sample group must stay 1/18 for every shape.
             denominators = np.asarray(original_denominators)
-            if (micro != (paired_micro or 16) or denominators.shape != (len(masks),)
+            expected_micro = _expected_jit_train_micro(paired_micro)
+            if (micro != expected_micro or len(masks) % micro != 0
+                    or denominators.shape != (len(masks),)
                     or denominators.dtype.kind not in 'iu' or (denominators <= 0).any()
                     or (denominators > 8 * masks.shape[1] * masks.shape[2]).any()):
                 raise ValueError('Invalid original eight-sample token denominator')
@@ -255,10 +275,11 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     ema = owner.advantage_ema
     expected = ema.updates
     before_steps, before_skips = int(owner.model.global_steps), int(owner.model.skipped_steps)
+    allow_distributed_deferred = os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE') == '1'
     recipe_state = ema.mean.new_tensor([expected, version, len(bundles), micro, before_steps, before_skips,
         ema.beta, ema.scale_floor, ('optimizer_window','ema_zscore','ema_rms').index(config.advantage_norm),
         ('trainer_separate','fused').index(config.jit_gae_mode), owner.capture_policy_metadata['fresh_versions'][1],
-        config.policy_sampling == 'imagined_trajectories', fast])
+        config.policy_sampling == 'imagined_trajectories', fast, allow_distributed_deferred])
     _same_state(torch.cat((torch.stack((ema.mean, ema.variance)), recipe_state)))
     counters = dict(context_only_states=0, prepass_selected_and_context_states=0,
                     no_grad_forward_calls=0, selected_grad_states=0, selected_grad_forward_calls=0,
@@ -285,10 +306,13 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     if os.environ.get('ACCERL_JIT_BENCH_PLAN'):
         from critical_probe import TrainerProbe
         probe = TrainerProbe.for_update(owner, version + 1)
-    # ZeRO-2 can reduce gradients in every backward, including non-boundary
-    # micros. All ranks must agree the forward succeeded before entering it.
+    # ZeRO-2 reduces gradients on every microstep (partition_gradients=True), so
+    # default distributed runs validate each rank's forward before backward.
+    # Opt-in ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 collapses the GAS host
+    # syncs into one vote before the final microstep's backward/optimizer step.
     distributed_backward = _distributed() and dist.get_world_size() > 1
-    deferred_vote = (fast and probe is None and not distributed_backward
+    deferred_vote = (fast and probe is None
+                     and (not distributed_backward or allow_distributed_deferred)
                      and os.environ.get('ACCERL_DEFERRED_FORWARD_VOTE', '1') != '0')
     deferred_failed = torch.zeros((), dtype=torch.int32, device=device) if deferred_vote else None
     deferred_error = None
@@ -445,6 +469,8 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         original_shared_full_refresh_states=owner.capture_policy_metadata.get('jit_full_refresh_states'),
         initialization_prepass=bool(need_prepass), fast_jit_boundaries=fast, batched_window_context=batched_context,
         deferred_forward_vote=deferred_vote,
+        distributed_deferred_forward_vote=bool(deferred_vote and distributed_backward),
+        train_micro=micro, gradient_accumulation=len(bundles),
         packed_readback_host_wall_s=packed_readback_s, idle_trim_host_wall_s=idle_trim_s,
         selected_micro_prefetch=prefetch.receipt if prefetch is not None else None,
         context_forward_batch_limit=micro if batched_context else config.jit_context_micro,
