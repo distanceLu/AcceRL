@@ -75,6 +75,7 @@ class PipelineBudgetConfig:
     model_free: bool = False
     real_training_action_horizons_by_task: tuple[int, ...] | None = None
     train_task_id: int | None = None
+    train_task_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.model_free) is not bool:
@@ -105,6 +106,12 @@ class PipelineBudgetConfig:
             if not self.initial_state_enabled:
                 raise ValueError("real_training_action_horizon requires initial_state_enabled")
         horizons = self.real_training_action_horizons_by_task
+        if self.train_task_ids is not None:
+            from libero_benchmark import spatial_training_subset
+            if (self.train_task_id is not None or not self.model_free or not self.initial_state_enabled
+                    or self.initial_state_count != 500 or horizons is None):
+                raise ValueError('A Spatial subset requires its full model-free registry and one task selector')
+            object.__setattr__(self, 'train_task_ids', spatial_training_subset(self.train_task_ids))
         if self.train_task_id is not None and (
                 type(self.train_task_id) is not int or not 0 <= self.train_task_id < 10
                 or not self.model_free or not self.initial_state_enabled or self.initial_state_count != 500
@@ -149,6 +156,10 @@ class PipelineBudgetConfig:
         result = asdict(self)
         if self.train_task_id is None:
             result.pop('train_task_id')
+        if self.train_task_ids is None:
+            result.pop('train_task_ids')
+        else:
+            result['train_task_ids'] = list(self.train_task_ids)
         if self.real_training_action_horizons_by_task is not None:
             result['real_training_action_horizons_by_task'] = list(self.real_training_action_horizons_by_task)
         else:

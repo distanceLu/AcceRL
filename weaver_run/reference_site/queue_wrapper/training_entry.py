@@ -219,7 +219,8 @@ def check_cost_scheduler_state(state, source, root):
                                       all_spatial_tasks=state.get('all_spatial_tasks',False),
                                       benchmark=state.get('benchmark','libero_spatial'),
                                       train_task_id=state.get('train_task_id'), real_env_step_budget=state.get('real_env_step_budget'),
-                                      spatial_comparison=state.get('spatial_comparison', False), training_seed=state.get('training_seed'))
+                                      spatial_comparison=state.get('spatial_comparison', False), training_seed=state.get('training_seed'),
+                                      train_task_ids=state.get('train_task_ids'))
         if (state.get('cost_scheduler') is not None or state.get('pipeline_config') != expected
                 or state.get('pipeline_config_path') != str(root / 'formal_v3/pipeline_config.json')):
             raise ValueError('Model-free runner real rollout pipeline or cost scheduler differs from the request')
@@ -298,7 +299,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
         record = read_json(record_path) if record_path.is_file() else {}
         comparison = record.get('spatial_comparison') is True
         training_seed = record.get('training_seed')
-        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=comparison, training_seed=training_seed):
+        if read_json(root / 'git-pipeline.json') != effective_pipeline(True,real_workers=real_workers,all_spatial_tasks=all_spatial_tasks,benchmark=benchmark,train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, spatial_comparison=comparison, training_seed=training_seed, train_task_ids=record.get("train_task_ids")):
             raise ValueError('Frozen model-free pipeline differs from source')
         if training_seed is not None:
             evidence['training_seed'] = training_seed
@@ -310,7 +311,8 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             work=Path(temp)
             command,environment,resources=prepare(work,['4','5','6','7'],'weaverintegrated_cpu_check',
                 model_free=True,num_eval_workers=num_eval_workers,fixed_validation=fixed_validation,batch_autotune=batch_autotune,trajectory_jit=trajectory_jit,real_sampling=real_sampling,
-                spatial_comparison=comparison, training_seed=training_seed, **rollout)
+                spatial_comparison=comparison, training_seed=training_seed, train_task_ids=record.get("train_task_ids"),
+                policy_action_budget=record.get("policy_action_budget"), **rollout)
             check(work,command,environment,resources)
     else:
         backend = read_json(root / BACKEND_CONFIG)
@@ -1044,7 +1046,7 @@ def preflight_description(args):
                 native_preflight_plan=native_preflight_plan(args,'weaverintegrated_preflight_plan_only'),native_gpu_preflight_executed=False)
 
 
-def run(args):
+def run(args, *, before_training=None):
     budgets = validate_manual_contract(args.post_stop_grace_seconds)
     if getattr(args, 'stop_control', None) is not None or getattr(args, 'measurement_seconds', None) is not None:
         raise ValueError('Orange deployment is manual-stop only; no inherited calendar/duration')
@@ -1085,7 +1087,7 @@ def run(args):
                'measurement': {'anchor': 'manual_stop', 'four_hour_cutoff_enabled': False, 'stop_at_ns': None},
                'stop_trigger': None, 'run_id': None, 'last_synchronized_epochs': 0}
     if getattr(args, 'comparison_deadline_unix', None):
-        receipt.update(stop_authorization='one million executed policy actions or 24h from queue start',
+        receipt.update(stop_authorization='executed policy action target or 24h from queue start',
                        comparison_deadline_unix=args.comparison_deadline_unix)
     if short_run:
         receipt.update(short_measurement={}, stop_authorization='short-run publication window with reserved checkpoint time',
@@ -1109,6 +1111,16 @@ def run(args):
     failure = None
     try:
         wait_idle(source, env)
+        if before_training is not None:
+            phase_start = time.monotonic()
+            receipt['state'] = 'evaluating_p0'
+            atomic_json(receipt_path, receipt)
+            receipt['paired_p0'] = before_training(lambda: bool(received))
+            receipt['p0_phase_seconds'] = time.monotonic() - phase_start
+            atomic_json(receipt_path, receipt)
+            wait_idle(source, env)
+            if received:
+                raise RuntimeError('Training interrupted after paired P0')
         receipt['native_gpu_preflight'] = ({'skipped':True,'reason':'model_free'} if getattr(args,'model_free',False)
             else run_native_preflight(args, env, abort=lambda: bool(received)))
         atomic_json(receipt_path, receipt)

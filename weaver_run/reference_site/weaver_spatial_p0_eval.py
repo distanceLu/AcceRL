@@ -22,6 +22,12 @@ def shard_cases(cases, shard_index, num_shards):
     return [case for idx, case in enumerate(cases) if idx % num_shards == shard_index]
 
 
+def paired_subset_cases(all_cases, originals, task_ids, shard_index, num_shards, modes):
+    from weaver_run.reference_site.rlinf_spatial_eval import match_subset_reference, subset_shard_cases
+    cases = subset_shard_cases([c for c in all_cases if c['mode'] in modes], task_ids, shard_index, num_shards)
+    return cases, match_subset_reference(cases, originals)
+
+
 def summarize_rows(rows, modes):
     by_mode = {}
     per_task = {}
@@ -85,6 +91,7 @@ def main():
     )
     parser.add_argument("--num-images-in-input", type=int, default=1)
     parser.add_argument("--all-spatial-tasks", action="store_true")
+    parser.add_argument("--task-ids", help="Three original Spatial task IDs from the paired comparison")
     parser.add_argument("--lease-device-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
@@ -144,8 +151,21 @@ def main():
     cases = shard_cases(all_cases, args.shard_index, args.num_shards)
 
     ckpt_dir = args.pretrained_checkpoint.resolve()
-    reference_by_id = {}
-    if args.stage1c_reference:
+    reference_hashes = {}
+    if args.task_ids:
+        from frozen_policy_eval import APPROVED_GPUS
+        from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+        tasks = parse_task_ids(args.task_ids)
+        if (not args.all_spatial_tasks or not args.stage1c_reference or not engine or args.num_images_in_input != 1
+                or args.num_shards != len(APPROVED_GPUS) or gpu != APPROVED_GPUS[args.shard_index]):
+            raise ValueError("Paired Spatial subset requires original four GPU shards and MuJoCo 3.3.7")
+        originals = []
+        for idx, uuid in enumerate(APPROVED_GPUS):
+            path = args.stage1c_reference.with_name(f"public_p0_weaver_shard{idx}.json")
+            originals.extend(read_stage1c_reference(path, uuid, idx, ckpt_dir, all_cases=True))
+        cases, reference_hashes = paired_subset_cases(all_cases, originals, tasks, args.shard_index,
+                                                     args.num_shards, args.modes)
+    elif args.stage1c_reference:
         if (not engine or not args.all_spatial_tasks or args.num_shards != 4
                 or args.modes not in (["greedy"], ["greedy", "stochastic"])
                 or args.num_images_in_input != 1):
@@ -156,7 +176,7 @@ def main():
             cases = [case for case in cases if case["task_id"] == 5 and case["mode"] == "greedy"]
         if cases != [{key:row[key] for key in case} for case,row in zip(cases,old)] or len(cases) != len(old):
             raise ValueError("Generated cases differ from the ordered historical seeds or IDs")
-        reference_by_id = {row["pair_id"]:row for row in old}
+        reference_hashes = {row["pair_id"]:row["initial_state_hash"] for row in old}
     if not ckpt_dir.is_dir():
         raise FileNotFoundError(f"Pretrained checkpoint missing: {ckpt_dir}")
     identity = dict(
@@ -174,8 +194,10 @@ def main():
     if args.stage1c_reference:
         identity.update(engine=engine, stage1c_shard=str(args.stage1c_reference),
                         stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),
-                        task_id=5 if args.modes == ["greedy"] else None, center_crop=True, use_proprio=False, checkpoint2=None,
+                        task_id=5 if not args.task_ids and args.modes == ["greedy"] else None, center_crop=True, use_proprio=False, checkpoint2=None,
                         inference_batch_size=1)
+    if args.task_ids:
+        identity.update(task_ids=list(tasks), paired_state_hashes_sha256=digest(reference_hashes))
     if engine:
         identity["engine"] = engine
     payload = None
@@ -183,6 +205,8 @@ def main():
         load_deadline = time.time() + args.timeout_seconds
         payload, descriptor = load_snapshot(args.weights, load_deadline)
         metadata = descriptor["metadata"]
+        if args.task_ids and payload["manifest"]["metadata"]["initial_state_queue"]["scheduler"]["config"].get("train_task_ids") != list(tasks):
+            raise ValueError("Training snapshot has a different Spatial task subset")
         recipe = metadata["args"]
         if (Path(recipe["pretrained_checkpoint"]).resolve() != ckpt_dir or recipe["benchmark"] != "libero_spatial"
                 or recipe["num_images_in_input"] != 1 or recipe["use_proprio"] or recipe["checkpoint2"] is not None
@@ -253,9 +277,8 @@ def main():
                 if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
                     raise ValueError(f"Simulator or initial states differ for task {tid}")
                 envs[tid] = env
-            reference = reference_by_id.get(case["pair_id"])
             row = run_case(envs[tid], model, case, deadline, action_fn=action_chunk,
-                           expected_state_hash=reference["initial_state_hash"] if reference else None)
+                           expected_state_hash=reference_hashes.get(case["pair_id"]))
             rows.append(row)
             atomic_json(args.output, result)
             if len(rows) % 10 == 0 or len(rows) == len(cases):

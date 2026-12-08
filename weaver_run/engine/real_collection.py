@@ -69,6 +69,8 @@ class RealCollectionCoordinator:
             raise ValueError('Loaded initial-state pool count differs from the experiment configuration')
         if self.pipeline_config.train_task_id is not None and pool.get('task_suite') != 'libero_10':
             raise ValueError('Selected-task training requires the original LIBERO-10 registry')
+        if self.pipeline_config.train_task_ids is not None and pool.get('task_suite') != 'libero_spatial':
+            raise ValueError('Spatial subset training requires the original Spatial registry')
         for name, minimum in (('max_action_steps', 1), ('reset_steps', 0)):
             if type(pool.get(name)) is not int or pool[name] < minimum:
                 raise ValueError('Initial-state pool has invalid ' + name)
@@ -110,6 +112,7 @@ class RealCollectionCoordinator:
                 policy_action_budget=int(os.environ["ACCERL_POLICY_ACTION_BUDGET"])
                                     if "ACCERL_POLICY_ACTION_BUDGET" in os.environ else None,
                 train_task_id=self.pipeline_config.train_task_id,
+                train_task_ids=self.pipeline_config.train_task_ids,
                 wal_compact_interval_seconds=15.0)
             self.initial_state_pool = copied_pool
         return self.initial_state_scheduler

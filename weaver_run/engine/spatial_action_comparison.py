@@ -10,8 +10,16 @@ import time
 ACTION_BUDGET = 1_000_000
 # A one-action success consumes one action plus ten settling steps.
 PHYSICAL_LIMIT = ACTION_BUDGET * 11
-MILESTONES = (250_000, 500_000, 750_000, ACTION_BUDGET)
 ENGINE = Path("/mnt/data/lcx1/dong/rlinf-baseline-28dea4b/venv/lib/python3.11/site-packages/mujoco")
+
+
+def action_milestones(action_budget):
+    if type(action_budget) is not int or action_budget < 4:
+        raise ValueError("Expected a policy action budget of at least four")
+    return tuple((action_budget * quarter + 3) // 4 for quarter in range(1, 5))
+
+
+MILESTONES = action_milestones(ACTION_BUDGET)
 
 
 def engine_overlay(root):
@@ -36,12 +44,12 @@ def mapped_engine():
     return dict(version=mujoco.mj_versionString(), package=mujoco.__file__, mapped_libraries=sorted(libraries))
 
 
-def preserve_milestone(snapshot, threshold):
+def preserve_milestone(snapshot, threshold, action_budget=ACTION_BUDGET):
     snapshot = Path(snapshot)
     manifest = json.loads((snapshot / "manifest.json").read_bytes())
     budget = manifest["metadata"]["budget_status"]
-    if (threshold not in MILESTONES or budget["policy_action_budget"] != ACTION_BUDGET
-            or not threshold <= budget["known_action_steps"] <= ACTION_BUDGET):
+    if (threshold not in action_milestones(action_budget) or budget["policy_action_budget"] != action_budget
+            or not threshold <= budget["known_action_steps"] <= action_budget):
         raise ValueError(f"Action requirement for checkpoint {threshold} was not met: {budget}")
     parent = snapshot.parent / "action_milestones"
     parent.mkdir(exist_ok=True)

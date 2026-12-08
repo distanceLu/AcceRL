@@ -162,6 +162,13 @@ def run(args):
         raise ValueError('Spatial short runs require the isolated comparison setup')
     root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
     training_seed = getattr(args, 'training_seed', None)
+    task_ids = getattr(args, 'train_task_ids', None)
+    action_budget = getattr(args, 'policy_action_budget', None)
+    if task_ids is not None or root_record.get('train_task_ids') is not None:
+        if not comparison or list(task_ids or ()) != root_record.get('train_task_ids'):
+            raise ValueError('Training task subset differs from the manifest')
+    if action_budget is not None and (not comparison or action_budget != root_record.get('policy_action_budget')):
+        raise ValueError('Policy action budget differs from the manifest')
     if training_seed != root_record.get('training_seed') or (training_seed is not None and not comparison):
         raise ValueError('Training seed differs from the Spatial comparison manifest')
     mode = getattr(args, 'model_free_opt', None)
@@ -194,6 +201,12 @@ def run(args):
             if observed != [220] * 10:
                 raise ValueError("Unexpected Spatial comparison training horizons")
             verified['real_training_action_horizons_by_task'] = observed
+            if task_ids is not None:
+                selected = training.read_json(args.root / 'git-pipeline.json').get('train_task_ids')
+                if selected != list(task_ids):
+                    raise ValueError('Frozen pipeline did not select the admitted tasks')
+                verified['train_task_ids'] = selected
+            verified['policy_action_budget'] = record['policy_action_budget']
         if workers_per_gpu != 1:
             verified['eval_workers_per_gpu'] = workers_per_gpu
         training.log(validation=verified, budgets=budgets,
@@ -204,7 +217,13 @@ def run(args):
     started = time.monotonic()
     if comparison:
         args.comparison_deadline_unix = started_wall + comparison_limit - 30
-    training_exit = training.run(args)
+    if task_ids is not None:
+        def paired_p0(abort):
+            run_comparison_worker(args, p0=True, abort=abort)
+            return training.read_json(args.root / "spatial_p0.json")
+        training_exit = training.run(args, before_training=paired_p0)
+    else:
+        training_exit = training.run(args)
     receipt_path = args.root / 'queue_receipt.json'
     receipt = training.read_json(receipt_path)
     training.atomic_json(args.root / 'training_queue_receipt.json', receipt)
@@ -347,40 +366,53 @@ def run(args):
     return 0 if receipt['state'] == 'succeeded' else 1
 
 
-def run_comparison_evaluation(args, receipt, receipt_path):
-    deadline = args.comparison_deadline_unix
+def comparison_command(args, *, p0=False):
     evaluator = Path(__file__).resolve().parents[1] / "weaver_spatial_campaign_eval.py"
-    command = [sys.executable, "-Bu", str(evaluator), "--root", str(args.root), "--deadline", str(deadline)]
-    receipt.update(state="evaluating", evaluation={"argv": command, "wall_deadline_unix": deadline})
-    training.atomic_json(receipt_path, receipt)
-    child = None
-    signals = []
+    command = [sys.executable, "-Bu", str(evaluator), "--root", str(args.root),
+               "--deadline", str(args.comparison_deadline_unix)]
+    return [*command, "--p0"] if p0 else command
+
+
+def run_comparison_worker(args, *, p0=False, abort):
+    deadline = args.comparison_deadline_unix
+    report = args.root / ("spatial_p0.json" if p0 else "spatial_comparison.json")
+    if time.time() >= deadline - 10 or abort():
+        raise TimeoutError("No time left for the paired frozen panel")
+    child = subprocess.Popen(comparison_command(args, p0=p0), cwd=args.source, start_new_session=True)
     try:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda number, frame: signals.append(number))
-        if time.time() >= deadline - 10:
-            raise TimeoutError("No time left for the paired frozen panel")
-        child = subprocess.Popen(command, cwd=args.source, start_new_session=True)
         while child.poll() is None:
-            if signals or time.time() >= deadline - 10:
+            if abort() or time.time() >= deadline - 10:
                 raise TimeoutError("Comparison stopped by request or wall limit")
             time.sleep(1)
-        if child.returncode or not training.read_json(args.root / "spatial_comparison.json").get("complete"):
-            raise RuntimeError(f"Frozen milestone evaluation did not complete: {child.returncode}")
-        receipt.update(state="succeeded", all_owned_exited=True)
-        receipt["evaluation"]["completed_episode_records"] = 2500
-        return 0
-    except Exception as error:
-        receipt.update(state="failed", evaluation_error=repr(error))
-        return 1
+        if child.returncode or not training.read_json(report).get("complete"):
+            raise RuntimeError(f"Frozen comparison panel did not complete: {report.name}, {child.returncode}")
     finally:
-        if child is not None and child.poll() is None:
+        if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
+
+
+def run_comparison_evaluation(args, receipt, receipt_path):
+    receipt.update(state="evaluating", evaluation={"argv": comparison_command(args),
+                                                  "wall_deadline_unix": args.comparison_deadline_unix})
+    training.atomic_json(receipt_path, receipt)
+    signals = []
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda number, frame: signals.append(number))
+        run_comparison_worker(args, abort=lambda: bool(signals))
+        receipt.update(state="succeeded", all_owned_exited=True)
+        num_tasks = len(getattr(args, "train_task_ids", None) or range(10))
+        receipt["evaluation"]["completed_episode_records"] = 50 * num_tasks * 5
+        return 0
+    except Exception as error:
+        receipt.update(state="failed", evaluation_error=repr(error))
+        return 1
+    finally:
         training.atomic_json(receipt_path, receipt)
 
 
@@ -409,6 +441,9 @@ def main():
     parser.add_argument('--trajectory-jit',action='store_true')
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
     from launch import add_fixed_validation_arguments, add_rollout_arguments, add_real_sampling_argument
+    from reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+    parser.add_argument('--train-task-ids', type=parse_task_ids)
+    parser.add_argument('--policy-action-budget', type=int)
     add_rollout_arguments(parser)
     add_real_sampling_argument(parser)
     add_fixed_validation_arguments(parser)

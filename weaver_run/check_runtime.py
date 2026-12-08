@@ -110,7 +110,12 @@ def main():
     expected_horizon = spec['benchmark_action_horizon']
     if all_spatial_tasks=='1':
         assert benchmark.get_benchmark_dict()[benchmark_name]().n_tasks == len(task_ids)
-        horizons = json.loads(Path(os.environ['ACCERL_PIPELINE_CONFIG']).read_bytes())['real_training_action_horizons_by_task']
+        pipeline = json.loads(Path(os.environ['ACCERL_PIPELINE_CONFIG']).read_bytes())
+        horizons = pipeline['real_training_action_horizons_by_task']
+        if pipeline.get('train_task_ids') is not None:
+            from libero_benchmark import spatial_training_subset
+            assert benchmark_name == 'libero_spatial' and os.environ.get('ACCERL_POLICY_ACTION_BUDGET')
+            task_ids = list(spatial_training_subset(pipeline['train_task_ids']))
         if os.environ.get('ACCERL_POLICY_ACTION_BUDGET'):
             from spatial_action_comparison import mapped_engine
             mapped_engine()

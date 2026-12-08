@@ -367,7 +367,7 @@ def formal_environment(state, data, pre):
             env['ACCERL_SPATIAL_TRAINING_SEED'] = str(state['training_seed'])
         if state.get('spatial_short_run'):
             env['ACCERL_SPATIAL_SHORT_RUN'] = '1'
-        env.update(ACCERL_POLICY_ACTION_BUDGET=str(ACTION_BUDGET), ACCERL_ENV_RENDER_BACKEND='egl',
+        env.update(ACCERL_POLICY_ACTION_BUDGET=str(state.get('policy_action_budget', ACTION_BUDGET)), ACCERL_ENV_RENDER_BACKEND='egl',
                    MUJOCO_GL='egl', PYOPENGL_PLATFORM='egl')
         env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(overlay), env.get('PYTHONPATH'))))
     env.update(cost_scheduler_environment_configuration(state, data))
@@ -492,7 +492,18 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
         if record.get('model_free_opt') is not None:
             state['model_free_opt'] = record['model_free_opt']
         if record.get('spatial_comparison'):
+            from spatial_action_comparison import ACTION_BUDGET, action_milestones
             state['spatial_comparison'] = True
+            policy_actions = record.get('policy_action_budget', ACTION_BUDGET)
+            expected_milestones = [] if record.get('spatial_short_run') else list(action_milestones(policy_actions))
+            if (budget.real_env_step_budget != 11 * policy_actions
+                    or expected_milestones != record.get('action_milestones')):
+                raise ValueError('Action milestones or physical limit differ from the admitted Spatial run')
+            state['policy_action_budget'] = policy_actions
+            if record.get('train_task_ids') != budget.to_dict().get('train_task_ids'):
+                raise ValueError('Training task IDs differ from the admitted Spatial run')
+            if record.get('train_task_ids') is not None:
+                state['train_task_ids'] = record['train_task_ids']
             if record.get('training_seed') is not None:
                 if record['training_seed'] != budget.initial_state_seed:
                     raise ValueError('Training seed does not match the frozen initial-state scheduler')

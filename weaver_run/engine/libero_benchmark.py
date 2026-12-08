@@ -44,6 +44,13 @@ BENCHMARK_SPECS = {
 MAX_BENCHMARK_ACTION_HORIZON = max(spec['benchmark_action_horizon'] for spec in BENCHMARK_SPECS.values())
 
 
+def spatial_training_subset(task_ids):
+    if (not isinstance(task_ids, (tuple, list)) or len(task_ids) != 3
+            or any(type(t) is not int or not 0 <= t < 10 for t in task_ids) or len(set(task_ids)) != 3):
+        raise ValueError('Spatial comparison requires three distinct task IDs in 0..9')
+    return tuple(sorted(task_ids))
+
+
 def benchmark_spec(name: str = DEFAULT_BENCHMARK) -> dict:
     if not isinstance(name, str) or name not in BENCHMARK_SPECS:
         raise ValueError(f'Unsupported LIBERO benchmark: {name!r} (expected one of {SUPPORTED_BENCHMARKS})')

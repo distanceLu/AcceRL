@@ -663,7 +663,12 @@ def _isolated_engine_path(root):
 
 
 def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
-                               greedy_only=False, deadline_unix=None):
+                               greedy_only=False, deadline_unix=None, task_ids=None):
+    if task_ids is not None:
+        from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
+        task_ids = parse_task_ids(task_ids)
+        if task5 or not suite337:
+            raise ValueError("Spatial subset evaluation requires the paired public suite and MuJoCo 3.3.7")
     evaluator = Path(__file__).with_name("weaver_spatial_p0_eval.py")
     modes = ["greedy"] if task5 or greedy_only else ["greedy", "stochastic"]
     reference = _stage1c_reference(all_cases=suite337) if task5 or suite337 else {}
@@ -716,8 +721,10 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
             PYTHONDONTWRITEBYTECODE="1",
         )
         if reference:
-            if not greedy_only:
+            if not greedy_only or task_ids is not None:
                 cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name)]
+            if task_ids is not None:
+                cmd += ["--task-ids", ",".join(map(str, task_ids))]
             cmd += ["--mujoco-337-package", str(MUJOCO_337)]
             env["PYTHONPATH"] = engine_path
         if weights is not None:
@@ -734,10 +741,11 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
     with ThreadPoolExecutor(max_workers=4) as pool:
         shard_paths = list(pool.map(run_shard, reference or range(4)))
     merged = merge_eval_shards(shard_paths, modes)
-    if weights is not None:
-        wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes}
+    if weights is not None or task_ids is not None:
+        wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes
+                  and (task_ids is None or row["task_id"] in task_ids)}
         rows = merged["rows"]
-        if len(rows) != 500 * len(modes) or {row["pair_id"] for row in rows} != set(wanted):
+        if len(rows) != (len(task_ids) * 50 if task_ids else 500) * len(modes) or {row["pair_id"] for row in rows} != set(wanted):
             raise RuntimeError("Frozen comparison panel has duplicated or missing cases")
         for row in rows:
             if any(row[field] != wanted[row["pair_id"]][field] for field in

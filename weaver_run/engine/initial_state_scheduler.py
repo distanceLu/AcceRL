@@ -79,6 +79,7 @@ class InitialStateScheduler:
                  state_asset_sha256: str | None = None, *, snapshot: dict | None = None,
                  action_horizons_by_state: list[int] | None = None,
                  train_task_id: int | None = None, policy_action_budget: int | None = None,
+                 train_task_ids: tuple[int, ...] | list[int] | None = None,
                  wal_compact_interval_seconds: float = 0.0):
         _integer("state_count", state_count, 1)
         _integer("seed", seed)
@@ -98,6 +99,13 @@ class InitialStateScheduler:
             _integer("policy_action_budget", policy_action_budget, 1)
             self.config["policy_action_budget"] = policy_action_budget
         self._eligible = range(state_count)
+        if train_task_ids is not None:
+            from libero_benchmark import spatial_training_subset
+            if state_count != 500 or train_task_id is not None:
+                raise ValueError('A Spatial subset requires its 500-state registry and one task selector')
+            tasks = spatial_training_subset(train_task_ids)
+            self.config['train_task_ids'] = list(tasks)
+            self._eligible = tuple(t * 50 + local for t in tasks for local in range(50))
         if train_task_id is not None:
             if type(train_task_id) is not int or not 0 <= train_task_id < 10 or state_count != 500:
                 raise ValueError('A selected training task requires its original 500-state suite')
@@ -134,6 +142,7 @@ class InitialStateScheduler:
         self._reserved_env_steps = 0
         self._assigned_counts: Counter[int] = Counter()
         self._completed_counts: Counter[int] = Counter()
+        self._actions_by_task = Counter()
         if self.checkpoint_path is not None and self.checkpoint_path.exists():
             if snapshot is not None:
                 raise ValueError("provide either an existing journal or an explicit snapshot, not both")
@@ -166,6 +175,7 @@ class InitialStateScheduler:
         self._reserved_env_steps = sum(lease["reserved_env_steps"] for lease in self._inflight.values())
         self._assigned_counts = Counter(lease["initial_state_id"] for lease in self._allocations.values())
         self._completed_counts = Counter()
+        self._actions_by_task = Counter()
         for result in self._terminal.values():
             if result["status"] == "completed":
                 self._completed_count += 1
@@ -178,6 +188,8 @@ class InitialStateScheduler:
                 self._unknown_env_steps += result["charged_env_steps"]
             else:
                 self._known_action_steps += result["action_steps"]
+                if 'train_task_ids' in self.config:
+                    self._actions_by_task[result["initial_state_id"] // 50] += result["action_steps"]
                 self._known_reset_steps += result["reset_steps"]
 
     def _mark_inflight_recovery(self) -> None:
@@ -413,7 +425,7 @@ class InitialStateScheduler:
             raise BudgetExceededError("reported simulator steps exceed their episode reservation")
 
     def _check_terminal_task(self, lease, result):
-        if 'train_task_id' not in self.config:
+        if 'train_task_id' not in self.config and 'train_task_ids' not in self.config:
             return
         state_id = lease['initial_state_id']
         if type(result.get('initial_state_id')) is not int or result['initial_state_id'] != state_id:
@@ -421,10 +433,11 @@ class InitialStateScheduler:
         if result['status'] == 'completed':
             task, local = divmod(state_id, 50)
             metadata = result['metadata']
-            if (not isinstance(metadata, dict) or metadata.get('task_suite') != 'libero_10'
+            suite = 'libero_spatial' if 'train_task_ids' in self.config else 'libero_10'
+            if (not isinstance(metadata, dict) or metadata.get('task_suite') != suite
                     or type(metadata.get('task_id')) is not int or metadata['task_id'] != task
                     or type(metadata.get('task_initial_state_id')) is not int or metadata['task_initial_state_id'] != local):
-                raise ValueError('Completed episode differs from selected LIBERO-10 task or initial state')
+                raise ValueError(f'Completed episode differs from selected {suite} task or initial state')
 
     def acquire(self, worker_id: str, max_action_steps: int = 220,
                 reset_steps: int = 10) -> dict | None:
@@ -560,6 +573,8 @@ class InitialStateScheduler:
             self._unknown_env_steps += charged
         else:
             self._known_action_steps += action_steps
+            if 'train_task_ids' in self.config:
+                self._actions_by_task[lease["initial_state_id"] // 50] += action_steps
             self._known_reset_steps += reset_steps
         event_entry = dict(event=status, **deepcopy(result))
         self._events.append(event_entry)
@@ -579,6 +594,8 @@ class InitialStateScheduler:
         all_ids = set(self._eligible)
         return dict(
             **self.config, cycle=self._cycle, cursor=self._cursor,
+            **({'policy_actions_by_task': {str(t): self._actions_by_task[t] for t in self.config['train_task_ids']}}
+               if 'train_task_ids' in self.config else {}),
             episodes_assigned=len(self._allocations), episodes_completed=self._completed_count,
             episodes_cancelled=self._cancelled_count, episodes_inflight=len(self._inflight),
             successful_episodes=self._successful_count,

@@ -5248,8 +5248,9 @@ def main(args):
             print("[Active-model checkpoint] " + json.dumps(result, ensure_ascii=False), flush=True)
     pending_action_milestones = []
     if os.environ.get("ACCERL_POLICY_ACTION_BUDGET") and not os.environ.get('ACCERL_SPATIAL_SHORT_RUN'):
-        from spatial_action_comparison import MILESTONES, preserve_milestone
-        pending_action_milestones = list(MILESTONES[:-1])
+        from spatial_action_comparison import action_milestones, preserve_milestone
+        comparison_action_budget = int(os.environ["ACCERL_POLICY_ACTION_BUDGET"])
+        pending_action_milestones = list(action_milestones(comparison_action_budget)[:-1])
     publish_snapshot("initial")
     if snapshot_dir and pipeline_config.initial_state_enabled:
         from checkpoint_evaluation import preserve_initial_checkpoint
@@ -5441,7 +5442,7 @@ def main(args):
                    >= pending_action_milestones[0]):
                 threshold = pending_action_milestones.pop(0)
                 publish_snapshot("action_milestone")
-                preserve_milestone(snapshot_dir, threshold)
+                preserve_milestone(snapshot_dir, threshold, comparison_action_budget)
             if boundary_reason is not None:
                 automatic_completion_reason = boundary_reason
                 break
@@ -5906,7 +5907,7 @@ def main(args):
     completion_reason, completion_fields = finish_collection(completion_reason, global_step, completed_epochs)
     publish_snapshot("final", completion_fields)
     if completion_reason == 'policy_action_budget_exhausted' and not os.environ.get('ACCERL_SPATIAL_SHORT_RUN'):
-        preserve_milestone(snapshot_dir, MILESTONES[-1])
+        preserve_milestone(snapshot_dir, comparison_action_budget, comparison_action_budget)
     experiment.event("experiment_completed", details={"global_step": global_step,
                      "completed_epochs": completed_epochs,
                      "service_plan": service_plan.to_dict(), "world_backend_config": world_config.to_dict(),

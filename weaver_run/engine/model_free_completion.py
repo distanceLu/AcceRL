@@ -18,20 +18,24 @@ def audit_checkpoint_training_task(initial_queue, state):
     from model_free_control import collection_budget
 
     pool = initial_queue['pool']
+    subset = state.get('train_task_ids')
+    suite = 'libero_spatial' if subset is not None else 'libero_10'
+    scope_key = 'train_task_subset_scope' if subset is not None else 'train_task_scope'
     if (initial_queue.get('enabled') is not True or pool.get('count') != 500
-            or pool.get('task_suite') != 'libero_10'
-            or pool['sha256'] != spatial_pool_digest(pool['task_names'], pool['task_pools'], 'libero_10')):
-        raise ValueError('Checkpoint must retain the full LIBERO-10 state registry')
+            or pool.get('task_suite') != suite
+            or pool['sha256'] != spatial_pool_digest(pool['task_names'], pool['task_pools'], suite)):
+        raise ValueError(f'Checkpoint must retain the full {suite} state registry')
     config = state['pipeline_config']
+    selection = {'train_task_ids': subset} if subset is not None else {'train_task_id': state['train_task_id']}
     journal = InitialStateScheduler.from_snapshot(initial_queue['scheduler'], state_count=500,
-        train_task_id=state['train_task_id'], seed=config['initial_state_seed'],
+        **selection, seed=config['initial_state_seed'],
         max_env_steps=config['real_env_step_budget'], state_asset_sha256=pool['sha256'])
     status = journal.status()
-    scope = collection_budget({'initial_states': status})['train_task_scope']
+    scope = collection_budget({'initial_states': status})[scope_key]
     receipt = state.get('automatic_completion')
     if (status['recovery_required_tokens'] or status['episodes_cancelled']
             or scope['completed_episodes'] != scope['assigned_episodes']
-            or (receipt is not None and scope != receipt.get('train_task_scope'))):
+            or (receipt is not None and scope != receipt.get(scope_key))):
         raise ValueError('Checkpoint training task ledger differs from the completed run')
     return scope
 
@@ -62,15 +66,36 @@ def validate_automatic_completion(details, state, stop_flag=None):
             'budget does not match frozen capacity')
     receipt = {'stop_reason': reason}
     task = state.get('train_task_id')
-    scope = budget.get('train_task_scope')
-    if task is not None or scope is not None or state.get('pipeline_config', {}).get('train_task_id') is not None:
-        require(type(task) is int and 0 <= task < 10 and state.get('benchmark') == 'libero_10'
-                and state.get('all_spatial_tasks') is True and state['pipeline_config'].get('train_task_id') == task
-                and isinstance(scope, dict) and type(scope.get('task_id')) is int and scope['task_id'] == task
-                and scope.get('registered_states') == 500, 'selected training task or full suite differs')
+    config = state.get('pipeline_config', {})
+    subset = state.get('train_task_ids')
+    scope_key = 'train_task_scope'
+    if subset is not None or config.get('train_task_ids') is not None or 'train_task_subset_scope' in budget:
+        scope_key = 'train_task_subset_scope'
+        scope = budget.get(scope_key)
+        require(task is None and config.get('train_task_id') is None and 'train_task_scope' not in budget
+                and state.get('benchmark', 'libero_spatial') == 'libero_spatial'
+                and state.get('spatial_comparison') is True and config.get('train_task_ids') == subset
+                and isinstance(subset, list) and len(subset) == 3 and all(type(i) is int and 0 <= i < 10 for i in subset)
+                and len(set(subset)) == len(subset) and isinstance(scope, dict) and scope.get('task_ids') == subset,
+                'Spatial task subset differs from the admitted run')
+        per_task = scope.get('policy_actions_by_task')
+        require(isinstance(per_task, dict) and set(per_task) == {str(i) for i in subset}
+                and all(type(n) is int and n > 0 for n in per_task.values())
+                and sum(per_task.values()) == scope.get('action_steps') == budget.get('known_action_steps'),
+                'selected tasks do not account for all executed policy actions')
+    else:
+        scope = budget.get(scope_key)
+        if task is not None or scope is not None or config.get('train_task_id') is not None:
+            require(type(task) is int and 0 <= task < 10 and state.get('benchmark') == 'libero_10'
+                    and config.get('train_task_id') == task and isinstance(scope, dict)
+                    and type(scope.get('task_id')) is int and scope['task_id'] == task,
+                    'selected training task differs')
+    if scope is not None:
+        require(state.get('all_spatial_tasks') is True and scope.get('registered_states') == 500,
+                'selected training task or full suite differs')
         counts = scope.get('completed_state_counts')
         assigned = scope.get('assigned_state_counts')
-        expected_ids = {str(i) for i in range(50*task, 50*(task+1))}
+        expected_ids = {str(50*t + i) for t in (subset or [task]) for i in range(50)}
         digest = scope.get('pool_sha256')
         require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest)
                 and isinstance(counts, dict) and set(counts) == expected_ids and all(natural(n) for n in counts.values())
@@ -80,7 +105,7 @@ def validate_automatic_completion(details, state, stop_flag=None):
                 and scope['action_steps'] + scope['settling_steps'] == budget['consumed_env_steps']
                 and scope['completed_episodes'] == scope.get('assigned_episodes') == sum(counts.values()) > 0,
                 'completed episode counts do not match selected task and eligible global IDs')
-        receipt['train_task_scope'] = scope
+        receipt[scope_key] = scope
     if ('model_free_success_target' in state or 'model_free_success' in details
             or reason == ROLLOUT_TARGET_REASON):
         from model_free_success import validate_model_free_success
@@ -100,11 +125,12 @@ def validate_automatic_completion(details, state, stop_flag=None):
         require(natural(details.get('global_step')), 'missing final Policy step')
         receipt['model_free_success'] = snapshot
     if reason == 'policy_action_budget_exhausted' or 'policy_action_budget' in budget:
-        from spatial_action_comparison import ACTION_BUDGET, PHYSICAL_LIMIT
+        from spatial_action_comparison import ACTION_BUDGET
+        action_target = state.get('policy_action_budget', ACTION_BUDGET)
         require(reason == 'policy_action_budget_exhausted' and state.get('spatial_comparison') is True
                 and state.get('pipeline_config', {}).get('real_training_action_horizons_by_task') == [220] * 10
-                and budget.get('policy_action_budget') == budget.get('known_action_steps') == ACTION_BUDGET
-                and natural(budget.get('known_reset_steps')) and budget['max_env_steps'] == PHYSICAL_LIMIT
+                and budget.get('policy_action_budget') == budget.get('known_action_steps') == action_target
+                and natural(budget.get('known_reset_steps')) and budget['max_env_steps'] == 11 * action_target
                 and budget['known_action_steps'] + budget['known_reset_steps'] == budget['consumed_env_steps'],
                 'executed action budget and physical steps disagree')
     if reason == 'real_budget_exhausted':

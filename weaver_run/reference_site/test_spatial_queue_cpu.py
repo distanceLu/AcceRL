@@ -49,6 +49,35 @@ class SpatialQueueTest(unittest.TestCase):
                 self.assertEqual(startup["job"]["argv"], regular["job"]["argv"] + ["--spatial-startup-probe"])
                 self.assertEqual(startup["pipeline"], regular["pipeline"])
 
+    def test_native_three_task_manifest_reaches_worker_and_pipeline(self):
+        from spatial_startup_probe import RECIPE
+        from model_free_mode import pipeline_configuration
+        from weaver_run.reference_site.queue_wrapper.training_entry import check_cost_scheduler_state
+        repo = Path(__file__).resolve().parents[2]
+        recipe = dict(RECIPE, spatial_short_run=False, training_seed=41, train_task_ids=(5, 7, 8),
+                      real_env_step_budget=2_640_000, policy_action_budget=240_000)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'mps.json').write_bytes(b'{}')
+            with (patch.object(cli, 'PARENT', root),
+                  patch.dict(cli.PROFILES, {'restore': {'mps_receipt': cli.digest(b'{}')}}),
+                  patch.object(cli, 'revision', return_value='e' * 40)):
+                record = cli.make_spec('restore', 'three', root, root, checkout=repo, **recipe)
+                with self.assertRaises(ValueError):
+                    cli.make_spec('restore', 'wrong_cap', root, root, checkout=repo,
+                                  **dict(recipe, real_env_step_budget=11_000_000))
+            self.assertEqual(record['action_milestones'], [60000, 120000, 180000, 240000])
+            self.assertEqual(record['train_task_ids'], [5, 7, 8])
+            for option, value in (('--policy-action-budget', '240000'), ('--train-task-ids', '5,7,8')):
+                self.assertEqual(record['job']['argv'][record['job']['argv'].index(option) + 1], value)
+            frozen = json.loads((root/'git-pipeline.json').read_bytes())
+            runtime = pipeline_configuration(types.SimpleNamespace(model_free=True, pipeline_config=frozen),
+                                             real_workers=12, all_spatial_tasks=True)
+            self.assertEqual(runtime.train_task_ids, (5, 7, 8))
+            state = dict(record, cost_scheduler=None, pipeline_config=runtime.to_dict(),
+                         pipeline_config_path=str(root/'formal_v3/pipeline_config.json'))
+            check_cost_scheduler_state(state, None, root)
+
     def test_existing_published_comparison_checkout_is_never_repinned(self):
         sha = '0'*40
         with tempfile.TemporaryDirectory() as folder, patch.object(cli, 'HOME', Path(folder)), patch.object(cli, 'revision') as verify, patch.object(cli, 'pin_worktree') as pin:

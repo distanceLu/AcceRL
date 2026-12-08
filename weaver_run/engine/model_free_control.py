@@ -165,8 +165,11 @@ An uninitialized pool is unknown, never a zero-sized exhausted budget.
     if 'policy_action_budget' in scheduler:
         result.update(policy_action_budget=scheduler['policy_action_budget'], known_action_steps=scheduler['known_action_steps'],
                       known_reset_steps=scheduler['known_reset_steps'])
-    if scheduler.get('train_task_id') is not None:
-        result['train_task_scope'] = dict(task_id=scheduler['train_task_id'],
+    subset = scheduler.get('train_task_ids')
+    if scheduler.get('train_task_id') is not None or subset is not None:
+        identity = (dict(task_ids=subset, policy_actions_by_task=scheduler['policy_actions_by_task'])
+                    if subset is not None else dict(task_id=scheduler['train_task_id']))
+        result['train_task_subset_scope' if subset is not None else 'train_task_scope'] = dict(**identity,
             registered_states=scheduler['state_count'], pool_sha256=scheduler['state_asset_sha256'],
             assigned_episodes=scheduler['episodes_assigned'], completed_episodes=scheduler['episodes_completed'],
             action_steps=scheduler['known_action_steps'], settling_steps=scheduler['known_reset_steps'],
