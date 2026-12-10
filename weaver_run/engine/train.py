@@ -3058,7 +3058,24 @@ class TrainerActor(TrainerActorCom):
         res = {k: float(v.abs().sum().item()) for k, v in sd.items()}
         return res
 
+    def flush_telemetry(self, force_gpu=True):
+        """Synchronously flush all buffered trainer SQLite telemetry before exit."""
+        flushed = set()
+        for attr in ("telemetry", "capture_telemetry"):
+            writer = getattr(self, attr, None)
+            if writer is not None and id(writer) not in flushed and hasattr(writer, "flush"):
+                try:
+                    writer.flush(force_gpu=bool(force_gpu))
+                except TypeError:
+                    writer.flush()
+                flushed.add(id(writer))
+        return True
+
     def get_training_state(self):
+        # Always drain buffered telemetry on startup/shutdown snapshots (never called
+        # in the steady-state training loop) so final policy_batch_mode/update
+        # receipts are guaranteed durable in SQLite before ray.shutdown().
+        self.flush_telemetry(force_gpu=True)
         return {"rank": self.rank, "gpu": self.gpu_binding, "pid": os.getpid(),
                 "training_role": self.training_role, "world_size": self.world_size,
                 "split_train_serial": self.split_train_serial,
@@ -4301,13 +4318,14 @@ class TrainerActor(TrainerActorCom):
                 torch.cuda.synchronize()
                 self.telemetry.flush(force_gpu=True)
                 torch.cuda.empty_cache()
+            flush_now = (not retain_cache) or sample_dev_mem or stop_requested()
             if not fast_policy:
                 self._serial_key_barrier(key, 1)
                 # Drain all trainer streams before ACK and before releasing the batch.
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
             else:
-                if sample_dev_mem:
+                if flush_now:
                     self.telemetry.flush(force_gpu=True)
             self._serial_phase.complete(key)
             if self._serial_prefetch is not None:
@@ -4325,7 +4343,7 @@ class TrainerActor(TrainerActorCom):
                 "gpu_batch_refs_released": True,
                 "completion": "cuda_sync_cache_retained" if retain_cache else "cuda_sync_and_empty_cache",
                 **self._serial_memory(sample_device=sample_dev_mem)})
-            if not retain_cache or sample_dev_mem:
+            if flush_now or stop_requested():
                 self.telemetry.flush()
             return result
         except BaseException as error:

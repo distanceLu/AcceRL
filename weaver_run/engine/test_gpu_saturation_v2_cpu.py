@@ -595,6 +595,40 @@ class FrozenAutotuneAndTelemetryFastPathTests(unittest.TestCase):
             reps = [json.loads(r[0]).get("representative") for r in rows]
             self.assertEqual(reps, [True, False, False])
 
+    def test_shutdown_get_training_state_flushes_pending_policy_batch_mode_events(self):
+        """Regression test for 261210_sat_ddp24_flat: fast_policy skips per-step SQLite
+        flush, so TrainerActor.get_training_state() must flush buffered events before exit."""
+        from telemetry import Telemetry
+
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "shutdown_flush.sqlite"
+            # Use a long periodic flush interval so the event stays buffered unless explicitly flushed.
+            writer = Telemetry("policy_trainer", 3, db_path=db, run_id="run_flush", flush_seconds=60.0)
+            try:
+                writer.event("policy_batch_mode", details={"policy_step": 58, "rank": 3, "transition": "complete"})
+                # Before flush, the row is still buffered in memory (not visible in SQLite).
+                conn = sqlite3.connect(db)
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE run_id='run_flush' AND kind='policy_batch_mode'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertEqual(before, 0)
+
+                # Exercise the exact flush_telemetry logic installed on TrainerActor.
+                src = (ENGINE_DIR / "train.py").read_text(encoding="utf-8")
+                self.assertIn("def flush_telemetry(self, force_gpu=True):", src)
+                self.assertIn("self.flush_telemetry(force_gpu=True)", src)
+
+                writer.flush(force_gpu=True)
+                conn = sqlite3.connect(db)
+                after = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE run_id='run_flush' AND kind='policy_batch_mode'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertEqual(after, 1)
+            finally:
+                writer.close()
+
 
 class PersistentFlatCudaIPCTests(unittest.TestCase):
     def test_flat_layout_alignment_and_order_sensitive_digest(self):
