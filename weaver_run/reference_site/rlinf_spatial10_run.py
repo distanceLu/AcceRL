@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO))
 from weaver_run.reference_site.legacy_baseline import GPUS as GPU_UUIDS
 from weaver_run.reference_site import rlinf_task0_run as base_run
 from weaver_run.reference_site.rlinf_spatial_modes import (
-    MODES, exact_checkpoint, reference_arm, reference_checkpoints, select_action_milestones,
+    GRPO_MODE, MODES, TRAINING_MODES, exact_checkpoint, reference_arm, reference_checkpoints, select_action_milestones,
 )
 
 RLINF_COMMIT = base_run.RLINF_COMMIT
@@ -96,15 +96,25 @@ DEFAULT_FALLBACK_ARM = {
 }
 
 
+def training_config(mode):
+    return "spatial3_public_traj1_sync_grpo" if mode == GRPO_MODE else PUBLIC_CONFIG_NAME
+
+
 def verify_system_mode(system_arm, mode, task_ids, native_recipe):
     from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
     expected = {"partial": "async224carry", "sync": "sync224full"}.get(system_arm, "async224full")
+    if mode == GRPO_MODE:
+        expected = GRPO_MODE if system_arm == "sync" else "sync only"
     if system_arm not in SYSTEM_ARMS or mode != expected or not task_ids or native_recipe != "tuned":
         raise ValueError(f"System arm {system_arm!r} requires three tasks, tuned geometry, mode {expected}")
 
 
 def training_arm(mode, native_recipe, training_seed, system_arm, *, total_num_envs=None):
     arm = reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
+    if mode == GRPO_MODE:
+        if system_arm != "sync" or native_recipe != "tuned" or total_num_envs not in (None, 32):
+            raise ValueError("Three-task GRPO requires synchronous 4-rank training with 32 envs and groups of 8")
+        return arm
     if system_arm is not None:
         # All matrix arms see the same per-update action slots, global and micro batch.
         arm["micro_batch_size"] = 16
@@ -139,7 +149,7 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         f"actor.fsdp_config.gradient_checkpointing={'true' if arm['gradient_checkpointing'] else 'false'}",
         f"actor.optim.critic_warmup_steps={int(critic_warmup_steps)}",
     ]
-    if arm["name"] in MODES:
+    if arm["name"] in TRAINING_MODES:
         overrides.extend([
             "env.train.auto_reset=" + str(arm["auto_reset"]).lower(),
             "env.train.ignore_terminations=false",
@@ -222,7 +232,9 @@ def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=
         raise ValueError(f"Invalid slots_per_step for arm: {arm}")
     if match_generated_actions and (target_env_steps < 4 or save_interval != 1):
         raise ValueError("Action matching requires at least four actions and a native callback each update")
-    raw_steps = (math.ceil(2 * target_env_steps / slots_per_step) if match_generated_actions
+    # Fixed-horizon GRPO pads 512 slots per trajectory even when a policy finishes early.
+    safety_factor = 8 if arm.get("name") == GRPO_MODE else 2
+    raw_steps = (math.ceil(safety_factor * target_env_steps / slots_per_step) if match_generated_actions
                  else max(1, round(target_env_steps / slots_per_step)))
     interval = max(1, min(int(save_interval), raw_steps))
     # Round max_steps to an exact multiple of save_interval so RLinf always checkpoints the final step.
@@ -470,13 +482,13 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
 
     checked_arms = []
     arms_to_check = SPEED_SWEEP_ARMS if mode == "speed-sweep" else [DEFAULT_FALLBACK_ARM]
-    if mode in MODES:
+    if mode in TRAINING_MODES:
         import mujoco
         if mujoco.__version__ != "3.3.7":
             raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
         arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm, total_num_envs=total_num_envs)]
     shape = {"actor": 4, "env": 4, "rollout": 4}
-    placement = {"env,rollout,actor": "0-3"}
+    placement = {"actor,env,rollout" if mode == GRPO_MODE else "env,rollout,actor": "0-3"}
     if system_arm is not None:
         from weaver_run.reference_site.rlinf_system_arms import system_shape
         verify_system_mode(system_arm, mode, task_ids, native_recipe)
@@ -505,7 +517,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                 recompute_logprobs=recompute_logprobs, weight_syncer=weight_syncer,
             )
             with initialize_config_dir(version_base="1.1", config_dir=str(CONFIG)):
-                cfg = compose(config_name=PUBLIC_CONFIG_NAME, overrides=overrides)
+                cfg = compose(config_name=training_config(mode), overrides=overrides)
                 OmegaConf.resolve(cfg)
             rows_per_rank = int(cfg.actor.global_batch_size) // shape["actor"]
             if (
@@ -520,14 +532,24 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
             ):
                 raise ValueError(f"Invalid RLinf Spatial-10 config for {cand['name']}")
             checked_arms.append(cand["name"])
-            if mode in MODES:
+            if mode in TRAINING_MODES:
                 if (cfg.algorithm.loss_type != cand["loss_type"]
                     or cfg.env.train.auto_reset != cand["auto_reset"] or cfg.env.train.ignore_terminations
-                    or cfg.env.train.max_episode_steps != 220 or cfg.env.train.num_steps_wait != 10
+                    or cfg.env.train.max_episode_steps != (512 if mode == GRPO_MODE else 220) or cfg.env.train.num_steps_wait != 10
                     or int(cfg.actor.model.num_action_chunks) != 8 or cfg.actor.seed != cand.get("training_seed", 1234)
                     or cfg.env.train.seed != cand.get("training_seed", 0)
                     or not (SOURCE / "examples/embodiment" / cand["entry"]).is_file()):
-                    raise ValueError(f"Native PPO settings differ from the admitted mode {mode}")
+                    raise ValueError(f"Native training settings differ from the admitted mode {mode}")
+                if mode == GRPO_MODE:
+                    if (not cfg.env.train.use_fixed_reset_state_ids or cfg.env.train.specific_reset_id is not None
+                        or cfg.algorithm.adv_type != "grpo" or cfg.algorithm.group_size != 8
+                        or cfg.env.train.group_size != 8 or cfg.env.train.total_num_envs != 32
+                        or cfg.env.train.rollout_epoch != 1 or cfg.env.train.reset_gripper_open
+                        or cfg.actor.model.add_value_head or cfg.actor.model.is_lora
+                        or not cfg.algorithm.filter_rewards or cfg.actor.optim.critic_warmup_steps != 0
+                        or not match_generated_actions or not task_ids or system_arm != "sync"):
+                        raise ValueError("Synchronous GRPO requires whole same-initial-state groups and an actor-only model")
+
 
                 if match_generated_actions:
                     from weaver_run.reference_site.rlinf_counters.matched import verify_native_hooks
@@ -581,7 +603,11 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
                     from rlinf.envs.layout import EnvLayout
                     stages = int(cfg.rollout.pipeline_stage_num)
-                    geometry = RolloutGeometry(EnvLayout(cfg.env.train, shape["env"], "env.train"), stages, 8, shape["actor"])
+                    layout = EnvLayout(cfg.env.train, shape["env"], "env.train")
+                    geometry = RolloutGeometry(layout, stages, 8, shape["actor"])
+                    if mode == GRPO_MODE:
+                        from rlinf.config import validate_env_training_cfg
+                        validate_env_training_cfg(cfg, layout, stage_num=stages, actor_world_size=shape["actor"])
                     if (int(cfg.runner.max_epochs) < int(cfg.runner.max_steps)
                         or int(cfg.runner.save_interval) != sched["save_interval"]
                         or stages != cand["pipeline_stage_num"] or cfg.actor.micro_batch_size != cand["micro_batch_size"]
@@ -613,7 +639,7 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         "public_model": str(PUBLIC_MODEL),
         "checked_arms": checked_arms,
         **({"entry": cand["entry"], "resolved_overrides": overrides,
-            "mujoco_version": mujoco.__version__, "schedule": sched} if mode in MODES else {}),
+            "mujoco_version": mujoco.__version__, "schedule": sched} if mode in TRAINING_MODES else {}),
         **({"engine": paired_engine, "episodes": 100 * len(task_ids) if task_ids else 1000,
             "preprocess": "weaver"} if paired_engine else {}),
         "physical_gpu_uuids": list(GPU_UUIDS),
@@ -974,7 +1000,7 @@ def inner(root, args):
         _run_task0_ab_inside(root)
         return
     if phase == "paired-public-rlinf":
-        _run_sharded_rlinf_eval(root, "paired_public_rlinf", config_name=PUBLIC_CONFIG_NAME,
+        _run_sharded_rlinf_eval(root, "paired_public_rlinf", config_name=training_config(args.mode),
                                all_spatial_tasks=True, preprocess="weaver", modes=["greedy", "stochastic"],
                                task_ids=args.task_ids, eval_batch_size=args.eval_batch_size)
         return
@@ -993,7 +1019,7 @@ def inner(root, args):
     if phase == "train-rlinf":
         env = dict(os.environ)
         entry = "train_async.py"
-        if args.mode in MODES:
+        if args.mode in TRAINING_MODES:
             entry = reference_arm(args.mode)["entry"]
             counter_path = Path(__file__).with_name("rlinf_counters")
             if not (counter_path / "sitecustomize.py").is_file():
@@ -1014,7 +1040,7 @@ def inner(root, args):
                 env["ACCERL_SYSTEM_ARM"] = args.system_arm
         command = [
             str(VENV / "bin/python"), "-Bu", str(SOURCE / "examples/embodiment" / entry),
-            "--config-path", str(CONFIG), "--config-name", PUBLIC_CONFIG_NAME,
+            "--config-path", str(CONFIG), "--config-name", training_config(args.mode),
             *args.hydra_override,
         ]
         subprocess.run(command, env=env, check=True)
@@ -1026,8 +1052,8 @@ def inner(root, args):
         intermediate = args.intermediate_eval
         _run_sharded_rlinf_eval(
             root, f"frozen_step_{args.policy_step}_rlinf" if intermediate else "frozen_final_rlinf",
-            config_name=PUBLIC_CONFIG_NAME, all_spatial_tasks=True,
-            preprocess="weaver" if args.mode in MODES else "rlinf",
+            config_name=training_config(args.mode), all_spatial_tasks=True,
+            preprocess="weaver" if args.mode in TRAINING_MODES else "rlinf",
             modes=["greedy"] if intermediate else ["greedy", "stochastic"],
             weights=checkpoint, policy_step=args.policy_step,
             eval_batch_size=args.eval_batch_size,
@@ -1041,7 +1067,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evaluate-from", type=Path)
-    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "rlinf-suite-p0-mj337", "speed-sweep", "train-1m", *MODES), default="train-1m")
+    parser.add_argument("--mode", choices=("probe-ab-p0", "task5-p0-mj337", "suite-p0-mj337", "rlinf-suite-p0-mj337", "speed-sweep", "train-1m", *TRAINING_MODES), default="train-1m")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--inside", choices=("check", "task0-ab", "public-p0-rlinf", "paired-public-rlinf", "train-rlinf", "eval-final-rlinf"))
     parser.add_argument("--speed-sweep-dir", type=Path)
@@ -1065,6 +1091,7 @@ def main():
     parser.add_argument("--lr-warmup-steps", type=int)
     parser.add_argument("--recompute-logprobs", action="store_true")
     parser.add_argument("--weight-syncer", choices=("patch", "bucket"))
+    parser.add_argument("--grpo-p0", action="store_true")
     parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--task-ids")
@@ -1074,6 +1101,8 @@ def main():
     parser.add_argument("--intermediate-eval", action="store_true")
     parser.add_argument("--hydra-override", action="append", default=[])
     args = parser.parse_args()
+    if args.grpo_p0 and (args.mode != GRPO_MODE or args.evaluate_from is not None):
+        parser.error("--grpo-p0 requires a fresh synchronous GRPO run")
     if args.task_ids is not None:
         from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
         args.task_ids = parse_task_ids(args.task_ids)
@@ -1281,8 +1310,8 @@ def main():
             if winner is None:
                 raise RuntimeError("All speed-sweep arms failed; inspect speed_sweep_summary.json")
 
-        elif args.mode == "train-1m" or args.mode in MODES:
-            if args.mode in MODES:
+        elif args.mode == "train-1m" or args.mode in TRAINING_MODES:
+            if args.mode in TRAINING_MODES:
                 arm = training_arm(args.mode, args.native_recipe, args.training_seed, args.system_arm,
                                    total_num_envs=args.total_num_envs)
                 arm_source = "rlinf-upstream"
@@ -1324,6 +1353,13 @@ def main():
                 **({"recompute_logprobs": True} if args.recompute_logprobs else {}),
                 **({"weight_syncer": args.weight_syncer} if args.weight_syncer is not None else {}),
             })
+            if args.grpo_p0:
+                mark("paired-public-rlinf")
+                p0_started = time.monotonic()
+                _invoke_inside(root, "paired-public-rlinf",
+                               ["--mode", args.mode, "--task-ids", ",".join(map(str, args.task_ids)),
+                                "--eval-batch-size", str(args.eval_batch_size)])
+                timings["paired-public-rlinf"] = round(time.monotonic() - p0_started, 2)
             _link_tensorboard(root)
             mark("train-rlinf")
             extra = [arg for ov in overrides for arg in ("--hydra-override", ov)]
@@ -1341,36 +1377,36 @@ def main():
                 base_run.write_result(root / "hardware_summary.json", hw_summary)
 
             final_ckpt = (
-                root / PUBLIC_CONFIG_NAME / f"checkpoints/global_step_{sched['max_steps']}/actor/model_state_dict/full_weights.pt"
+                root / training_config(args.mode) / f"checkpoints/global_step_{sched['max_steps']}/actor/model_state_dict/full_weights.pt"
             )
             if args.match_generated_actions:
                 from weaver_run.reference_site.rlinf_counters.matched import read_boundaries
 
                 matched = read_boundaries(root / "rollout_counters", sched, args.mode)
-                final_ckpt = exact_checkpoint(root / PUBLIC_CONFIG_NAME, matched[-1]["global_step"])
-            elif args.mode in MODES:
-                final_ckpt = exact_checkpoint(root / PUBLIC_CONFIG_NAME, sched["max_steps"])
+                final_ckpt = exact_checkpoint(root / training_config(args.mode), matched[-1]["global_step"])
+            elif args.mode in TRAINING_MODES:
+                final_ckpt = exact_checkpoint(root / training_config(args.mode), sched["max_steps"])
             elif not final_ckpt.is_file():
                 # Fall back to latest available full_weights.pt (sorted numerically by global_step).
                 found = sorted(
-                    (root / PUBLIC_CONFIG_NAME / "checkpoints").glob("global_step_*/actor/model_state_dict/full_weights.pt"),
+                    (root / training_config(args.mode) / "checkpoints").glob("global_step_*/actor/model_state_dict/full_weights.pt"),
                     key=lambda p: int(p.parents[2].name.removeprefix("global_step_")),
                 )
                 if not found:
-                    raise FileNotFoundError(f"Missing final RLinf full_weights.pt under {root / PUBLIC_CONFIG_NAME}")
+                    raise FileNotFoundError(f"Missing final RLinf full_weights.pt under {root / training_config(args.mode)}")
                 final_ckpt = found[-1]
             step_num = int(final_ckpt.parents[2].name.removeprefix("global_step_"))
             base_run.write_result(root / "training_complete.json", {"global_step": step_num, "full_weights": str(final_ckpt)})
 
-            saved_steps = reference_checkpoints(sched) if args.mode in MODES else [step_num]
+            saved_steps = reference_checkpoints(sched) if args.mode in TRAINING_MODES else [step_num]
             if args.match_generated_actions:
                 saved_steps = [item["global_step"] for item in matched]
             counts_by_step = {}
             action_targets = None
-            if args.mode in MODES:
+            if args.mode in TRAINING_MODES:
                 from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints
 
-                cutoffs = [(step, exact_checkpoint(root / PUBLIC_CONFIG_NAME, step).stat().st_mtime_ns)
+                cutoffs = [(step, exact_checkpoint(root / training_config(args.mode), step).stat().st_mtime_ns)
                            for step in saved_steps]
                 if args.match_generated_actions:
                     cutoffs = [(row["global_step"], row["update_completed_ns"]) for row in matched]
@@ -1404,7 +1440,7 @@ def main():
             steps_to_eval = [step_num] if args.final_eval_only else saved_steps
             for step in steps_to_eval:
                 intermediate = step != step_num
-                checkpoint = exact_checkpoint(root / PUBLIC_CONFIG_NAME, step)
+                checkpoint = exact_checkpoint(root / training_config(args.mode), step)
                 phase_name = f"eval-step-{step}" if intermediate else "eval-final-rlinf"
                 mark(phase_name)
                 t0 = time.monotonic()
@@ -1418,7 +1454,7 @@ def main():
                 _invoke_inside(root, "eval-final-rlinf", extra,
                                model_dir=PUBLIC_MODEL, lora_dir=None, output_dir=root, enable_gpu=True)
                 timings[phase_name] = round(time.monotonic() - t0, 2)
-                if args.mode in MODES:
+                if args.mode in TRAINING_MODES:
                     tag = f"frozen_step_{step}_rlinf" if intermediate else "frozen_final_rlinf"
                     summary = json.loads((root / f"{tag}_summary.json").read_bytes())
                     milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"],

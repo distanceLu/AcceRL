@@ -3,14 +3,26 @@
 MODES = ("sync224full", "async224full", "async224carry")
 
 
+GRPO_MODE = "sync512grpo"
+TRAINING_MODES = (*MODES, GRPO_MODE)
+
+
 def reference_arm(mode, *, native_recipe="reference", training_seed=None):
-    if mode not in MODES:
+    if mode not in TRAINING_MODES:
         raise ValueError(f"Unknown Spatial rollout comparison mode: {mode}")
     sync = mode == "sync224full"
     if native_recipe not in ("reference", "tuned"):
         raise ValueError(f"Unknown native RLinf recipe: {native_recipe}")
     if training_seed is not None and (type(training_seed) is not int or not 0 <= training_seed < 2**31 - 1000):
         raise ValueError("training_seed must be an integer in [0, 2**31 - 1000)")
+    if mode == GRPO_MODE:
+        arm = dict(name=mode, entry="train_embodied_agent.py", loss_type="actor",
+                   training_preprocessing="weaver_resize_jpeg_crop_0.9", frozen_preprocessing="weaver",
+                   auto_reset=False, total_num_envs=32, pipeline_stage_num=1, max_steps_per_rollout_epoch=512,
+                   global_batch_size=512, micro_batch_size=8, gradient_checkpointing=True)
+        if training_seed is not None:
+            arm["training_seed"] = training_seed
+        return arm
     arm = {
         "name": mode,
         "entry": "train_embodied_agent.py" if sync else "train_async.py",

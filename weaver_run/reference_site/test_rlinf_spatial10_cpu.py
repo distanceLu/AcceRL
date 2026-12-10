@@ -111,6 +111,24 @@ class RlinfSpatial10CpuTests(unittest.TestCase):
             self.assertIn("++env.train.task_id_filter=[5,7,8]", overrides)
             self.assertIn("actor.micro_batch_size=16", overrides)
 
+    def test_sync_grpo_uses_complete_groups_and_its_own_frozen_model(self):
+        mode = "sync512grpo"
+        arm = sp10_run.training_arm(mode, "tuned", 41, "sync")
+        self.assertEqual(arm["entry"], "train_embodied_agent.py")
+        self.assertEqual(arm["total_num_envs"] // (4 * arm["pipeline_stage_num"]), 8)
+        self.assertEqual(arm["loss_type"], "actor")
+        self.assertEqual(arm["max_steps_per_rollout_epoch"], 512)
+        self.assertEqual(sp10_run.training_config(mode), "spatial3_public_traj1_sync_grpo")
+        self.assertEqual(sp10_run.training_config("sync224full"), sp10_run.PUBLIC_CONFIG_NAME)
+        ovs = sp10_run.arm_hydra_overrides(arm, max_steps=24, save_interval=1,
+                                           critic_warmup_steps=0, task_ids=(5, 7, 8), system_arm="sync")
+        self.assertIn("++env.train.task_id_filter=[5,7,8]", ovs)
+        self.assertIn("actor.optim.critic_warmup_steps=0", ovs)
+        with self.assertRaises(ValueError):
+            sp10_run.training_arm(mode, "tuned", 41, "sync", total_num_envs=16)
+        with self.assertRaises(ValueError):
+            sp10_run.verify_system_mode("partial", mode, [5, 7, 8], "tuned")
+
     def test_paper_eval_rejects_duplicate_then_checks_150_cases_per_mode(self):
         tasks, modes = (5, 7, 8), ["greedy", "stochastic"]
         rows = [dict(task_id=t, initial_state_id=i, mode=m, success=True)

@@ -5,15 +5,15 @@ import re
 import time
 
 from weaver_run.reference_site.rlinf_counters.counts import counts_at_checkpoints
-from weaver_run.reference_site.rlinf_spatial_modes import MODES, exact_checkpoint, select_action_milestones
+from weaver_run.reference_site.rlinf_spatial_modes import TRAINING_MODES, exact_checkpoint, select_action_milestones
 
 
 def load_saved_final(source_root, *, mode):
-    from weaver_run.reference_site.rlinf_spatial10_run import PUBLIC_CONFIG_NAME, RLINF_COMMIT
+    from weaver_run.reference_site.rlinf_spatial10_run import RLINF_COMMIT, training_config
 
     source = Path(source_root).resolve(strict=True)
     record = json.loads((source / "experiment.json").read_bytes())
-    if (mode not in MODES or record["profile"] != "rlinf_spatial10" or record["mode"] != mode
+    if (mode not in TRAINING_MODES or record["profile"] != "rlinf_spatial10" or record["mode"] != mode
             or record["label"] != source.name or Path(record["output"]) != source
             or not re.fullmatch(r"[0-9a-f]{40}", record["git_commit"])
             or record["rlinf_git_commit"] != RLINF_COMMIT):
@@ -29,7 +29,7 @@ def load_saved_final(source_root, *, mode):
     if (type(step) is not int or step < 1 or boundary["global_step"] != step
             or boundary["mode"] != mode or boundary["saved"] is not True):
         raise ValueError("Final checkpoint differs from the saved action boundary")
-    expected = exact_checkpoint(source / PUBLIC_CONFIG_NAME, step)
+    expected = exact_checkpoint(source / training_config(mode), step)
     if Path(complete["full_weights"]) != expected or expected.resolve(strict=True) != expected:
         raise ValueError("Source checkpoint points outside its exact recorded step")
     milestones = select_action_milestones({row["global_step"]: row for row in budget["boundaries"]}, budget["target"])

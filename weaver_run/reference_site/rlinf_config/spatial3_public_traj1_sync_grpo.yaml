@@ -1,0 +1,49 @@
+# Four colocated GPUs, one initial-state group per environment rank.
+defaults:
+  - libero_spatial_grpo_openvlaoft
+  - _self_
+
+hydra:
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config
+
+cluster:
+  component_placement:
+    actor,env,rollout: 0-3
+
+runner:
+  logger:
+    log_path: ${oc.env:RLINF_SPATIAL_OUTPUT_DIR}
+    experiment_name: spatial3_public_traj1_sync_grpo
+
+algorithm:
+  update_epoch: 1
+
+env:
+  enable_offload: false
+  train:
+    total_num_envs: 32
+    rollout_epoch: 1
+    num_steps_wait: 10
+    video_cfg:
+      save_video: false
+  eval:
+    total_num_envs: 32
+    group_size: 1
+    max_episode_steps: 220
+    num_steps_wait: 10
+    reset_gripper_open: true
+    video_cfg:
+      save_video: false
+
+rollout:
+  enable_offload: false
+  model: ${actor.model}
+
+actor:
+  enable_offload: false
+  global_batch_size: 512
+  micro_batch_size: 8
+  model:
+    policy_setup: libero
+    model_path: ${oc.env:RLINF_SPATIAL_MODEL_DIR}

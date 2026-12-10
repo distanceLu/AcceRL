@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from weaver_run.reference_site.rlinf_spatial_modes import MODES
+from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -11,7 +11,7 @@ TIMEOUT_BY_MODE = {
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
     "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
-    **{mode: 24 * 60 * 60 for mode in MODES},
+    **{mode: 24 * 60 * 60 for mode in TRAINING_MODES},
     "probe-ab-p0": 3 * 60 * 60,
     "task5-p0-mj337": 60 * 60,
     "suite-p0-mj337": 3 * 60 * 60,
@@ -70,20 +70,30 @@ def submit(
     lr_warmup_steps=None,
     recompute_logprobs=False,
     weight_syncer=None,
+    grpo_p0=False,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
     if task_ids is not None:
         from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
         task_ids = parse_task_ids(task_ids)
-        cli.require((mode in MODES and evaluate_from is None and match_generated_actions)
+        cli.require((mode in TRAINING_MODES and evaluate_from is None and match_generated_actions)
                     or (mode == "rlinf-suite-p0-mj337" and evaluate_from is None),
                     "Task filtering requires matched native training or the paired Spatial P0 evaluation")
+    if grpo_p0 and (mode != GRPO_MODE or evaluate_from is not None):
+        raise ValueError("--grpo-p0 is only valid for a fresh synchronous GRPO run")
+    if mode == GRPO_MODE and evaluate_from is None:
+        cli.require(task_ids is not None and system_arm == "sync" and match_generated_actions and training_seed is not None,
+                    "GRPO training requires --task-ids, --system-arm sync, --training-seed and --match-generated-actions")
+        cli.require(not any((use_fp32_master_params, value_lr is not None, fix_carry_chunk_reward, recompute_logprobs,
+                             staleness_threshold is not None, weight_syncer is not None))
+                    and critic_warmup_steps in (0, 10), "GRPO has no critic or asynchronous behavior-policy correction")
+        critic_warmup_steps = 0
     if system_arm is not None:
         from weaver_run.reference_site.rlinf_spatial10_run import verify_system_mode
         verify_system_mode(system_arm, mode, task_ids, native_recipe)
     from weaver_run.reference_site.rlinf_spatial_modes import reference_arm
-    if mode in MODES:
+    if mode in TRAINING_MODES:
         reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
     elif native_recipe != "reference" or training_seed is not None or match_generated_actions:
         raise ValueError("Native recipe, training seed and action matching require a native rollout comparison mode")
@@ -111,13 +121,13 @@ def submit(
         raise ValueError("total_num_envs must be a positive multiple of 4")
     if any((total_num_envs is not None, clip_grad is not None, clip_ratio_high is not None,
             use_fp32_master_params, lr_scheduler is not None, lr_warmup_steps is not None,
-            recompute_logprobs, weight_syncer is not None)) and mode not in MODES:
+            recompute_logprobs, weight_syncer is not None)) and mode not in TRAINING_MODES:
         raise ValueError("PPO/diagnostic training overrides require a native rollout comparison mode")
-    if final_eval_only and mode not in MODES:
+    if final_eval_only and mode not in TRAINING_MODES:
         raise ValueError("--final-eval-only requires a native rollout comparison mode")
     source_root = None
     if evaluate_from is not None:
-        cli.require(mode in MODES and cli.LABEL.fullmatch(evaluate_from) and label != evaluate_from,
+        cli.require(mode in TRAINING_MODES and cli.LABEL.fullmatch(evaluate_from) and label != evaluate_from,
                     "Expected a distinct native training experiment as the source")
         cli.require(not any((lr is not None, value_lr is not None, staleness_threshold is not None,
                              speed_sweep_dir is not None, native_recipe != "reference", training_seed is not None,
@@ -132,11 +142,11 @@ def submit(
     if match_generated_actions and target_env_steps < 4:
         raise ValueError("Invalid generated-action target")
     if save_interval is None:
-        save_interval = 1 if match_generated_actions else (70 if mode in MODES else 50)
+        save_interval = 1 if match_generated_actions else (70 if mode in TRAINING_MODES else 50)
     if match_generated_actions and save_interval != 1:
         raise ValueError("Generated-action checkpoint gating requires a callback every update")
     settings = None
-    if mode in MODES:
+    if mode in TRAINING_MODES:
         cli.require(speed_sweep_dir is None, "Matched rollout comparisons use fixed four-GPU geometry")
         cli.require(target_env_steps > 0 and save_interval > 0, "Invalid budget or checkpoint interval")
         if lr is None:
@@ -172,6 +182,8 @@ def submit(
             settings["recompute_logprobs"] = True
         if weight_syncer is not None:
             settings["weight_syncer"] = weight_syncer
+        if grpo_p0:
+            settings["grpo_p0"] = True
         if final_eval_only:
             settings["final_eval_only"] = True
         if task_ids is not None:
@@ -273,6 +285,8 @@ def submit(
         argv.append("--recompute-logprobs")
     if weight_syncer is not None:
         argv += ["--weight-syncer", weight_syncer]
+    if grpo_p0:
+        argv.append("--grpo-p0")
     if final_eval_only:
         argv.append("--final-eval-only")
     if task_ids is not None:

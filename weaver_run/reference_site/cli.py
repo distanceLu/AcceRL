@@ -645,14 +645,14 @@ def main():
         return
     if sys.argv[1:2] == ['rlinf-spatial10']:
         sys.path.insert(0, str(CHECKOUT))
-        from weaver_run.reference_site.rlinf_spatial_modes import MODES
+        from weaver_run.reference_site.rlinf_spatial_modes import TRAINING_MODES
         from weaver_run.reference_site.spatial_fair import FAIR_MODES
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--source-commit', help='Full experiment commit on the published maintenance branch')
         parser.add_argument('--task-ids', help='Three comma-separated LIBERO-Spatial IDs for training and frozen evaluation')
         parser.add_argument('--system-arm', choices=('scheduled', 'mps', 'colocated', 'separated', 'partial', 'sync'))
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *MODES, *FAIR_MODES), required=True)
+        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *TRAINING_MODES, *FAIR_MODES), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)
@@ -665,6 +665,7 @@ def main():
         parser.add_argument('--training-seed', type=int)
         parser.add_argument('--match-generated-actions', action='store_true',
                             help='Save weights at each quarter of the generated-action target')
+        parser.add_argument('--grpo-p0', action='store_true', help='Freeze-evaluate the unmodified GRPO actor before this pilot')
         parser.add_argument('--final-eval-only', action='store_true',
                             help='Keep intermediate weights and evaluate only the final checkpoint')
         parser.add_argument('--evaluate-from', metavar='EXPERIMENT',
@@ -721,7 +722,7 @@ def main():
                 use_fp32_master_params=opts.use_fp32_master_params,
                 lr_scheduler=opts.lr_scheduler, lr_warmup_steps=opts.lr_warmup_steps,
                 recompute_logprobs=opts.recompute_logprobs, weight_syncer=opts.weight_syncer,
-                final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from,
+                final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from, grpo_p0=opts.grpo_p0,
                 eval_batch_size=opts.eval_batch_size,
                 source_commit=opts.source_commit,
                 task_ids=opts.task_ids, system_arm=opts.system_arm,

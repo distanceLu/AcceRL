@@ -30,6 +30,22 @@ def chunk_task_histogram(pre_reset_tasks, valid_actions, task_ids):
     return result
 
 
+def grouped_rollout_states(task_trials, rollout_epoch, group_size):
+    """Verify complete, same-state groups at the learner before GRPO normalization."""
+    import numpy as np
+
+    states = np.asarray(task_trials)
+    if (states.ndim != 3 or states.shape[-1] != 2 or group_size <= 1 or rollout_epoch <= 0
+            or not states.shape[0] or not states.shape[1]
+            or states.shape[0] % rollout_epoch or states.shape[1] % group_size):
+        raise ValueError("RLinf GRPO shard lacks complete epochs and reset-state groups")
+    # Upstream lays out [epochs * time, envs, ...] before moving epochs into the batch.
+    groups = states.reshape(rollout_epoch, -1, states.shape[1] // group_size, group_size, 2)
+    if not np.all(groups == groups[:, :1, :, :1, :]):
+        raise ValueError("RLinf GRPO group members changed tasks or initial states")
+    return groups[:, 0, :, 0, :].reshape(-1, 2)
+
+
 def read_training_task_histogram(directory, task_ids, *, cutoff_ns):
     """Use the same inclusive env-receipt cutoff as the actual training action budget."""
     task_ids = parse_task_ids(task_ids)

@@ -118,10 +118,13 @@ def observe_environment(env_class):
     def on_chunk(env, *args, **kwargs):
         global _next_row
         pre_reset_tasks = None
+        group_trials = None
         if expected_tasks and not env.is_eval:
             if tuple(sorted(env.task_id_filter or ())) != expected_tasks:
                 raise ValueError("Native LIBERO task_id_filter differs from the admitted training subset")
             pre_reset_tasks = tuple(env.task_ids)
+            if getattr(env, "group_size", 1) > 1:
+                group_trials = tuple(env.trial_ids)
         result = chunk_step(env, *args, **kwargs)
         if env.is_eval:
             return result
@@ -137,7 +140,10 @@ def observe_environment(env_class):
         ids = np.arange(_next_row, _next_row + len(counts), dtype=np.int64)
         _next_row += len(counts)
         ids += os.getpid() << 32
-        infos[-1][TRACE] = torch.from_numpy(np.stack([ids, counts], axis=-1))
+        columns = [ids, counts]
+        if group_trials is not None:
+            columns.extend((pre_reset_tasks, group_trials))
+        infos[-1][TRACE] = torch.from_numpy(np.stack(columns, axis=-1))
         task_fields = {}
         if pre_reset_tasks is not None:
             task_fields["task_valid_actions"] = chunk_task_histogram(pre_reset_tasks, counts, expected_tasks)
@@ -174,8 +180,24 @@ def observe_batch(actor_class):
             rollout_batch["trajectory_infos"] = fields
         else:
             rollout_batch.pop("trajectory_infos")
+        grouped_states = None
+        if os.environ.get("ACCERL_TRAIN_TASK_IDS") and spec.cfg.group_size > 1:
+            if __package__:
+                from .paper_task_subset import grouped_rollout_states
+            else:
+                from paper_task_subset import grouped_rollout_states
+            grouped_states = grouped_rollout_states(trace[..., 2:].cpu().numpy(),
+                                                    spec.cfg.rollout_epoch, spec.cfg.group_size)
         batch, metrics = process(worker, rollout_batch, spec)
-        worker._accerl_batch = trace.reshape(-1, 2).tolist()
+        if grouped_states is not None:
+            # Upstream already applied first-done and group reward filters here.
+            kept = batch["loss_mask"].any(dim=(0, 2)).reshape(len(grouped_states), spec.cfg.group_size)
+            if (kept.any(dim=1) != kept.all(dim=1)).any().item():
+                raise ValueError("RLinf GRPO filter kept only part of a group")
+            emit("grpo_groups", rank=worker._rank, group_size=spec.cfg.group_size,
+                 task_trial_ids=grouped_states.tolist(),
+                 groups=len(grouped_states), kept_groups=int(kept.all(dim=1).sum().item()))
+        worker._accerl_batch = trace[..., :2].reshape(-1, 2).tolist()
         return batch, metrics
 
     actor_class._process_received_rollout_batch = record_batch
