@@ -261,7 +261,7 @@ def measurement_stop_due(receipt, now_monotonic, synchronized_epochs, seconds):
     return start is not None and now_monotonic - start >= seconds
 
 
-def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     if not source.is_absolute() or not root.is_absolute():
         raise ValueError('Source and experiment root must be absolute paths')
     if source.resolve() != source or root.resolve() != root:
@@ -271,7 +271,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
     from engine.libero_benchmark import policy_recipe
     from launch import batch_autotune_options, trajectory_jit_options, real_sampling_options, rollout_options, settings
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
     real_sampling_options(trajectory_jit, real_sampling)
@@ -335,7 +335,7 @@ def validate(source, root, git_commit, *, model_free=False,num_eval_workers=None
             'gpu_access_performed': False,'real_sampling':real_sampling,'trajectory_jit':trajectory_jit,'batch_autotune':batch_autotune,'model_free':model_free,'num_eval_workers':num_eval_workers}
 
 
-def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def launch_environment(root, source, environ, *, model_free=False,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     env = {k: v for k, v in environ.items()
            if not k.startswith(('ACCERL_', 'ACCE_', 'WEAVER_', 'NSYS_',
                                 'CUDA_INJECTION', 'NVTX_INJECTION'))}
@@ -390,6 +390,10 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
         env['ACCERL_JIT_TRAIN_MICRO'] = str(jit_train_micro)
     if distributed_deferred_forward_vote:
         env['ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE'] = '1'
+    if policy_lr_decay_steps is not None:
+        env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(policy_lr_decay_steps)
+    if policy_lr_min_ratio is not None:
+        env['ACCERL_POLICY_LR_MIN_RATIO'] = str(policy_lr_min_ratio)
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(rollout_inventory_gate))
     env['ACCERL_MODEL_FREE']=str(int(model_free))
     if model_free or num_eval_workers is not None:
@@ -402,7 +406,7 @@ def launch_environment(root, source, environ, *, model_free=False,num_eval_worke
     return env
 
 
-def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def check_state(state, source, root, run_id=None, supervisor=None, *, model_free=None,num_eval_workers=None,fixed_validation=None,batch_autotune=False,trajectory_jit=False, real_sampling='chunks',real_workers=4,no_micro_cache_trim=False,rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     if model_free is not None:
         if state.get('all_spatial_tasks', False) != all_spatial_tasks:
             raise ValueError('Runner LIBERO task scope differs from queue request')
@@ -418,6 +422,8 @@ def check_state(state, source, root, run_id=None, supervisor=None, *, model_free
             ('kl_coef', kl_coef),
             ('policy_warmup_steps', policy_warmup_steps),
             ('value_warmup_steps', value_warmup_steps),
+            ('policy_lr_decay_steps', policy_lr_decay_steps),
+            ('policy_lr_min_ratio', policy_lr_min_ratio),
         ):
             if state.get(key) != expected_val:
                 raise ValueError(f'Runner {key} differs from queue request')
@@ -1028,6 +1034,8 @@ def runner_command(args):
                                 fp8_bf16_forward=getattr(args,'fp8_bf16_forward',False),
                                 jit_train_micro=getattr(args,'jit_train_micro',None),
                                 distributed_deferred_forward_vote=getattr(args,'distributed_deferred_forward_vote',False),
+                                policy_lr_decay_steps=getattr(args,'policy_lr_decay_steps',None),
+                                policy_lr_min_ratio=getattr(args,'policy_lr_min_ratio',None),
                                 benchmark=getattr(args,'benchmark','libero_spatial'),
                                 train_task_id=getattr(args,'train_task_id',None), real_env_step_budget=getattr(args,'real_env_step_budget',None),
                                 pretrained_policy=getattr(args,'pretrained_policy','default'),
@@ -1063,6 +1071,8 @@ def mode_kwargs(args):
                              fp8_bf16_forward=getattr(args,'fp8_bf16_forward',False),
                              jit_train_micro=getattr(args,'jit_train_micro',None),
                              distributed_deferred_forward_vote=getattr(args,'distributed_deferred_forward_vote',False),
+                             policy_lr_decay_steps=getattr(args,'policy_lr_decay_steps',None),
+                             policy_lr_min_ratio=getattr(args,'policy_lr_min_ratio',None),
                              benchmark=getattr(args,'benchmark','libero_spatial'),
                              train_task_id=getattr(args,'train_task_id',None), real_env_step_budget=getattr(args,'real_env_step_budget',None),
                              pretrained_policy=getattr(args,'pretrained_policy','default'),

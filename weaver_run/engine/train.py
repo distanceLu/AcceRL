@@ -2970,6 +2970,22 @@ class TrainerActor(TrainerActorCom):
         self.policy_warmup_steps = policy_warmup_steps
         self.policy_train_start_step = policy_train_start_step
         self.train_iters = train_iters
+        raw_decay_steps = os.environ.get("ACCERL_POLICY_LR_DECAY_STEPS")
+        if raw_decay_steps not in (None, ""):
+            decay_steps = int(raw_decay_steps)
+            if decay_steps <= policy_train_start_step:
+                raise ValueError("ACCERL_POLICY_LR_DECAY_STEPS must be greater than policy_train_start_step")
+            self.policy_lr_total_steps = decay_steps
+        else:
+            self.policy_lr_total_steps = train_iters
+        raw_min_ratio = os.environ.get("ACCERL_POLICY_LR_MIN_RATIO")
+        if raw_min_ratio not in (None, ""):
+            min_ratio = float(raw_min_ratio)
+            if not math.isfinite(min_ratio) or not (0.0 <= min_ratio <= 1.0):
+                raise ValueError("ACCERL_POLICY_LR_MIN_RATIO must be finite and in [0.0, 1.0]")
+            self.policy_lr_min_ratio = min_ratio
+        else:
+            self.policy_lr_min_ratio = 0.0
         self.clip_mode = clip_mode
 
         self.global_step = 0
@@ -3388,13 +3404,14 @@ class TrainerActor(TrainerActorCom):
         self.base_model.save_model(ckpt_dir, epoch=step)
         print(f"[Trainer {self.rank}] 已保存 checkpoint -> {ckpt_dir}/agent_lora_epoch_{step}, agent_extra_layers_epoch_{step}.pt")
 
-    def _get_current_lr(self, current_step, peak_lr, warmup_steps, total_steps, start_step=0):
+    def _get_current_lr(self, current_step, peak_lr, warmup_steps, total_steps, start_step=0, min_lr_ratio=0.0):
         return cosine_warmup_lr(
             current_step=current_step,
             peak_lr=peak_lr,
             warmup_steps=warmup_steps,
             total_steps=total_steps,
             start_step=start_step,
+            min_lr_ratio=min_lr_ratio,
         )
 
     def configure_cost_scheduler(self, broker, settings, source_sha256):
@@ -3950,7 +3967,11 @@ class TrainerActor(TrainerActorCom):
         if self.data_fetch_error:
             raise self.data_fetch_error
         value_lr = self._get_current_lr(self.global_step, self.value_lr, self.value_warmup_steps, self.train_iters)
-        policy_lr = self._get_current_lr(self.global_step, self.policy_lr, self.policy_warmup_steps, self.train_iters, start_step=self.policy_train_start_step)
+        policy_lr = self._get_current_lr(
+            self.global_step, self.policy_lr, self.policy_warmup_steps,
+            self.policy_lr_total_steps, start_step=self.policy_train_start_step,
+            min_lr_ratio=self.policy_lr_min_ratio,
+        )
 
         for param_group in self.optimizer.param_groups:
             if param_group['name'] == 'value':
@@ -4321,7 +4342,11 @@ class TrainerActor(TrainerActorCom):
         if self.data_fetch_error:
             raise self.data_fetch_error
         value_lr = self._get_current_lr(self.global_step, self.value_lr, self.value_warmup_steps, self.train_iters)
-        policy_lr = self._get_current_lr(self.global_step, self.policy_lr, self.policy_warmup_steps, self.train_iters, start_step=self.policy_train_start_step)
+        policy_lr = self._get_current_lr(
+            self.global_step, self.policy_lr, self.policy_warmup_steps,
+            self.policy_lr_total_steps, start_step=self.policy_train_start_step,
+            min_lr_ratio=self.policy_lr_min_ratio,
+        )
 
         for param_group in self.optimizer.param_groups:
             if param_group['name'] == 'value':

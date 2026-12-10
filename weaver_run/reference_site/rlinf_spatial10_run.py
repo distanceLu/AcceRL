@@ -176,7 +176,11 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
             raise ValueError(f"clip_ratio_high must be positive, got {clip_ratio_high}")
         overrides.append(f"algorithm.clip_ratio_high={clip_ratio_high}")
     if use_fp32_master_params:
-        overrides.append("++actor.optim.use_fp32_master_params=true")
+        overrides.extend([
+            "++actor.optim.use_fp32_master_params=true",
+            "actor.fsdp_config.strategy=fsdp",
+            "actor.fsdp_config.sharding_strategy=no_shard",
+        ])
     effective_scheduler = lr_scheduler if lr_scheduler is not None else ("constant" if lr_warmup_steps is not None else None)
     if effective_scheduler is not None:
         if effective_scheduler not in ("constant", "cosine", "openpi_cosine"):
@@ -546,8 +550,14 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                     raise ValueError("clip_grad override did not resolve")
                 if clip_ratio_high is not None and float(cfg.algorithm.clip_ratio_high) != float(clip_ratio_high):
                     raise ValueError("clip_ratio_high override did not resolve")
-                if use_fp32_master_params and not bool(cfg.actor.optim.get("use_fp32_master_params", False)):
-                    raise ValueError("use_fp32_master_params override did not resolve")
+                if use_fp32_master_params:
+                    if not bool(cfg.actor.optim.get("use_fp32_master_params", False)):
+                        raise ValueError("use_fp32_master_params override did not resolve")
+                    if (str(cfg.actor.fsdp_config.get("strategy", "")).lower() != "fsdp"
+                            or str(cfg.actor.fsdp_config.get("sharding_strategy", "")).lower() != "no_shard"):
+                        raise ValueError("use_fp32_master_params requires FSDP1 with strategy=fsdp and sharding_strategy=no_shard")
+                from rlinf.config import validate_fsdp_cfg
+                validate_fsdp_cfg(OmegaConf.create(OmegaConf.to_container(cfg.actor, resolve=True)))
                 if lr_scheduler is not None and cfg.actor.optim.get("lr_scheduler") != lr_scheduler:
                     raise ValueError("lr_scheduler override did not resolve")
                 if lr_warmup_steps is not None and (

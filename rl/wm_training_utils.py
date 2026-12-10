@@ -39,6 +39,7 @@ def cosine_warmup_lr(
     warmup_steps: int,
     total_steps: int,
     start_step: int = 0,
+    min_lr_ratio: float = 0.0,
 ) -> float:
     """Linear warmup followed by cosine decay over optimizer update steps."""
     current_step = int(current_step)
@@ -49,6 +50,9 @@ def cosine_warmup_lr(
         raise ValueError("total_steps must be greater than start_step")
     if warmup_steps < 0:
         raise ValueError("warmup_steps must be non-negative")
+    if (isinstance(min_lr_ratio, bool) or not isinstance(min_lr_ratio, (int, float))
+            or not math.isfinite(min_lr_ratio) or not (0.0 <= float(min_lr_ratio) <= 1.0)):
+        raise ValueError("min_lr_ratio must be finite and in [0.0, 1.0]")
     if current_step < start_step:
         return 0.0
     effective_step = current_step - start_step
@@ -56,4 +60,6 @@ def cosine_warmup_lr(
         return float(peak_lr) * effective_step / warmup_steps
     decay_steps = max(1, total_steps - start_step - warmup_steps)
     progress = min(max((effective_step - warmup_steps) / decay_steps, 0.0), 1.0)
-    return float(peak_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    floor = float(min_lr_ratio)
+    return float(peak_lr) * (floor + (1.0 - floor) * cosine)

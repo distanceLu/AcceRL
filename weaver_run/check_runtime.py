@@ -82,6 +82,15 @@ def main():
             args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
             and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'):
         raise ValueError('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 requires model-free trajectory JIT with fast JIT boundaries')
+    decay_steps = os.environ.get('ACCERL_POLICY_LR_DECAY_STEPS')
+    if decay_steps not in (None, ''):
+        if not args.model_free or int(decay_steps) <= args.policy_train_start_step:
+            raise ValueError('ACCERL_POLICY_LR_DECAY_STEPS requires model-free and must exceed policy_train_start_step')
+    min_ratio = os.environ.get('ACCERL_POLICY_LR_MIN_RATIO')
+    if min_ratio not in (None, ''):
+        ratio = float(min_ratio)
+        if not args.model_free or decay_steps in (None, '') or not (0.0 <= ratio <= 1.0):
+            raise ValueError('ACCERL_POLICY_LR_MIN_RATIO must be in [0, 1] and requires ACCERL_POLICY_LR_DECAY_STEPS')
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:

@@ -330,6 +330,10 @@ def add_rollout_arguments(parser):
                         help='Override fixed per-GPU micro-batch size for model-free trajectory JIT (16, 24, 36, or 48; global_batch=576).')
     parser.add_argument('--distributed-deferred-forward-vote', action='store_true',
                         help='With --trajectory-jit --no-micro-cache-trim, collapse per-microstep forward finite/error votes into one boundary vote before the final microstep.')
+    parser.add_argument('--policy-lr-decay-steps', type=int, default=None,
+                        help='Override cosine decay horizon (in optimizer updates) for policy_lr in model-free training.')
+    parser.add_argument('--policy-lr-min-ratio', type=float, default=None,
+                        help='Minimum LR floor ratio in [0, 1] at the end of policy_lr cosine decay (requires --policy-lr-decay-steps).')
     parser.add_argument('--rollout-inventory-gate', action='store_true',
                         help='Limit new real rollouts by eligible replay inventory during eight-worker trajectory JIT.')
 
@@ -341,7 +345,7 @@ def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_poli
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
@@ -397,6 +401,13 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(not distributed_deferred_forward_vote
             or (model_free and trajectory_jit and no_micro_cache_trim),
             '--distributed-deferred-forward-vote requires --model-free, --trajectory-jit, and --no-micro-cache-trim')
+    require(policy_lr_decay_steps is None
+            or (type(policy_lr_decay_steps) is int and policy_lr_decay_steps > policy_train_start_step and model_free),
+            '--policy-lr-decay-steps must be an integer greater than policy_train_start_step and requires --model-free')
+    require(policy_lr_min_ratio is None
+            or (type(policy_lr_min_ratio) in (float, int) and math.isfinite(policy_lr_min_ratio)
+                and 0.0 <= float(policy_lr_min_ratio) <= 1.0 and model_free and policy_lr_decay_steps is not None),
+            '--policy-lr-min-ratio must be in [0, 1] and requires --model-free and --policy-lr-decay-steps')
     require(type(trainer_mps_percent) is int and 1 <= trainer_mps_percent <= 100,
             'Trainer MPS percentage must be an integer from 1 to 100')
     require(model_free or trainer_mps_percent == 100,
@@ -455,11 +466,15 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['jit_train_micro'] = jit_train_micro
     if distributed_deferred_forward_vote:
         explicit['distributed_deferred_forward_vote'] = True
+    if policy_lr_decay_steps is not None:
+        explicit['policy_lr_decay_steps'] = policy_lr_decay_steps
+    if policy_lr_min_ratio is not None:
+        explicit['policy_lr_min_ratio'] = float(policy_lr_min_ratio)
     return dict(**explicit, real_workers=real_workers, no_micro_cache_trim=no_micro_cache_trim,
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
@@ -505,6 +520,10 @@ def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_invento
         args.extend(['--jit-train-micro', str(jit_train_micro)])
     if distributed_deferred_forward_vote:
         args.append('--distributed-deferred-forward-vote')
+    if policy_lr_decay_steps is not None:
+        args.extend(['--policy-lr-decay-steps', str(policy_lr_decay_steps)])
+    if policy_lr_min_ratio is not None:
+        args.extend(['--policy-lr-min-ratio', str(policy_lr_min_ratio)])
     if rollout_inventory_gate:
         args.append('--rollout-inventory-gate')
     return args
@@ -564,6 +583,7 @@ def exec_managed_driver(overrides=()):
     rollout_options(selected.model_free, selected.real_workers, selected.no_micro_cache_trim,
                     selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear, fp8_bf16_forward=selected.fp8_bf16_forward,
                     jit_train_micro=selected.jit_train_micro, distributed_deferred_forward_vote=selected.distributed_deferred_forward_vote,
+                    policy_lr_decay_steps=selected.policy_lr_decay_steps, policy_lr_min_ratio=selected.policy_lr_min_ratio,
                     benchmark=selected.benchmark, train_task_id=selected.train_task_id, real_env_step_budget=selected.real_env_step_budget,
                     pretrained_policy=selected.pretrained_policy, policy_train_start_step=selected.policy_train_start_step,
                     policy_lr=selected.policy_lr, value_lr=selected.value_lr, kl_coef=selected.kl_coef,
@@ -643,6 +663,14 @@ def exec_managed_driver(overrides=()):
         env['ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE'] = '1'
     else:
         env.pop('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE', None)
+    if selected.policy_lr_decay_steps is not None:
+        env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(selected.policy_lr_decay_steps)
+    else:
+        env.pop('ACCERL_POLICY_LR_DECAY_STEPS', None)
+    if selected.policy_lr_min_ratio is not None:
+        env['ACCERL_POLICY_LR_MIN_RATIO'] = str(selected.policy_lr_min_ratio)
+    else:
+        env.pop('ACCERL_POLICY_LR_MIN_RATIO', None)
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(selected.rollout_inventory_gate))
     if selected.model_free:
         env['ACCERL_MODEL_FREE_REAL_WORKERS'] = str(workers)
@@ -658,9 +686,9 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
+                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
@@ -757,6 +785,10 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         env['ACCERL_JIT_TRAIN_MICRO'] = str(jit_train_micro)
     if distributed_deferred_forward_vote:
         env['ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE'] = '1'
+    if policy_lr_decay_steps is not None:
+        env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(policy_lr_decay_steps)
+    if policy_lr_min_ratio is not None:
+        env['ACCERL_POLICY_LR_MIN_RATIO'] = str(policy_lr_min_ratio)
     env['ACCERL_ROLLOUT_INVENTORY_GATE'] = str(int(rollout_inventory_gate))
     env.update(ACCERL_BATCH_AUTOTUNE=str(int(batch_autotune)),ACCERL_MODEL_FREE=str(int(model_free)),ACCERL_NUM_EVAL_WORKERS=str(mode_options(model_free,num_eval_workers)['num_eval_workers']))
     if model_free:
@@ -916,6 +948,7 @@ def main():
     rollout = rollout_options(args.model_free, args.real_workers, args.no_micro_cache_trim,
                               args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward,
                               jit_train_micro=args.jit_train_micro, distributed_deferred_forward_vote=args.distributed_deferred_forward_vote,
+                              policy_lr_decay_steps=args.policy_lr_decay_steps, policy_lr_min_ratio=args.policy_lr_min_ratio,
                               benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget,
                               pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step,
                               policy_lr=args.policy_lr, value_lr=args.value_lr, kl_coef=args.kl_coef,

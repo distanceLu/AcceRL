@@ -533,6 +533,61 @@ class ControlPlaneWiringTests(unittest.TestCase):
             self.assertEqual(dir_default_a, dir_default_b)
             self.assertEqual(len({dir_default_a, dir_m24, dir_m36}), 3)
 
+    def test_policy_lr_cosine_decay_math_and_control_plane(self):
+        from rl.wm_training_utils import cosine_warmup_lr
+        import launch
+        from test_manual_controller_cpu import env as formal_env
+        from training_topology import SPLIT_LAYOUT, ray_init_options
+        from reference_site.queue_wrapper import training_entry
+
+        # Backward-compatible default min_lr_ratio=0.0 decays to 0.0 at total_steps.
+        self.assertAlmostEqual(cosine_warmup_lr(20, 2.5e-5, 20, 425), 2.5e-5)
+        self.assertAlmostEqual(cosine_warmup_lr(425, 2.5e-5, 20, 425), 0.0)
+        # With min_lr_ratio=0.1, decays smoothly to 10% floor and holds past decay_steps.
+        self.assertAlmostEqual(cosine_warmup_lr(0, 2.5e-5, 20, 425, min_lr_ratio=0.1), 0.0)
+        self.assertAlmostEqual(cosine_warmup_lr(10, 2.5e-5, 20, 425, min_lr_ratio=0.1), 1.25e-5)
+        self.assertAlmostEqual(cosine_warmup_lr(20, 2.5e-5, 20, 425, min_lr_ratio=0.1), 2.5e-5)
+        mid = cosine_warmup_lr(222, 2.5e-5, 20, 424, min_lr_ratio=0.1)
+        self.assertAlmostEqual(mid, 2.5e-5 * 0.55, places=9)
+        self.assertAlmostEqual(cosine_warmup_lr(425, 2.5e-5, 20, 425, min_lr_ratio=0.1), 2.5e-6)
+        self.assertAlmostEqual(cosine_warmup_lr(600, 2.5e-5, 20, 425, min_lr_ratio=0.1), 2.5e-6)
+        with self.assertRaises(ValueError):
+            cosine_warmup_lr(10, 2.5e-5, 20, 425, min_lr_ratio=1.2)
+
+        # Control plane wiring & fail-closed validation.
+        opts = launch.rollout_options(
+            True, 12, True, True, trajectory_jit=True, real_sampling="uniform_blocks",
+            policy_lr=2.5e-5, policy_warmup_steps=20,
+            policy_lr_decay_steps=425, policy_lr_min_ratio=0.1,
+        )
+        self.assertEqual(opts["policy_lr_decay_steps"], 425)
+        self.assertEqual(opts["policy_lr_min_ratio"], 0.1)
+        argv = launch.rollout_arguments(**opts)
+        self.assertEqual(argv[argv.index("--policy-lr-decay-steps") + 1], "425")
+        self.assertEqual(argv[argv.index("--policy-lr-min-ratio") + 1], "0.1")
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, 12, True, False, trajectory_jit=True, policy_lr_min_ratio=0.1)
+        with self.assertRaises(ValueError):
+            launch.rollout_options(False, 4, False, False, policy_lr_decay_steps=425)
+        with self.assertRaises(ValueError):
+            spatial_startup_probe.validate_recipe(dict(spatial_startup_probe.RECIPE, policy_lr_decay_steps=425))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = training_entry.launch_environment(
+                Path(tmp), ENGINE_DIR, {}, model_free=True, trajectory_jit=True,
+                policy_lr_decay_steps=425, policy_lr_min_ratio=0.1,
+            )
+            self.assertEqual(env["ACCERL_POLICY_LR_DECAY_STEPS"], "425")
+            self.assertEqual(env["ACCERL_POLICY_LR_MIN_RATIO"], "0.1")
+            renv = formal_env(state=dict(
+                run_id="r_cos", started_ns=1, model_free=True, trajectory_jit=True,
+                policy_lr_decay_steps=425, policy_lr_min_ratio=0.1,
+            ))
+            with patch.dict(os.environ, renv, clear=True):
+                child = ray_init_options([], SPLIT_LAYOUT, ("policy",))["runtime_env"]["env_vars"]
+            self.assertEqual(child["ACCERL_POLICY_LR_DECAY_STEPS"], "425")
+            self.assertEqual(child["ACCERL_POLICY_LR_MIN_RATIO"], "0.1")
+
 
 if __name__ == "__main__":
     unittest.main()

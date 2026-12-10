@@ -474,6 +474,8 @@ class RlinfSpatial10CpuTests(unittest.TestCase):
             "actor.optim.clip_grad=1.0",
             "algorithm.clip_ratio_high=0.2",
             "++actor.optim.use_fp32_master_params=true",
+            "actor.fsdp_config.strategy=fsdp",
+            "actor.fsdp_config.sharding_strategy=no_shard",
             "++actor.optim.lr_scheduler=constant",
             "++actor.optim.lr_warmup_steps=15",
         ):
