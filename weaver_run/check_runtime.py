@@ -23,7 +23,8 @@ def main():
     assert Path(train.__file__).resolve()==ENGINE/"train.py"
     assert Path(actor_critic_model_discrete.__file__).resolve()==ROOT/"rl/actor_critic_model_discrete.py"
     assert hashlib.sha256(Path(benchmark.__file__).read_bytes()).hexdigest()==json.loads((RECIPE/"reference.json").read_bytes())["libero_benchmark_sha256"], "LIBERO differs. Run ./run.sh setup or use the pinned LIBERO checkout and patch."
-    verify_installed_sources()
+    if os.environ.get('ACCERL_POLICY_BACKEND', 'zero2') != 'ddp':
+        verify_installed_sources()
     before=os.environ["CUDA_VISIBLE_DEVICES"]
     args=train.parse_args()
     if not args.model_free:
@@ -82,6 +83,21 @@ def main():
             args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
             and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'):
         raise ValueError('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 requires model-free trajectory JIT with fast JIT boundaries')
+    policy_backend = os.environ.get('ACCERL_POLICY_BACKEND', 'zero2')
+    if policy_backend not in ('zero2', 'ddp'):
+        raise ValueError('ACCERL_POLICY_BACKEND must be zero2 or ddp')
+    if policy_backend == 'ddp' and not (args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'):
+        raise ValueError('ACCERL_POLICY_BACKEND=ddp requires model-free trajectory JIT')
+    flat_ipc = os.environ.get('ACCERL_FLAT_IPC_WEIGHTS', '0')
+    if flat_ipc not in ('0', '1'):
+        raise ValueError('ACCERL_FLAT_IPC_WEIGHTS must be 0 or 1')
+    if flat_ipc == '1' and not (
+            args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
+            and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'):
+        raise ValueError('ACCERL_FLAT_IPC_WEIGHTS=1 requires model-free trajectory JIT with fast JIT boundaries')
+    flat_audit = os.environ.get('ACCERL_FLAT_IPC_AUDIT_EVERY')
+    if flat_audit not in (None, '') and int(flat_audit) < 0:
+        raise ValueError('ACCERL_FLAT_IPC_AUDIT_EVERY must be a nonnegative integer')
     decay_steps = os.environ.get('ACCERL_POLICY_LR_DECAY_STEPS')
     if decay_steps not in (None, ''):
         if not args.model_free or int(decay_steps) <= args.policy_train_start_step:

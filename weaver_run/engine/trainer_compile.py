@@ -53,7 +53,12 @@ def _shared_compile_dir(cache_root, environ, compile_recipe):
     switches = ("ACCERL_FP8_BASE_LINEAR", "ACCERL_FP8_BF16_FORWARD", "ACCERL_BENCHMARK",
                 "ACCERL_PRETRAINED_POLICY", "ACCERL_MF_MLP_RECOMPUTE", "ACCERL_MF_H2D_PREFETCH",
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")
-    extra_switches = (("ACCERL_JIT_TRAIN_MICRO", environ["ACCERL_JIT_TRAIN_MICRO"]),) if environ.get("ACCERL_JIT_TRAIN_MICRO") else ()
+    extra_switches = []
+    if environ.get("ACCERL_JIT_TRAIN_MICRO"):
+        extra_switches.append(("ACCERL_JIT_TRAIN_MICRO", environ["ACCERL_JIT_TRAIN_MICRO"]))
+    if environ.get("ACCERL_POLICY_BACKEND") not in (None, "", "zero2"):
+        extra_switches.append(("ACCERL_POLICY_BACKEND", environ["ACCERL_POLICY_BACKEND"]))
+    extra_switches = tuple(extra_switches)
     signature = (sys.implementation.cache_tag, platform.machine(), str(torch.__version__),
                  torch.version.git_version, torch.version.cuda, triton_version, _compile_device(),
                  compile_recipe, bool(torch.backends.cuda.matmul.allow_tf32),

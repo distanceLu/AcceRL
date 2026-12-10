@@ -7,6 +7,7 @@ still originate on CPU. This is not a claim of a fully GPU-resident Replay.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import inspect
 from types import SimpleNamespace
 import os
 import time
@@ -134,13 +135,27 @@ def _prepass_state(module, device):
             torch.cuda.set_rng_state(gpu_rng, device)
 
 
-def _inputs(owner, observations, *, cpu=False):
+def _supports_pinned_allocator(fn):
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'pinned_allocator' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _inputs(owner, observations, *, cpu=False, pinned_allocator=None):
     # Dependency dictionaries and masks must never enter the model tokenizer.
     clean = [{k:v for k,v in obs.items() if not k.startswith('_jit_') and k != '_fresh_action_mask'}
              for obs in observations]
     started=time.monotonic()
-    result = (owner.base_model.prepare_inputs_batch(clean, device="cpu") if cpu
-              else owner.base_model.prepare_inputs_batch(clean))
+    prepare_fn = owner.base_model.prepare_inputs_batch
+    if cpu:
+        if pinned_allocator is not None and _supports_pinned_allocator(prepare_fn):
+            result = prepare_fn(clean, device="cpu", pinned_allocator=pinned_allocator)
+        else:
+            result = prepare_fn(clean, device="cpu")
+    else:
+        result = prepare_fn(clean)
     owner._jit_times['input_prepare_host_call_wall_s']+=time.monotonic()-started
     return result
 
@@ -262,11 +277,21 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             raise ValueError('Action token outside categorical support')
         # Stage the complete gather order here. Each micro uses a device view.
         order = [b.selected for b in bundles]
+        mover = None
+        if feature_enabled("ACCERL_MF_H2D_PREFETCH"):
+            cached = getattr(owner, "_selected_micro_h2d", None)
+            if type(cached) is SelectedMicroH2D and getattr(cached, "device", None) == torch.device(device):
+                mover = cached
+            else:
+                mover = SelectedMicroH2D(device)
+                owner._selected_micro_h2d = mover
+            if hasattr(mover, "begin_window"):
+                mover.begin_window()
         return (segments, bundles, masks, weights,
                 torch.as_tensor(tokens, device=device), torch.as_tensor(old_logits_np, device=device, dtype=torch.float32),
                 torch.as_tensor(masks, device=device), torch.as_tensor(weights, device=device),
                 torch.tensor(order, device=device, dtype=torch.long),
-                SelectedMicroH2D(device) if feature_enabled("ACCERL_MF_H2D_PREFETCH") else None)
+                mover)
 
     (segments, bundles, masks, weights, action_device, old_device,
      mask_device, weight_device, order_device, prefetch) = _checked(prepare, device)
@@ -307,10 +332,14 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         from critical_probe import TrainerProbe
         probe = TrainerProbe.for_update(owner, version + 1)
     # ZeRO-2 reduces gradients on every microstep (partition_gradients=True), so
-    # default distributed runs validate each rank's forward before backward.
-    # Opt-in ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 collapses the GAS host
-    # syncs into one vote before the final microstep's backward/optimizer step.
-    distributed_backward = _distributed() and dist.get_world_size() > 1
+    # default distributed ZeRO-2 runs validate each rank's forward before backward.
+    # DDP no_sync engines set communicates_during_backward=False (zero collectives
+    # during microstep backward), making deferred boundary voting deadlock-free.
+    # Opt-in ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 also enables deferred
+    # voting for ZeRO-2.
+    engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
+    distributed_world = _distributed() and dist.get_world_size() > 1
+    distributed_backward = distributed_world and engine_comm_in_backward
     deferred_vote = (fast and probe is None
                      and (not distributed_backward or allow_distributed_deferred)
                      and os.environ.get('ACCERL_DEFERRED_FORWARD_VOTE', '1') != '0')
@@ -343,8 +372,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                     inputs = _inputs(owner, [observations[i] for i in indices])
                 else:
                     if number == 0:
-                        prefetch.stage(0, _inputs(owner, [observations[i] for i in indices], cpu=True),
-                                       lookahead=False)
+                        alloc0 = prefetch.allocator(0) if hasattr(prefetch, "allocator") else None
+                        prefetch.stage(0, _inputs(owner, [observations[i] for i in indices], cpu=True,
+                                                  pinned_allocator=alloc0), lookahead=False)
                     inputs = prefetch.take(number)
                 counters["selected_autograd_enabled_calls"] += int(torch.is_grad_enabled())
                 start=time.monotonic();logits,value = owner.model.forward(inputs)
@@ -372,7 +402,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                 # so a collation/copy exception cannot strand peers in backward.
                 if prefetch is not None and number < last_bundle:
                     next_rows = [observations[i] for i in bundles[number + 1].selected]
-                    prefetch.stage(number + 1, _inputs(owner, next_rows, cpu=True), lookahead=True)
+                    next_alloc = prefetch.allocator(number + 1) if hasattr(prefetch, "allocator") else None
+                    prefetch.stage(number + 1, _inputs(owner, next_rows, cpu=True, pinned_allocator=next_alloc),
+                                   lookahead=True)
                 return loss,metric,advantage,target
             if deferred_vote:
                 loss = metric = advantage = target = None
@@ -469,7 +501,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         original_shared_full_refresh_states=owner.capture_policy_metadata.get('jit_full_refresh_states'),
         initialization_prepass=bool(need_prepass), fast_jit_boundaries=fast, batched_window_context=batched_context,
         deferred_forward_vote=deferred_vote,
-        distributed_deferred_forward_vote=bool(deferred_vote and distributed_backward),
+        distributed_deferred_forward_vote=bool(deferred_vote and distributed_world),
+        policy_backend=getattr(owner.model, 'backend', 'deepspeed_zero2'),
+        engine_communicates_during_backward=engine_comm_in_backward,
         train_micro=micro, gradient_accumulation=len(bundles),
         packed_readback_host_wall_s=packed_readback_s, idle_trim_host_wall_s=idle_trim_s,
         selected_micro_prefetch=prefetch.receipt if prefetch is not None else None,
@@ -506,11 +540,17 @@ def run_balanced_trajectory_update(owner, observations, actions, old_logits, den
 
     recipe = SimpleNamespace(jit_gae_mode='fused', advantage_norm='ema_zscore', jit_context_micro=2,
                              advantage_ema_beta=.9, advantage_scale_floor=.001, policy_sampling='chunks')
-    result = run_jit_policy_update(owner, observations, actions, old_logits, micro_begin=begin, micro_end=end,
-                                   trim=trim, original_denominators=denominators,
-                                   context_timer=context_timer, config=recipe, paired_micro=paired_micro,
-                                   before_optimizer_step=before_optimizer_step)
+    prev_force = getattr(owner, '_autobatch_force_mem_sample', False)
     if paired_micro is not None:
-        result['paired_sampled_peak_used_bytes'] = owner._autobatch_train_meter.sampled_peak_used
-    finish_training(owner, result['policy_train_time'])
-    return result
+        owner._autobatch_force_mem_sample = True
+    try:
+        result = run_jit_policy_update(owner, observations, actions, old_logits, micro_begin=begin, micro_end=end,
+                                       trim=trim, original_denominators=denominators,
+                                       context_timer=context_timer, config=recipe, paired_micro=paired_micro,
+                                       before_optimizer_step=before_optimizer_step)
+        if paired_micro is not None:
+            result['paired_sampled_peak_used_bytes'] = owner._autobatch_train_meter.sampled_peak_used
+        finish_training(owner, result['policy_train_time'])
+        return result
+    finally:
+        owner._autobatch_force_mem_sample = prev_force

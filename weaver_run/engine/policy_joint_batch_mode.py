@@ -45,7 +45,19 @@ def verify_installed_sources():
             raise RuntimeError('Re-audit changed DeepSpeed source before dynamic GAS: ' + label)
 
 
+def _is_ddp_engine(engine):
+    return getattr(engine, 'backend', None) == 'pytorch_ddp_fused_adamw'
+
+
 def _assert_clean_optimizer(engine):
+    if _is_ddp_engine(engine):
+        if int(engine.zero_optimization_stage()) != 0:
+            raise RuntimeError('DDP policy engine must report zero_optimization_stage() == 0')
+        if engine.has_uncommitted_grads():
+            raise RuntimeError('DDP policy engine still holds uncommitted parameter gradients')
+        if int(engine.micro_steps) % int(engine.gradient_accumulation_steps()) != 0:
+            raise RuntimeError('DDP policy engine has an unfinished backward accumulation')
+        return
     optimizer = engine.optimizer
     if engine.zero_optimization_stage() != 2 or optimizer.cpu_offload is not False:
         raise RuntimeError('This candidate supports only the audited GPU-resident ZeRO2 optimizer')
@@ -63,7 +75,7 @@ class PolicyJointBatchMode:
     """begin/complete wrap the existing Policy epoch outside learning methods."""
 
     def __init__(self, trainer, *, writer=None, verify_sources=True, autotune=False):
-        if verify_sources:
+        if verify_sources and not _is_ddp_engine(trainer.model):
             verify_installed_sources()
         self.trainer, self.engine, self.writer = trainer, trainer.model, writer
         self.model_free = getattr(getattr(trainer, 'world_config', None), 'backend', None) == 'model_free'
@@ -128,17 +140,19 @@ class PolicyJointBatchMode:
                         mode_for_step(completed, model_free=self.model_free) if completed else (8, 18))
         if (old_micro, old_gas) != expected_old or int(engine.train_batch_size()) != GLOBAL_BATCH:
             raise RuntimeError('Policy batch configuration drifted before the next scheduled mode')
-        if int(engine.optimizer.gradient_accumulation_steps) != old_gas:
+        if not _is_ddp_engine(engine) and int(engine.optimizer.gradient_accumulation_steps) != old_gas:
             raise RuntimeError('ZeRO optimizer GAS was already stale before switching')
         # These public setters update only Engine config. Their order restores
         # global576 immediately after the micro setter temporarily changes it.
         engine.set_train_micro_batch_size(micro)
         engine.set_train_batch_size(GLOBAL_BATCH)
-        engine.optimizer.gradient_accumulation_steps = gas
+        if not _is_ddp_engine(engine):
+            engine.optimizer.gradient_accumulation_steps = gas
         trainer.train_batch_size, trainer.accumulation_steps = micro, gas
+        opt_gas = gas if _is_ddp_engine(engine) else engine.optimizer.gradient_accumulation_steps
         if (engine.train_micro_batch_size_per_gpu(), engine.gradient_accumulation_steps(),
                 engine.train_batch_size(), trainer.super_batch_size,
-                engine.optimizer.gradient_accumulation_steps) != (micro, gas, GLOBAL_BATCH, LOCAL_BATCH, gas):
+                opt_gas) != (micro, gas, GLOBAL_BATCH, LOCAL_BATCH, gas):
             raise RuntimeError('Policy micro/GAS/global batch did not synchronize after public setters')
         self.active = {'policy_step': policy_step, 'joint_due': not self.model_free and policy_step % 5 == 0,
                        'micro': micro, 'gas': gas, 'old_micro': old_micro, 'old_gas': old_gas,

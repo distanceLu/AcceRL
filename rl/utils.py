@@ -668,11 +668,12 @@ def normalize_proprio(norm_stats, proprio: Any) -> np.ndarray:
 class _PreparedBatch(dict):
     """Dict subclass carrying CPU-verified static-layout metadata without adding dict keys."""
 
-    __slots__ = ("unpadded_action_layout",)
+    __slots__ = ("unpadded_action_layout", "action_token_indices")
 
-    def __init__(self, *args, unpadded_action_layout: bool = False, **kwargs):
+    def __init__(self, *args, unpadded_action_layout: bool = False, action_token_indices: torch.Tensor = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.unpadded_action_layout = bool(unpadded_action_layout)
+        self.action_token_indices = action_token_indices
 
 
 def _is_unpadded_action_layout_cpu(inputs_list: List[Dict[str, Any]], max_len: int) -> bool:
@@ -704,7 +705,39 @@ def _is_unpadded_action_layout_cpu(inputs_list: List[Dict[str, Any]], max_len: i
     return True
 
 
-def batch_process_obs(pad_id, inputs_list: List[Dict[str, Any]], device, max_len=None) -> Dict[str, torch.Tensor]:
+def _compute_action_token_indices_cpu(inputs_list: List[Dict[str, Any]]) -> Any:
+    """Compute per-sample action token positions in labels[:, 1:] on CPU.
+
+    Avoids GPU boolean-mask indexing (aten.nonzero D2H stream sync) when a
+    multi-task microbatch contains mixed prompt lengths.
+    """
+    action_count = ACTION_DIM * NUM_ACTIONS_CHUNK
+    rows = []
+    for it in inputs_list:
+        labels = it.get("labels")
+        if labels is None or labels.device.type != "cpu" or labels.ndim != 2 or labels.size(0) != 1:
+            return None
+        cur_len = labels.size(1)
+        if cur_len < action_count + 2:
+            return None
+        if bool(
+            (labels[:, : -action_count - 1] == IGNORE_INDEX).all()
+            & (labels[:, -action_count - 1 : -1] > ACTION_TOKEN_BEGIN_IDX).all()
+            & (labels[:, -1] == STOP_INDEX).all()
+        ):
+            start = cur_len - action_count - 2
+            rows.append(torch.arange(start, start + action_count, dtype=torch.long))
+            continue
+        gt = labels[:, 1:]
+        mask = get_current_action_mask(gt) | get_next_actions_mask(gt)
+        idx = torch.nonzero(mask[0], as_tuple=False).reshape(-1)
+        if idx.numel() != action_count:
+            return None
+        rows.append(idx.to(dtype=torch.long))
+    return torch.stack(rows, dim=0) if rows else None
+
+
+def batch_process_obs(pad_id, inputs_list: List[Dict[str, Any]], device, max_len=None, *, pinned_allocator=None) -> Dict[str, torch.Tensor]:
     """
     Right-pad variable-length sequences across a list of samples and stack into a batch on self.vla.device.
     Expects each item to contain: input_ids, attention_mask, labels, pixel_values, proprio, etc.
@@ -718,6 +751,7 @@ def batch_process_obs(pad_id, inputs_list: List[Dict[str, Any]], device, max_len
         max_len = max_len_t
 
     unpadded_layout = _is_unpadded_action_layout_cpu(inputs_list, max_len)
+    action_token_indices = None if unpadded_layout else _compute_action_token_indices_cpu(inputs_list)
 
     # 对每条样本进行右侧 padding
     for it in inputs_list:
@@ -739,16 +773,38 @@ def batch_process_obs(pad_id, inputs_list: List[Dict[str, Any]], device, max_len
             it["labels"] = torch.cat([it["labels"], pad_labels], dim=1)
 
     # 聚合成 batch，并移动到目标设备
-    inputs: Dict[str, torch.Tensor] = _PreparedBatch(unpadded_action_layout=unpadded_layout)
+    target_is_cpu = torch.device(device).type == "cpu"
+    if action_token_indices is None:
+        moved_action_indices = None
+    elif target_is_cpu and pinned_allocator is not None:
+        moved_action_indices = pinned_allocator(
+            "__accerl_action_token_indices__",
+            tuple(action_token_indices.shape),
+            action_token_indices.dtype,
+        )
+        moved_action_indices.copy_(action_token_indices)
+    else:
+        moved_action_indices = action_token_indices if target_is_cpu else action_token_indices.to(device)
+    inputs: Dict[str, torch.Tensor] = _PreparedBatch(
+        unpadded_action_layout=unpadded_layout,
+        action_token_indices=moved_action_indices,
+    )
     keys = inputs_list[0].keys()
     for k in keys:
         tensors = [it[k] for it in inputs_list]
-        inputs[k] = torch.cat(tensors, dim=0).to(device)
+        if pinned_allocator is not None and target_is_cpu:
+            shape = (sum(t.shape[0] for t in tensors), *tensors[0].shape[1:])
+            out = pinned_allocator(k, shape, tensors[0].dtype)
+            torch.cat(tensors, dim=0, out=out)
+            inputs[k] = out
+        else:
+            stacked = torch.cat(tensors, dim=0)
+            inputs[k] = stacked if target_is_cpu else stacked.to(device)
     # inputs["proprio"] = inputs["proprio"].to(torch.float32)
     return inputs
 
 
-def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None, *, device=None) -> Dict[str, torch.Tensor]:
+def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None, *, device=None, pinned_allocator=None) -> Dict[str, torch.Tensor]:
     """
     对多条样本执行：
         - 归一化 proprio 到 [-1, 1]
@@ -774,7 +830,13 @@ def prepare_inputs_batch(model, inputs_list: List[Dict[str, Any]], max_len=None,
 
     # Batchify
     pad_id = int(model.vla.pad_token_id)
-    return batch_process_obs(pad_id, inputs_list, model.device if device is None else device, max_len)
+    return batch_process_obs(
+        pad_id,
+        inputs_list,
+        model.device if device is None else device,
+        max_len,
+        pinned_allocator=pinned_allocator,
+    )
 
 
 def compute_num_patches(vla, cfg) -> int:

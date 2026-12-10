@@ -288,8 +288,11 @@ class _Span:
             self.writer.actor, self.writer.actor_id, self.workload, self.batch))
         counts = self.writer._span_counts
         counts[self.workload] = counts.get(self.workload, 0) + 1
-        self.representative = counts[self.workload] == 1 or (
-            self.writer.trace_every > 0 and counts[self.workload] % self.writer.trace_every == 0)
+        fast_jit_train = (self.workload == "policy_train"
+                          and os.environ.get("ACCERL_FAST_JIT_BOUNDARIES") == "1")
+        self.representative = (counts[self.workload] == 1 if fast_jit_train else (
+            counts[self.workload] == 1 or (
+                self.writer.trace_every > 0 and counts[self.workload] % self.writer.trace_every == 0)))
         if self.cuda:
             import torch
             if torch.cuda.is_available():

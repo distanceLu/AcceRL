@@ -31,6 +31,7 @@ def validate_recipe(record):
     if (record.get("benchmark","libero_spatial") != "libero_spatial" or
             record.get("policy_train_start_step", 0) != 0 or record.get("max_policy_updates") is not None or
             record.get("jit_train_micro") is not None or record.get("distributed_deferred_forward_vote", False) or
+            record.get("policy_backend", "zero2") != "zero2" or record.get("flat_ipc_weights", False) or
             any(record.get(k) is not None for k in ("policy_lr", "value_lr", "kl_coef", "policy_warmup_steps", "value_warmup_steps", "policy_lr_decay_steps", "policy_lr_min_ratio")) or
             any(record.get(k) != v for k,v in RECIPE.items())):
         raise ValueError("Startup probe requires the fixed four-card Spatial throughput recipe from pos=162")

@@ -369,14 +369,21 @@ class ActorCritic(nn.Module):
                 selected = slice(-self.real_action_count - 2, -2)
                 action_hidden = last_hidden[:, selected].contiguous()
             else:
-                ground_truth_token_ids = inputs_batch["labels"][:, 1:].to(self.device)
-                action_mask = get_current_action_mask(ground_truth_token_ids) | get_next_actions_mask(
-                    ground_truth_token_ids
-                )
                 num_patches = self._compute_num_patches()
                 text_hidden = last_hidden[:, num_patches:-1]
-                bsz, _, dim = text_hidden.shape
-                action_hidden = text_hidden[action_mask].reshape(bsz, self.real_action_count, dim).contiguous()
+                action_indices = getattr(inputs_batch, "action_token_indices", None)
+                if action_indices is not None:
+                    if action_indices.device != text_hidden.device:
+                        action_indices = action_indices.to(device=text_hidden.device, non_blocking=True)
+                    gather_idx = action_indices.unsqueeze(-1).expand(-1, -1, text_hidden.shape[-1])
+                    action_hidden = torch.gather(text_hidden, 1, gather_idx).contiguous()
+                else:
+                    ground_truth_token_ids = inputs_batch["labels"][:, 1:].to(self.device)
+                    action_mask = get_current_action_mask(ground_truth_token_ids) | get_next_actions_mask(
+                        ground_truth_token_ids
+                    )
+                    bsz, _, dim = text_hidden.shape
+                    action_hidden = text_hidden[action_mask].reshape(bsz, self.real_action_count, dim).contiguous()
             action_logits = lm.lm_head(action_hidden).float()
 
         actions_hidden_states = action_hidden.to(self.model_dtype)
@@ -450,8 +457,8 @@ class ActorCritic(nn.Module):
         
         return dist, action_token_ids, normalized_actions
 
-    def prepare_inputs_batch(self, inp, max_len=None, *, device=None):
-        return prepare_inputs_batch(self, inp, max_len, device=device)
+    def prepare_inputs_batch(self, inp, max_len=None, *, device=None, pinned_allocator=None):
+        return prepare_inputs_batch(self, inp, max_len, device=device, pinned_allocator=pinned_allocator)
 
     def get_norm_stats(self):
         return self.vla.norm_stats[self.cfg.unnorm_key]["proprio"]

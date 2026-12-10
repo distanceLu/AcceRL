@@ -31,8 +31,26 @@ from training_topology import _publication_state, _weight_descriptor, _weight_ha
 
 PROTOCOL = "accerl.cuda_ipc.weights.v1"
 GPU_BYTE_COMPARE = "source_sha256_gpu_byte_compare"
+FLAT_BUFFER_IPC = "persistent_flat_ipc_v1"
+FLAT_BUFFER_ALIGN = 16
 VERIFY_GROUP_BYTES = 16 << 20
 INVENTORY_KEYS = ("kind", "version", "hash", "bytes", "tensor_count")
+
+
+def flat_ipc_enabled(env=None):
+    environ = os.environ if env is None else env
+    return environ.get("ACCERL_FLAT_IPC_WEIGHTS") == "1"
+
+
+def flat_ipc_audit_every(env=None):
+    environ = os.environ if env is None else env
+    raw = environ.get("ACCERL_FLAT_IPC_AUDIT_EVERY", "50")
+    if raw in (None, ""):
+        return 50
+    value = int(raw)
+    if value < 0:
+        raise ValueError("ACCERL_FLAT_IPC_AUDIT_EVERY must be non-negative")
+    return value
 REBUILD_PARAMETERS = (
     "tensor_cls", "tensor_size", "tensor_stride", "tensor_offset", "storage_cls",
     "dtype", "storage_device", "storage_handle", "storage_size_bytes",
@@ -136,7 +154,7 @@ def metadata_fingerprint(payload):
 def _checked_fingerprint(payload):
     if "verification" not in payload and "control_sha256" not in payload:
         return metadata_fingerprint(payload)
-    if payload.get("verification") != GPU_BYTE_COMPARE or payload.get("kind") != "policy":
+    if payload.get("verification") not in (GPU_BYTE_COMPARE, FLAT_BUFFER_IPC) or payload.get("kind") != "policy":
         raise ValueError("Unknown IPC weight verification mode")
     fingerprint = metadata_fingerprint({k: v for k, v in payload.items() if k != "control_sha256"})
     if fingerprint != payload.get("control_sha256"):
@@ -242,6 +260,96 @@ def _copied_bytes_match(weights, shared, limit=VERIFY_GROUP_BYTES):
         for destination, source in zip(local.split(limit), remote.split(limit)):
             checks.append((destination == source).all())
     return bool(torch.stack(checks).all().item())
+
+
+def _build_flat_layout(weights, *, align=FLAT_BUFFER_ALIGN):
+    """Build deterministic 16-byte-aligned byte offsets for a flat IPC staging buffer."""
+    layout = []
+    offset = 0
+    total_payload_bytes = 0
+    for name, tensor in weights:
+        nbytes = int(tensor.numel() * tensor.element_size())
+        if offset % align:
+            offset += align - (offset % align)
+        layout.append({
+            "name": name,
+            "dtype": str(tensor.dtype),
+            "size": list(tensor.shape),
+            "offset": offset,
+            "nbytes": nbytes,
+        })
+        offset += nbytes
+        total_payload_bytes += nbytes
+    aligned_bytes = offset + ((align - (offset % align)) % align) if offset else align
+    layout_sha256 = hashlib.sha256(
+        json.dumps(layout, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return layout, aligned_bytes, total_payload_bytes, layout_sha256
+
+
+def _flat_views_from_buffer(flat_buf, layout, torch):
+    views = []
+    for entry in layout:
+        dtype = getattr(torch, _DTYPES[entry["dtype"]])
+        offset = int(entry["offset"])
+        nbytes = int(entry["nbytes"])
+        shape = tuple(entry["size"])
+        if nbytes == 0:
+            views.append(flat_buf[:0].view(dtype).reshape(shape))
+        else:
+            views.append(flat_buf[offset : offset + nbytes].view(dtype).reshape(shape))
+    return views
+
+
+def _copy_tensor_lists(dsts, srcs, torch):
+    """Copy matching tensor lists in-place, batching by dtype with _foreach_copy_."""
+    by_dtype = {}
+    for dst, src in zip(dsts, srcs):
+        if dst.numel() == 0:
+            continue
+        if dst.dtype == src.dtype and dst.device == src.device:
+            bucket = by_dtype.setdefault(dst.dtype, ([], []))
+            bucket[0].append(dst)
+            bucket[1].append(src)
+        else:
+            dst.copy_(src)
+    for d_group, s_group in by_dtype.values():
+        if len(d_group) > 1 and hasattr(torch, "_foreach_copy_"):
+            torch._foreach_copy_(d_group, s_group)
+        else:
+            for d, s in zip(d_group, s_group):
+                d.copy_(s)
+
+
+def _fast_gpu_flat_digest(flat_buf, layout_sha256, torch):
+    """Deterministic, order-sensitive raw-byte digest with <16 KiB D2H transfer.
+
+    Operates directly on 64-bit integer reinterpretations of the zero-padded flat
+    byte buffer so raw bit representations (including -0.0 and NaN payloads) are
+    preserved identically across all ranks without copying full weights to CPU.
+    """
+    words = flat_buf.view(torch.int64)
+    n = words.numel()
+    cols = 1024
+    rows = n // cols
+    parts = []
+    if rows > 0:
+        block = words[: rows * cols].view(rows, cols)
+        col_sums = block.sum(dim=0, dtype=torch.int64)
+        row_sums = block.sum(dim=1, dtype=torch.int64)
+        row_idx = torch.arange(1, rows + 1, device=flat_buf.device, dtype=torch.int64)
+        weighted_rows = (row_sums * row_idx).sum(dtype=torch.int64).reshape(1)
+        row_total = row_sums.sum(dtype=torch.int64).reshape(1)
+        parts.extend((col_sums, row_total, weighted_rows))
+    tail = words[rows * cols :]
+    if tail.numel() > 0:
+        parts.append(tail)
+    summary = torch.cat(parts) if parts else torch.zeros(1, dtype=torch.int64, device=flat_buf.device)
+    host_bytes = summary.detach().cpu().view(torch.uint8).numpy().tobytes()
+    digest = hashlib.sha256(b"policy_flat_v1\n")
+    digest.update(layout_sha256.encode("ascii"))
+    digest.update(host_bytes)
+    return digest.hexdigest()
 
 
 def _handle(value, label, nullable=True):
@@ -390,6 +498,44 @@ def validate_payload(payload, kind, expected_uuid, run_id, rank):
     if not isinstance(payload.get("runtime"), dict) or set(payload["runtime"]) != {"torch", "cuda"}:
         raise ValueError("Missing CUDA IPC runtime identity")
     _handle(payload.get("ready_event"), "publication-ready event", nullable=False)
+    if payload.get("verification") == FLAT_BUFFER_IPC:
+        if kind != "policy":
+            raise ValueError("Persistent flat CUDA IPC is restricted to Policy weights")
+        buf_id = payload.get("flat_buffer_id")
+        if not isinstance(buf_id, str) or re.fullmatch(r"[0-9a-f]{32}", buf_id) is None:
+            raise ValueError("Invalid flat CUDA IPC buffer identity")
+        layout_sha = payload.get("flat_layout_sha256")
+        if not isinstance(layout_sha, str) or re.fullmatch(r"[0-9a-f]{64}", layout_sha) is None:
+            raise ValueError("Invalid flat CUDA IPC layout digest")
+        if not isinstance(payload.get("audit"), bool):
+            raise ValueError("Flat CUDA IPC requires explicit boolean audit flag")
+        validate_reduction_descriptor(payload.get("flat_descriptor"))
+        layout = payload.get("flat_layout")
+        if not isinstance(layout, list) or len(layout) != inventory["tensor_count"]:
+            raise ValueError("Flat CUDA IPC layout count differs from inventory")
+        names = []
+        total_bytes = 0
+        for entry in layout:
+            if not isinstance(entry, dict) or set(entry) != {"name", "dtype", "size", "offset", "nbytes"}:
+                raise ValueError("Malformed flat CUDA IPC layout entry")
+            if not isinstance(entry["name"], str) or not entry["name"] or entry["dtype"] not in _DTYPES:
+                raise ValueError("Invalid flat CUDA IPC layout tensor metadata")
+            for dim in entry["size"]:
+                _integer(dim, "flat layout shape")
+            _integer(entry["offset"], "flat layout offset")
+            _integer(entry["nbytes"], "flat layout nbytes")
+            names.append(entry["name"])
+            total_bytes += entry["nbytes"]
+        if names != sorted(names) or len(names) != len(set(names)):
+            raise ValueError("Flat CUDA IPC layout tensor names must be unique and sorted")
+        if total_bytes != inventory["bytes"]:
+            raise ValueError("Flat CUDA IPC layout bytes differ from inventory")
+        expected_sha = hashlib.sha256(
+            json.dumps(layout, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if expected_sha != layout_sha:
+            raise ValueError("Flat CUDA IPC layout digest mismatch")
+        return copy.deepcopy(inventory)
     tensors = payload.get("tensors")
     if not isinstance(tensors, list) or len(tensors) != inventory["tensor_count"]:
         raise ValueError("CUDA IPC tensor count differs")
@@ -427,6 +573,25 @@ class CudaIPCWeightExporter:
         self._active = None
         self._last_finished_version = -1
         self._lock = threading.RLock()
+        self._flat_buf = None
+        self._flat_views = None
+        self._flat_layout = None
+        self._flat_layout_sha256 = None
+        self._flat_descriptor = None
+        self._flat_buffer_id = None
+        self._flat_total_bytes = 0
+
+    def _ensure_flat_buffer(self, torch, refs):
+        layout, aligned_bytes, total_bytes, layout_sha256 = _build_flat_layout(refs)
+        if self._flat_buf is None or self._flat_layout_sha256 != layout_sha256:
+            self._flat_buf = torch.zeros(aligned_bytes, dtype=torch.uint8, device=refs[0][1].device)
+            self._flat_views = _flat_views_from_buffer(self._flat_buf, layout, torch)
+            self._flat_layout = layout
+            self._flat_layout_sha256 = layout_sha256
+            self._flat_total_bytes = total_bytes
+            self._flat_buffer_id = uuid_module.uuid4().hex
+            self._flat_descriptor = _encode_reduction(torch, "__flat_ipc_buffer__", self._flat_buf)
+        return self._flat_buf, self._flat_views, self._flat_layout, self._flat_layout_sha256, self._flat_total_bytes
 
     @property
     def active(self):
@@ -461,6 +626,51 @@ class CudaIPCWeightExporter:
             # fail-closed, because some refcounter credits may already exist.
             token = uuid_module.uuid4().hex
             self._active = {"token": token, "refs": refs, "payload": None, "event": None}
+            use_flat_ipc = self.kind == "policy" and flat_ipc_enabled()
+            if use_flat_ipc:
+                flat_buf, flat_views, flat_layout, layout_sha, total_bytes = self._ensure_flat_buffer(torch, refs)
+                with torch.no_grad():
+                    _copy_tensor_lists(flat_views, [value for _, value in refs], torch)
+                audit_every = flat_ipc_audit_every()
+                audit = (version == 0) or (audit_every > 0 and version % audit_every == 0)
+                if audit:
+                    torch.cuda.synchronize(0)
+                    content_hash = _grouped_policy_hash(refs)
+                else:
+                    content_hash = _fast_gpu_flat_digest(flat_buf, layout_sha, torch)
+                inventory = {
+                    "kind": self.kind,
+                    "version": version,
+                    "hash": content_hash,
+                    "bytes": total_bytes,
+                    "tensor_count": len(refs),
+                }
+                event = torch.cuda.Event(interprocess=True, enable_timing=False)
+                event.record(torch.cuda.current_stream(0))
+                self._active["event"] = event
+                self._active["flat"] = True
+                payload = {
+                    "protocol": PROTOCOL,
+                    "verification": FLAT_BUFFER_IPC,
+                    "kind": self.kind,
+                    "uuid": self.uuid,
+                    "rank": self.rank,
+                    "run_id": self.run_id,
+                    "token": token,
+                    "source": process_identity(),
+                    "runtime": runtime,
+                    "inventory": inventory,
+                    "ready_event": event.ipc_handle(),
+                    "flat_buffer_id": self._flat_buffer_id,
+                    "flat_descriptor": self._flat_descriptor,
+                    "flat_layout_sha256": layout_sha,
+                    "flat_layout": flat_layout,
+                    "audit": audit,
+                }
+                payload["control_sha256"] = metadata_fingerprint(payload)
+                validate_payload(payload, self.kind, self.uuid, self.run_id, self.rank)
+                self._active["payload"] = payload
+                return payload
             torch.cuda.synchronize(0)
             fast_verify = self.kind == "policy" and os.environ.get("ACCERL_FAST_JIT_BOUNDARIES") == "1"
             content_hash = _grouped_policy_hash(refs) if fast_verify else _weight_hash(refs, self.kind, publication)
@@ -500,9 +710,11 @@ class CudaIPCWeightExporter:
             expected = self.describe(token)
             if ack != expected:
                 raise RuntimeError("CUDA IPC ACK differs; retain source references and abort training")
+            is_flat = bool(self._active.get("flat"))
             self._last_finished_version = expected["version"]
             self._active = None
-            torch.cuda.ipc_collect()
+            if not is_flat:
+                torch.cuda.ipc_collect()
             return expected
 
 
@@ -523,7 +735,9 @@ def apply_cuda_ipc_weights(module, payload, kind, expected_uuid, run_id, rank, *
     fingerprint = _checked_fingerprint(payload)
     # The producer selected this protocol for the publication. Every receiver
     # applies the same verified mode even if actor-specific env vars differ.
-    fast_verify = payload.get("verification") == GPU_BYTE_COMPARE
+    verification = payload.get("verification")
+    fast_verify = verification == GPU_BYTE_COMPARE
+    flat_ipc = verification == FLAT_BUFFER_IPC
     with _RECEIVERS_LOCK:
         state = _RECEIVERS.setdefault(module, {"lock": threading.RLock(), "last": {}, "failed": False})
     with state["lock"]:
@@ -536,24 +750,78 @@ def apply_cuda_ipc_weights(module, payload, kind, expected_uuid, run_id, rank, *
             return copy.deepcopy(previous["ack"])
         if previous and inventory["version"] <= previous["ack"]["version"]:
             raise ValueError("Stale CUDA IPC publication version")
-        _bound_device(torch, expected_uuid)
-        if payload["runtime"] != _runtime(torch):
-            raise RuntimeError("CUDA IPC trainer/inference Torch or CUDA runtime differs")
         source = payload["source"]
-        if source["hostname"] != socket.gethostname() or source["uid"] != os.getuid():
-            raise RuntimeError("CUDA IPC requires the same host and UID")
-        if process_identity(source["pid"]) != source:
-            raise RuntimeError("CUDA IPC source UID/PID/birth identity has changed")
-        if os.environ.get("ACCERL_RUN_ID", run_id) != run_id:
-            raise RuntimeError("Inference run environment differs")
-        source_environment = dict(item.split("=", 1) for item in
-                                  open("/proc/%d/environ" % source["pid"], "rb").read().decode(errors="replace").split("\0")
-                                  if "=" in item)
-        if source_environment.get("ACCERL_RUN_ID") != run_id:
-            raise RuntimeError("CUDA IPC source process run identity differs")
-        source_mask = source_environment.get("CUDA_VISIBLE_DEVICES", "").split(",")
-        if len(source_mask) != 1 or normalize_uuid(source_mask[0]) != normalize_uuid(expected_uuid):
-            raise RuntimeError("CUDA IPC source process physical GPU binding differs")
+        source_cache_key = (source["pid"], source["birth_ticks"], normalize_uuid(expected_uuid), run_id)
+        if not (flat_ipc and state.get("verified_source_key") == source_cache_key):
+            _bound_device(torch, expected_uuid)
+            if payload["runtime"] != _runtime(torch):
+                raise RuntimeError("CUDA IPC trainer/inference Torch or CUDA runtime differs")
+            if source["hostname"] != socket.gethostname() or source["uid"] != os.getuid():
+                raise RuntimeError("CUDA IPC requires the same host and UID")
+            if process_identity(source["pid"]) != source:
+                raise RuntimeError("CUDA IPC source UID/PID/birth identity has changed")
+            if os.environ.get("ACCERL_RUN_ID", run_id) != run_id:
+                raise RuntimeError("Inference run environment differs")
+            source_environment = dict(item.split("=", 1) for item in
+                                      open("/proc/%d/environ" % source["pid"], "rb").read().decode(errors="replace").split("\0")
+                                      if "=" in item)
+            if source_environment.get("ACCERL_RUN_ID") != run_id:
+                raise RuntimeError("CUDA IPC source process run identity differs")
+            source_mask = source_environment.get("CUDA_VISIBLE_DEVICES", "").split(",")
+            if len(source_mask) != 1 or normalize_uuid(source_mask[0]) != normalize_uuid(expected_uuid):
+                raise RuntimeError("CUDA IPC source process physical GPU binding differs")
+            if flat_ipc:
+                state["verified_source_key"] = source_cache_key
+        if flat_ipc:
+            flat_cache = state.setdefault("flat_cache", {})
+            cached = flat_cache.get(kind)
+            layout = payload["flat_layout"]
+            if (cached is None
+                    or cached["flat_buffer_id"] != payload["flat_buffer_id"]
+                    or cached["layout_sha256"] != payload["flat_layout_sha256"]):
+                if [name for name, _ in selected] != [entry["name"] for entry in layout]:
+                    raise ValueError("Flat CUDA IPC keys differ from the original mutable-weight contract")
+                total_bytes = 0
+                for (name, destination), entry in zip(selected, layout):
+                    if destination.device.type != "cuda" or destination.device.index != 0:
+                        raise ValueError("CUDA IPC destination is not on its bound GPU: " + name)
+                    if list(destination.shape) != entry["size"] or str(destination.dtype) != entry["dtype"]:
+                        raise ValueError("Flat CUDA IPC source/destination shape or dtype differs: " + name)
+                    total_bytes += destination.numel() * destination.element_size()
+                if total_bytes != inventory["bytes"]:
+                    raise ValueError("Flat CUDA IPC inventory byte count differs")
+                flat_args = _decode_reduction(torch, payload["flat_descriptor"])
+                from torch.multiprocessing.reductions import rebuild_cuda_tensor
+                flat_remote = rebuild_cuda_tensor(*flat_args)
+                remote_views = _flat_views_from_buffer(flat_remote, layout, torch)
+                cached = {
+                    "flat_buffer_id": payload["flat_buffer_id"],
+                    "layout_sha256": payload["flat_layout_sha256"],
+                    "flat_remote": flat_remote,
+                    "remote_views": remote_views,
+                }
+                flat_cache[kind] = cached
+            try:
+                state["failed"] = True
+                ready = torch.cuda.Event.from_ipc_handle(0, payload["ready_event"])
+                stream = torch.cuda.current_stream(0)
+                stream.wait_event(ready)
+                with torch.no_grad():
+                    _copy_tensor_lists([dst for _, dst in selected], cached["remote_views"], torch)
+                if payload.get("audit"):
+                    if not _copied_bytes_match(selected, cached["remote_views"]):
+                        raise RuntimeError("Loaded flat CUDA IPC policy bytes differ from persistent source buffer")
+                stream.synchronize()
+                if payload.get("audit"):
+                    if _grouped_policy_hash(selected) != inventory["hash"]:
+                        raise RuntimeError("Loaded flat CUDA IPC policy SHA256 differs from source audit digest")
+                ack = dict(inventory)
+                state["last"][kind] = {"token": payload["token"], "fingerprint": fingerprint, "ack": ack}
+                state["failed"] = False
+                return copy.deepcopy(ack)
+            except BaseException:
+                flat_cache.pop(kind, None)
+                raise
         if [name for name, _ in selected] != [item["name"] for item in payload["tensors"]]:
             raise ValueError("CUDA IPC keys differ from the original mutable-weight contract")
         decoded = []

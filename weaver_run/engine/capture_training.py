@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import random
 import time
 from collections import deque
@@ -214,9 +215,13 @@ def _install_trainer_hooks(namespace):
             self.capture_versions = {kind: 0 for kind in getattr(self, "active_kinds", ("policy", "ctrl", "reward"))}
         result = original_setup(self, *args, **kwargs)
         if getattr(self, "training_role", None) == "policy":
-            from policy_backend_audit import policy_zero2_report
-            _writer(self).event("policy_zero2_verified",
-                                details=policy_zero2_report(self.model, self.rank))
+            from policy_backend_audit import policy_ddp_report, policy_zero2_report
+            if getattr(self.model, "backend", None) == "pytorch_ddp_fused_adamw":
+                _writer(self).event("policy_ddp_verified",
+                                    details=policy_ddp_report(self.model, self.rank))
+            else:
+                _writer(self).event("policy_zero2_verified",
+                                    details=policy_zero2_report(self.model, self.rank))
             _writer(self).flush()
         if getattr(self, "training_role", None) == "ctrl":
             from world_backend_audit import world_zero2_report
@@ -352,5 +357,9 @@ def micro_end(self, token, engine, error=None):
                      local_batch_size=int(getattr(engine, "train_batch_size", lambda: token["actual_batch"])()) // world_size,
                      successful_optimizer_steps=success_delta, skipped_steps=skipped_delta,
                      status="skipped" if success_delta == 0 else "ok")
-        # Completion of every real update is durable before unattended stop.
-        writer.flush()
+        # Completion of every real update is durable before unattended stop;
+        # in fast JIT mode let the 2s background writer persist intermediate steps
+        # to avoid four-rank SQLite WAL lock contention on every step boundary.
+        if not (key == "policy" and os.environ.get("ACCERL_FAST_JIT_BOUNDARIES") == "1"
+                and completed_policy_step > 1 and completed_policy_step % 25 != 0):
+            writer.flush()

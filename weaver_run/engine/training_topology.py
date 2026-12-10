@@ -94,6 +94,9 @@ def ray_init_options(bindings, layout=DUAL_LAYOUT, active_kinds=None, inference_
                if kinds == ("policy",) and os.environ.get("ACCERL_MODEL_FREE_OPT") == "1" and key in os.environ},
             **{key: os.environ[key] for key in ("ACCERL_JIT_TRAIN_MICRO",
                                                  "ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE",
+                                                 "ACCERL_POLICY_BACKEND",
+                                                 "ACCERL_FLAT_IPC_WEIGHTS",
+                                                 "ACCERL_FLAT_IPC_AUDIT_EVERY",
                                                  "ACCERL_POLICY_LR_DECAY_STEPS",
                                                  "ACCERL_POLICY_LR_MIN_RATIO")
                if kinds == ("policy",) and os.environ.get(key)},

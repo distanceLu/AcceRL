@@ -200,10 +200,10 @@ def collect(data, state):
         result['policy_batch_modes_recent_scope'] = 'latest80 events only; final validation separately streams the complete run'
         for kind in ['fsdp_sharding_verified', 'synchronized_epoch_completed', 'evaluation_threshold',
                      'experiment_completed', 'split_wm_cohort_validated', 'reward_features_only_enabled',
-                     'reward_checkpointing_verified', 'world_memory_policy_verified', 'policy_zero2_verified', 'world_zero2_verified',
+                     'reward_checkpointing_verified', 'world_memory_policy_verified', 'policy_zero2_verified', 'policy_ddp_verified', 'world_zero2_verified',
                      'weaver_frozen_verified', 'weaver_online_trainer_verified', 'weaver_online_publication_released']:
             rows = c.execute('select ts_ns,pid,actor_id,details_json from events where run_id=? and workload is null and kind=? order by ts_ns desc limit ?',
-                             (state['run_id'], kind, 8 if kind == 'fsdp_sharding_verified' else 4 if kind in {'reward_features_only_enabled', 'reward_checkpointing_verified', 'world_memory_policy_verified', 'policy_zero2_verified', 'world_zero2_verified', 'weaver_frozen_verified', 'weaver_online_trainer_verified', 'weaver_online_publication_released'} else 1)).fetchall()
+                             (state['run_id'], kind, 8 if kind == 'fsdp_sharding_verified' else 4 if kind in {'reward_features_only_enabled', 'reward_checkpointing_verified', 'world_memory_policy_verified', 'policy_zero2_verified', 'policy_ddp_verified', 'world_zero2_verified', 'weaver_frozen_verified', 'weaver_online_trainer_verified', 'weaver_online_publication_released'} else 1)).fetchall()
             result[kind] = [{'ts_ns': ts, 'pid': pid, 'actor_id': actor_id, 'details': json.loads(j)} for ts, pid, actor_id, j in rows]
         result['world_publication_committed'] = []
         publications = (c.execute('select ts_ns,pid,actor_id,model_version,details_json from events '
@@ -294,8 +294,9 @@ def report(data, state):
         if state.get('trajectory_jit'):
             jit_micro = state.get('jit_train_micro') or 16
             jit_gas = 144 // jit_micro
+            backend_label = 'DDP+FusedAdamW' if state.get('policy_backend') == 'ddp' else 'ZeRO2'
             context = f'预热上下文微批2，稳态合并后缀至每批最多{jit_micro}' if state.get('no_micro_cache_trim') else '上下文微批2'
-            lines[3]=f'Real{real_workers} / Imag0，Policy 四卡 ZeRO2，global 576；同轨迹集中，每卡144，训练微批{jit_micro}×{jit_gas}，{context}，优势使用EMA归一化。'
+            lines[3]=f'Real{real_workers} / Imag0，Policy 四卡 {backend_label}，global 576；同轨迹集中，每卡144，训练微批{jit_micro}×{jit_gas}，{context}，优势使用EMA归一化。'
         target = state.get('model_free_success_target')
         if target:
             lines += ['', f"最近 {target['window_size']} 个有效真实训练回合首次达到 {target['window_successes']} 次成功即停止更新并保存。固定评测用于诊断，实际预算耗尽也会停止。"]
@@ -419,6 +420,10 @@ def formal_environment(state, data, pre):
         env['ACCERL_JIT_TRAIN_MICRO'] = str(state['jit_train_micro'])
     if state.get('distributed_deferred_forward_vote'):
         env['ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE'] = '1'
+    if state.get('policy_backend', 'zero2') != 'zero2':
+        env['ACCERL_POLICY_BACKEND'] = state['policy_backend']
+    if state.get('flat_ipc_weights'):
+        env['ACCERL_FLAT_IPC_WEIGHTS'] = '1'
     if state.get('policy_lr_decay_steps') is not None:
         env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(state['policy_lr_decay_steps'])
     if state.get('policy_lr_min_ratio') is not None:
@@ -466,7 +471,7 @@ def enforce_stop_window(data, state, child, now=None):
         raise SaveGraceExpired('Manual-stop GPU save grace of900seconds expired')
 
 
-def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=None, cost_scheduler_config=None, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark='libero_spatial', real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     if mode != 'manual' or stop_on_target:
         raise RuntimeError('This source only permits a fresh manual-stop formal run')
     if data.resolve() != (safe.MASTER/'formal_v3').resolve():
@@ -491,7 +496,7 @@ def run(data, mode, stop_on_target, world_backend_config=None, pipeline_config=N
     from launch import real_sampling_options, real_sampling_arguments, rollout_options, rollout_arguments
     selected=mode_options(model_free,num_eval_workers)
     rollout = rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
+                              real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_backend=policy_backend, flat_ipc_weights=flat_ipc_weights, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, trajectory_jit=trajectory_jit, real_sampling=real_sampling, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     selected.update(rollout)
     selected['batch_autotune']=batch_autotune_options(model_free,num_eval_workers,batch_autotune)
     selected['trajectory_jit']=trajectory_jit_options(model_free,num_eval_workers,batch_autotune,trajectory_jit)
@@ -759,12 +764,21 @@ def validate_manual_completion(result, state, flag, *, automatic=False):
         or len({x['pid'] for x in sharding})!=4
         or any(x['details'].get('model')!='reward' or x['details']['local_parameter_elements']>=x['details']['global_parameter_elements']/2 for x in sharding)):
         raise RuntimeError('Actual Reward four-rank FSDP sharding not verified')
-    policy_rows = result.get('policy_zero2_verified', [])
-    if (len(policy_rows)!=4 or {x['details']['rank'] for x in policy_rows}!=set(range(4)) or len({x['pid'] for x in policy_rows})!=4
-        or any((x['details']['backend'],x['details']['zero_stage'],x['details']['world_size'],x['details']['micro_batch_size'],
-                x['details']['gradient_accumulation_steps'],x['details']['global_batch_size'])!=('deepspeed_zero2',2,4,8,18,576)
-               or not x['details']['no_dtensor_parameters'] for x in policy_rows)):
-        raise RuntimeError('Actual Policy8/18 four-rank ZeRO2 not verified')
+    if state.get('policy_backend', 'zero2') == 'ddp':
+        policy_rows = result.get('policy_ddp_verified', [])
+        if (len(policy_rows)!=4 or {x['details']['rank'] for x in policy_rows}!=set(range(4)) or len({x['pid'] for x in policy_rows})!=4
+            or any((x['details']['backend'],x['details']['zero_stage'],x['details']['world_size'],x['details']['micro_batch_size'],
+                    x['details']['gradient_accumulation_steps'],x['details']['global_batch_size'])!=('pytorch_ddp_fused_adamw',0,4,8,18,576)
+                   or not x['details']['no_dtensor_parameters'] or not x['details']['no_sync_microsteps']
+                   or x['details']['all_reduces_per_update'] != 1 for x in policy_rows)):
+            raise RuntimeError('Actual Policy8/18 four-rank DDP FusedAdamW not verified')
+    else:
+        policy_rows = result.get('policy_zero2_verified', [])
+        if (len(policy_rows)!=4 or {x['details']['rank'] for x in policy_rows}!=set(range(4)) or len({x['pid'] for x in policy_rows})!=4
+            or any((x['details']['backend'],x['details']['zero_stage'],x['details']['world_size'],x['details']['micro_batch_size'],
+                    x['details']['gradient_accumulation_steps'],x['details']['global_batch_size'])!=('deepspeed_zero2',2,4,8,18,576)
+                   or not x['details']['no_dtensor_parameters'] for x in policy_rows)):
+            raise RuntimeError('Actual Policy8/18 four-rank ZeRO2 not verified')
     online_world = (plan.backend == 'weaver' and plan.world_trainable
         and state.get('world_backend_config',{}).get('backend_options',{}).get('transport') == 'isolated_online_ddp')
     if online_world:
@@ -879,4 +893,4 @@ if __name__ == '__main__':
     elif args.mode == 'sample':
         safe.sample(args.data, args.run_id)
     else:
-        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward, jit_train_micro=args.jit_train_micro, distributed_deferred_forward_vote=args.distributed_deferred_forward_vote, policy_lr_decay_steps=args.policy_lr_decay_steps, policy_lr_min_ratio=args.policy_lr_min_ratio, benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget, pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step, max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights, policy_lr=args.policy_lr, value_lr=args.value_lr, kl_coef=args.kl_coef, policy_warmup_steps=args.policy_warmup_steps, value_warmup_steps=args.value_warmup_steps)
+        run(args.data, args.mode, args.stop_on_target, args.world_backend_config, args.pipeline_config, args.cost_scheduler_config,args.model_free,args.num_eval_workers,fixed_validation_overrides(args),batch_autotune=args.batch_autotune,trajectory_jit=args.trajectory_jit,real_sampling=args.real_sampling,real_workers=args.real_workers,no_micro_cache_trim=args.no_micro_cache_trim,rollout_inventory_gate=args.rollout_inventory_gate,real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward, jit_train_micro=args.jit_train_micro, distributed_deferred_forward_vote=args.distributed_deferred_forward_vote, policy_backend=args.policy_backend, flat_ipc_weights=args.flat_ipc_weights, policy_lr_decay_steps=args.policy_lr_decay_steps, policy_lr_min_ratio=args.policy_lr_min_ratio, benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget, pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step, max_policy_updates=args.max_policy_updates, initial_weights=args.initial_weights, policy_lr=args.policy_lr, value_lr=args.value_lr, kl_coef=args.kl_coef, policy_warmup_steps=args.policy_warmup_steps, value_warmup_steps=args.value_warmup_steps)

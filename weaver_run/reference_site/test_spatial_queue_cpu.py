@@ -192,3 +192,87 @@ class SpatialQueueTest(unittest.TestCase):
                          benchmark='libero_spatial', real_env_step_budget=2_640_000,
                          pretrained_policy='traj1', policy_train_start_step=0),
                     repo / 'weaver_run/engine', root, **mk)
+
+    def test_ddp_backend_flat_ipc_and_full_saturation_control_plane_wiring(self):
+        from spatial_startup_probe import RECIPE, validate_recipe
+        from reference_site.queue_wrapper import training_entry
+        repo = Path(__file__).resolve().parents[2]
+        recipe = dict(RECIPE, spatial_short_run=True, trainer_mps_percent=100, real_workers=12,
+                      jit_train_micro=24, distributed_deferred_forward_vote=True,
+                      policy_backend='ddp', flat_ipc_weights=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'mps.json').write_bytes(b'{}')
+            with (patch.object(cli, 'PARENT', root),
+                  patch.dict(cli.PROFILES, {'restore': {'mps_receipt': cli.digest(b'{}')}}),
+                  patch.object(cli, 'revision', return_value='e' * 40)):
+                record = cli.make_spec('restore', 'sat_ddp24', root, root, checkout=repo, **recipe)
+            self.assertEqual(record['policy_backend'], 'ddp')
+            self.assertTrue(record['flat_ipc_weights'])
+            self.assertEqual(record['trainer_mps_percent'], 100)
+            self.assertEqual(record['real_workers'], 12)
+            argv = record['job']['argv']
+            self.assertEqual(argv[argv.index('--policy-backend') + 1], 'ddp')
+            self.assertIn('--flat-ipc-weights', argv)
+            brief = cli.summary(record, None)
+            self.assertEqual(brief['policy_backend'], 'ddp')
+            self.assertTrue(brief['flat_ipc_weights'])
+            with self.assertRaises(ValueError):
+                validate_recipe(record)
+
+            parsed_args = types.SimpleNamespace(
+                source=repo / 'weaver_run/engine', root=root, git_commit='e' * 40,
+                model_free=True, num_eval_workers=0, batch_autotune=True, trajectory_jit=True,
+                real_sampling='uniform_blocks', real_workers=12, no_micro_cache_trim=True,
+                rollout_inventory_gate=True, compile_action_inference=True, real_episodes_per_minute=0.0,
+                trainer_mps_percent=100, trainer_compile='on', all_spatial_tasks=True,
+                fp8_base_linear=True, fp8_bf16_forward=True, benchmark='libero_spatial',
+                real_env_step_budget=11_000_000, pretrained_policy='traj1', policy_train_start_step=0,
+                fixed_validation_interval_env_steps=0, fixed_validation_patience=3,
+                fixed_validation_min_env_steps=300000, fixed_validation_min_delta_successes=1,
+                jit_train_micro=24, distributed_deferred_forward_vote=True,
+                policy_backend='ddp', flat_ipc_weights=True,
+            )
+            mk = training_entry.mode_kwargs(parsed_args)
+            self.assertEqual(mk['policy_backend'], 'ddp')
+            self.assertTrue(mk['flat_ipc_weights'])
+            runner_cmd = training_entry.runner_command(parsed_args)
+            self.assertEqual(runner_cmd[runner_cmd.index('--policy-backend') + 1], 'ddp')
+            self.assertIn('--flat-ipc-weights', runner_cmd)
+            env = training_entry.launch_environment(root, repo / 'weaver_run/engine', {}, **mk)
+            self.assertEqual(env['ACCERL_POLICY_BACKEND'], 'ddp')
+            self.assertEqual(env['ACCERL_FLAT_IPC_WEIGHTS'], '1')
+
+            pre = {'cards': [{'uuid': f'GPU-{i}'} for i in range(4)], 'mps_pipe': '/tmp/p', 'mps_log': '/tmp/l'}
+            import os
+            import sys
+            fake_safe = types.ModuleType('gpu47_safety')
+            fake_safe.cpu_helper_environment = lambda: {}
+            fake_safe.MASTER = root
+            with patch.dict(os.environ, {'ACCERL_EXPERIMENT_ROOT': str(root)}), \
+                 patch.dict(sys.modules, {'gpu47_safety': fake_safe}):
+                import importlib
+                runner = importlib.import_module('runner')
+                with patch.object(runner.safe, 'cpu_helper_environment', return_value={}):
+                    f_env = runner.formal_environment(
+                        dict(run_id='weaverintegrated_test', started_ns=1, model_free=True,
+                             policy_backend='ddp', flat_ipc_weights=True, jit_train_micro=24,
+                             distributed_deferred_forward_vote=True, no_micro_cache_trim=True),
+                        root / 'formal_v3', pre,
+                    )
+            self.assertEqual(f_env['ACCERL_POLICY_BACKEND'], 'ddp')
+            self.assertEqual(f_env['ACCERL_FLAT_IPC_WEIGHTS'], '1')
+
+            # check_state rejects mismatched policy_backend or flat_ipc_weights.
+            with self.assertRaises(ValueError):
+                training_entry.check_state(
+                    dict(jit_train_micro=24, distributed_deferred_forward_vote=True,
+                         policy_backend='zero2', flat_ipc_weights=True,
+                         model_free=True, num_eval_workers=0, batch_autotune=True, trajectory_jit=True,
+                         real_sampling='uniform_blocks', real_workers=12, no_micro_cache_trim=True,
+                         rollout_inventory_gate=True, compile_action_inference=True,
+                         real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='on',
+                         all_spatial_tasks=True, fp8_base_linear=True, fp8_bf16_forward=True,
+                         benchmark='libero_spatial', real_env_step_budget=11_000_000,
+                         pretrained_policy='traj1', policy_train_start_step=0),
+                    repo / 'weaver_run/engine', root, **mk)

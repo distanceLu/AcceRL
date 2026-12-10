@@ -3190,11 +3190,26 @@ class TrainerActor(TrainerActorCom):
                 self.optimizer = self.model.optimizer
                 self.telemetry.event("fsdp_sharding_verified", details=self.model.shard_report())
                 self.telemetry.flush()
+            elif os.environ.get("ACCERL_POLICY_BACKEND") == "ddp":
+                if self.training_role != "policy":
+                    raise ValueError("DDP Policy requires a separate Policy owner")
+                from ddp_engine import PolicyDDPEngine
+                self.model = PolicyDDPEngine(
+                    model,
+                    micro_batch=self.train_batch_size,
+                    accumulation_steps=self.accumulation_steps,
+                    policy_lr=self.policy_lr,
+                    value_lr=self.value_lr,
+                    bf16=self.use_bf16,
+                    gradient_clipping=1.0,
+                )
+                self.optimizer = self.model.optimizer
+                print(f"TrainerActor Rank {self.rank}: Actor PyTorch DDP + FusedAdamW engine (bf16) 初始化完成。")
             else:
                 self.model, self.optimizer, _, _ = deepspeed.initialize(
                     model=model, config=actor_ds_config, model_parameters=optimizer_params
                 )
-            print(f"TrainerActor Rank {self.rank}: Actor DeepSpeed engine (bf16) 初始化完成。")
+                print(f"TrainerActor Rank {self.rank}: Actor DeepSpeed engine (bf16) 初始化完成。")
 
             if self.training_role == "policy":
                 self._fp8_base_receipt = None
@@ -4199,15 +4214,18 @@ class TrainerActor(TrainerActorCom):
         if any(value != [key[0], model_id, boundary] for value in values):
             raise RuntimeError(f"Serial four-rank phase keys disagree: {values}")
 
-    def _serial_memory(self):
-        free, total = torch.cuda.mem_get_info()
+    def _serial_memory(self, *, sample_device=True):
+        if sample_device:
+            free, total = torch.cuda.mem_get_info()
+        else:
+            free = total = None
         return {"allocated_bytes": torch.cuda.memory_allocated(), "reserved_bytes": torch.cuda.memory_reserved(),
                 "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                 "peak_reserved_bytes": torch.cuda.max_memory_reserved(), "free_bytes": free, "total_bytes": total}
 
-    def configure_batch_autotune(self, policy_step, micro):
+    def configure_batch_autotune(self, policy_step, micro, frozen=False):
         from batch_autotune_runtime import configure_training
-        return configure_training(self, policy_step, micro)
+        return configure_training(self, policy_step, micro, frozen=frozen)
 
     def paired_gpu_weight_digest(self):
         from paired_gpu_trainer import weight_digest
@@ -4237,24 +4255,37 @@ class TrainerActor(TrainerActorCom):
     async def _run_serial_epoch(self, policy_step):
         key = self._serial_phase.begin(policy_step)
         try:
-            self._serial_key_barrier(key, 0)
+            fast_policy = (
+                self.training_role == "policy"
+                and getattr(self, "_trajectory_jit", False)
+                and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'
+            )
+            if not fast_policy:
+                self._serial_key_barrier(key, 0)
             if self.training_role == "policy":
                 batch_options = {}
                 if getattr(self, '_batch_autotune_enabled', False):
-                    choice = getattr(self, '_autobatch_next', None)
-                    if choice is None or choice[0] != policy_step:
-                        raise RuntimeError('Missing driver batch choice before the training collective')
-                    token = torch.tensor(choice, dtype=torch.int64, device='cuda')
-                    tokens = [torch.empty_like(token) for _ in range(self.world_size)]
-                    distributed.all_gather(tokens, token)
-                    if any(row != list(choice) for row in torch.stack(tokens).cpu().tolist()):
-                        raise RuntimeError('Four ranks disagree on autotuned Policy micro-batch')
-                    batch_options['micro'] = choice[1]
+                    frozen_micro = getattr(self, '_autobatch_frozen_micro', None)
+                    if frozen_micro is not None and fast_policy:
+                        self._autobatch_next = (policy_step, frozen_micro)
+                        self._autobatch_train_report = None
+                        batch_options['micro'] = frozen_micro
+                    else:
+                        choice = getattr(self, '_autobatch_next', None)
+                        if choice is None or choice[0] != policy_step:
+                            raise RuntimeError('Missing driver batch choice before the training collective')
+                        token = torch.tensor(choice, dtype=torch.int64, device='cuda')
+                        tokens = [torch.empty_like(token) for _ in range(self.world_size)]
+                        distributed.all_gather(tokens, token)
+                        if any(row != list(choice) for row in torch.stack(tokens).cpu().tolist()):
+                            raise RuntimeError('Four ranks disagree on autotuned Policy micro-batch')
+                        batch_options['micro'] = choice[1]
                 self._policy_joint_batch_mode.begin(policy_step, **batch_options)
+            sample_dev_mem = (not fast_policy) or policy_step == 1 or policy_step % 25 == 0
             torch.cuda.reset_peak_memory_stats()
             self.telemetry.event("split_serial_phase_begin", details={
                 "policy_step": policy_step, "model": self.training_role, "rank": self.rank,
-                "phase_key": list(key), "cpu_prefetch_only": True, **self._serial_memory()})
+                "phase_key": list(key), "cpu_prefetch_only": True, **self._serial_memory(sample_device=sample_dev_mem)})
             await self._serial_publish_batch(policy_step)
             # The unchanged epoch bodies own all learning/LR/update accounting.
             # Their local GPU inputs have gone out of scope before handoff.
@@ -4263,20 +4294,21 @@ class TrainerActor(TrainerActorCom):
             if self.training_role == "policy":
                 self._policy_joint_batch_mode.complete(policy_step)
             self.next_ready_batch = self.next_ready_wm_batch = None
-            retain_cache = self.training_role == 'policy' and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'
+            retain_cache = fast_policy
             if not retain_cache:
                 import gc
                 gc.collect()
                 torch.cuda.synchronize()
                 self.telemetry.flush(force_gpu=True)
                 torch.cuda.empty_cache()
-            self._serial_key_barrier(key, 1)
-            # Drain all trainer streams before ACK and before releasing the batch.
-            torch.cuda.synchronize()
-            if retain_cache:
-                self.telemetry.flush(force_gpu=True)
-            else:
+            if not fast_policy:
+                self._serial_key_barrier(key, 1)
+                # Drain all trainer streams before ACK and before releasing the batch.
+                torch.cuda.synchronize()
                 torch.cuda.empty_cache()
+            else:
+                if sample_dev_mem:
+                    self.telemetry.flush(force_gpu=True)
             self._serial_phase.complete(key)
             if self._serial_prefetch is not None:
                 self._serial_prefetch.release_in_use()
@@ -4292,8 +4324,9 @@ class TrainerActor(TrainerActorCom):
                 "cohort": None if self.training_role == "policy" else result["wm_cohort"],
                 "gpu_batch_refs_released": True,
                 "completion": "cuda_sync_cache_retained" if retain_cache else "cuda_sync_and_empty_cache",
-                **self._serial_memory()})
-            self.telemetry.flush()
+                **self._serial_memory(sample_device=sample_dev_mem)})
+            if not retain_cache or sample_dev_mem:
+                self.telemetry.flush()
             return result
         except BaseException as error:
             self._serial_phase.fail(error)

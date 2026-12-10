@@ -6,6 +6,7 @@ Critic inference yields between chunks; no extra Replay sampling or action RNG.
 from collections import deque
 import asyncio
 import math
+import os
 from pathlib import Path
 import time
 
@@ -47,7 +48,7 @@ SUPPORTED_TRAIN_MICROS = (8, 16, 24, 36, 48)
 SUPPORTED_JIT_TRAIN_MICROS = (16, 24, 36, 48)
 
 
-def configure_training(owner, policy_step, micro):
+def configure_training(owner, policy_step, micro, *, frozen=False):
     if (not getattr(owner, '_batch_autotune_enabled', False)
             or owner.training_role != 'policy' or owner.world_config.backend != 'model_free'):
         raise ValueError('Batch autotuning is restricted to opted-in model-free Policy owners')
@@ -57,10 +58,22 @@ def configure_training(owner, policy_step, micro):
         raise ValueError('Batch choice must name the next update and a supported micro')
     owner._autobatch_next = (policy_step,micro)
     owner._autobatch_train_report = None
-    return dict(rank=owner.rank,policy_step=policy_step,micro=micro)
+    if frozen:
+        owner._autobatch_frozen_micro = micro
+    return dict(rank=owner.rank,policy_step=policy_step,micro=micro,frozen=bool(frozen))
+
+
+def _skip_frozen_micro_meter(owner):
+    return (
+        getattr(owner, '_autobatch_frozen_micro', None) is not None
+        and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'
+        and not getattr(owner, '_autobatch_force_mem_sample', False)
+    )
 
 
 def begin_training_micro(owner, torch_module):
+    if _skip_frozen_micro_meter(owner):
+        return
     meter = getattr(owner,'_autobatch_train_meter',None)
     if meter is None:
         meter = owner._autobatch_train_meter = DeviceMemoryMeter(torch_module.cuda)
@@ -68,13 +81,19 @@ def begin_training_micro(owner, torch_module):
 
 
 def end_training_micro(owner):
-    owner._autobatch_train_meter.end_micro()
+    if _skip_frozen_micro_meter(owner):
+        return
+    meter = getattr(owner, '_autobatch_train_meter', None)
+    if meter is not None:
+        meter.end_micro()
 
 
 def finish_training(owner, seconds):
     step,micro = owner._autobatch_next
+    meter = getattr(owner, '_autobatch_train_meter', None)
+    memory = meter.report() if meter is not None else dict(total_bytes=0, peak_used_bytes=0, activation_bytes=0)
     owner._autobatch_train_report = dict(rank=owner.rank,policy_step=step,micro=micro,
-        train_seconds=float(seconds),memory=owner._autobatch_train_meter.report())
+        train_seconds=float(seconds),memory=memory)
     owner._autobatch_train_meter = None
 
 
@@ -226,9 +245,29 @@ class BatchAutotuneRuntime:
         self.ray,self.trainers,self.inference,self.replay = ray,trainers,inference_pool,replay
         self.writer,self.experiment,self.directory = writer,experiment,Path(directory)
         self.started = None
+        self._frozen_persisted = False
+        self._frozen_trainers_synced = False
+
+    def _fast_frozen_enabled(self):
+        return (
+            self.trajectory_jit
+            and self.controller.phase == 'frozen'
+            and self._frozen_persisted
+            and os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'
+        )
 
     def before_update(self, policy_step):
         chosen = self.controller.current
+        if self._fast_frozen_enabled():
+            if not self._frozen_trainers_synced:
+                results = self.ray.get([actor.configure_batch_autotune.remote(policy_step, chosen['train_micro'], True)
+                                       for actor in self.trainers], timeout=30)
+                if (sorted(x['rank'] for x in results) != list(range(4))
+                        or any((x['policy_step'], x['micro']) != (policy_step, chosen['train_micro']) for x in results)):
+                    raise RuntimeError('Four training ranks failed to acknowledge frozen batch choice')
+                self._frozen_trainers_synced = True
+            self.started = time.perf_counter()
+            return
         # Finish all configuration RPCs before any collective-producing epoch.
         results = self.ray.get([actor.configure_batch_autotune.remote(policy_step,chosen['train_micro'])
                                for actor in self.trainers],timeout=30)
@@ -246,6 +285,11 @@ class BatchAutotuneRuntime:
 
     def after_update(self, policy_step):
         seconds = time.perf_counter()-self.started
+        if self._fast_frozen_enabled():
+            self.writer.add_scalar('BatchAutotune/Update_Seconds', seconds, policy_step)
+            self.started = None
+            return dict(policy_step=policy_step, frozen_fast_path=True, update_seconds=float(seconds),
+                        train_micro=self.controller.current['train_micro'])
         training = self.ray.get([x.get_batch_autotune_stats.remote(policy_step) for x in self.trainers],timeout=30)
         inference = self.ray.get([x.get_batch_autotune_stats.remote(policy_step) for x in self.inference],timeout=30)
         sample = aggregate_sample(policy_step,seconds,training,inference)
@@ -261,6 +305,8 @@ class BatchAutotuneRuntime:
         self.experiment.event('batch_autotune_observation',details=receipt)
         from frozen_policy_eval import atomic_json
         atomic_json(self.directory/'batch_autotune.json',dict(receipt,calibration=self.controller.summary()))
+        if self.trajectory_jit and decision.get('frozen'):
+            self._frozen_persisted = True
         values = dict(Train_Micro=chosen['train_micro'],Gradient_Accumulation=144//chosen['train_micro'],
             Refresh_Micro=chosen['refresh_micro'],Update_Seconds=seconds,
             Train_Seconds=sample['train_seconds'],Refresh_Seconds=sample['refresh_seconds'],

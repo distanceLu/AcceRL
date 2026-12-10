@@ -22,7 +22,19 @@ class Bundle:
     selected: tuple
 
 
-def build_plan(observations, micro, version):
+def _segment_prompt_length(segment):
+    observations = segment.get('observations')
+    if not observations:
+        return None
+    for obs in observations:
+        if isinstance(obs, dict):
+            input_ids = obs.get('input_ids')
+            if input_ids is not None and hasattr(input_ids, 'shape') and len(input_ids.shape) >= 1:
+                return int(input_ids.shape[-1])
+    return None
+
+
+def build_plan(observations, micro, version, *, bucket_by_prompt_length=True):
     if type(micro) is not int or micro < 1 or not observations or len(observations) % micro:
         raise ValueError('JIT requires a full equal-size accumulation window')
     segments, selected = {}, {}
@@ -37,8 +49,17 @@ def build_plan(observations, micro, version):
         if key in selected:
             raise ValueError('Duplicate selected chunk')
         selected[key] = pos
+    segment_items = list(segments.items())
+    if bucket_by_prompt_length and len(segment_items) > 1:
+        lengths = [_segment_prompt_length(seg) for _, seg in segment_items]
+        if all(length is not None for length in lengths) and len(set(lengths)) > 1:
+            # Stable sort by prompt token length groups multi-task episodes into
+            # uniform-length microbatches, preserving unpadded FlashAttention and
+            # minimizing torch.compile graph fragmentation without altering cohort
+            # membership, ReverseGAE order, or accumulated gradients.
+            segment_items = [item for _, item in sorted(zip(lengths, segment_items), key=lambda pair: pair[0])]
     nodes = []
-    for sid, segment in segments.items():
+    for sid, segment in segment_items:
         first = min(index for name, index in selected if name == sid)
         count = segment['count']
         if (type(count) is not int or count < 1 or len(segment['observations']) != count+1 or len(segment['rewards']) != count

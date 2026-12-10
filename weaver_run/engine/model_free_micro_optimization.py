@@ -40,51 +40,137 @@ def install_mlp_recompute(layers):
 
 
 class SelectedMicroH2D:
-    """Bounded two-slot pinned staging, used by one rank for one optimizer update."""
+    """Persistent two-slot grow-only pinned staging, reused across optimizer updates."""
+
+    _ACTION_INDICES_SLOT_KEY = "__accerl_action_token_indices__"
 
     def __init__(self, device):
         self.device = torch.device(device)
         self.stream = torch.cuda.Stream(device=self.device)
         self.host = [{}, {}]
         self.events = [None, None]
+        self._slot_ready = [False, False]
         self.pending = None
-        self.receipt = dict(selected_batches=0, lookahead_batches=0, transferred_bytes=0,
-                            pinned_bytes_peak=0, pin_slot_waits=0)
+        self._windows = 0
+        self.receipt = self._new_receipt(reused=False)
+
+    def _live_pinned_bytes(self):
+        return sum(t.numel() * t.element_size() for b in self.host for t in b.values())
+
+    def _new_receipt(self, *, reused):
+        return dict(
+            selected_batches=0,
+            lookahead_batches=0,
+            transferred_bytes=0,
+            pinned_bytes_peak=self._live_pinned_bytes(),
+            pin_slot_waits=0,
+            pinned_allocations=0,
+            direct_pinned_hits=0,
+            reused_across_windows=bool(reused),
+        )
+
+    def begin_window(self):
+        """Reset per-update counters while retaining CUDA stream and pinned buffers."""
+        if self.pending is not None:
+            self.pending = None
+        for event in self.events:
+            if event is not None and not event.query():
+                event.synchronize()
+        self._slot_ready = [False, False]
+        reused = self._windows > 0
+        self._windows += 1
+        self.receipt = self._new_receipt(reused=reused)
+
+    def _ensure_slot_ready(self, slot):
+        if self._slot_ready[slot]:
+            return
+        event = self.events[slot]
+        if event is not None and not event.query():
+            event.synchronize()
+            self.receipt["pin_slot_waits"] += 1
+        self._slot_ready[slot] = True
+
+    def _borrow_pinned(self, slot, key, shape, dtype):
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        buffers = self.host[slot]
+        backing = buffers.get(key)
+        if backing is None or backing.dtype != dtype or backing.numel() < numel:
+            backing = torch.empty((max(1, numel),), dtype=dtype, device="cpu", pin_memory=True)
+            buffers[key] = backing
+            self.receipt["pinned_allocations"] += 1
+        if numel == 0:
+            return backing[:0].view(shape)
+        return backing[:numel].view(shape)
+
+    def allocator(self, number):
+        """Return a direct-to-pinned tensor allocator for microbatch ``number``."""
+        if self.pending is not None:
+            raise RuntimeError("Previous selected microbatch has not been consumed")
+        slot = number % 2
+        self._ensure_slot_ready(slot)
+
+        def _alloc(key, shape, dtype):
+            return self._borrow_pinned(slot, key, shape, dtype)
+
+        return _alloc
 
     def stage(self, number, batch, *, lookahead):
         if self.pending is not None:
             raise RuntimeError("Previous selected microbatch has not been consumed")
         slot = number % 2
         # An event on the copy stream covers every DMA read of these CPU buffers.
-        event = self.events[slot]
-        if event is not None and not event.query():
-            event.synchronize()
-            self.receipt["pin_slot_waits"] += 1
+        self._ensure_slot_ready(slot)
         buffers = self.host[slot]
-        for key in list(buffers):
-            if key not in batch:
-                del buffers[key]
         used = 0
         with torch.cuda.stream(self.stream):
             for key, source in batch.items():
                 if source.device.type != "cpu" or source.requires_grad:
                     raise ValueError("Selected replay inputs must be immutable CPU data")
-                pinned = buffers.get(key)
-                if pinned is None or pinned.shape != source.shape or pinned.dtype != source.dtype:
-                    pinned = torch.empty_like(source, device="cpu", pin_memory=True)
-                    buffers[key] = pinned
-                pinned.copy_(source)
+                backing = buffers.get(key)
+                if (
+                    backing is not None
+                    and backing.dtype == source.dtype
+                    and backing.numel() >= source.numel()
+                    and source.is_contiguous()
+                    and source.data_ptr() == backing.data_ptr()
+                ):
+                    pinned = source
+                    self.receipt["direct_pinned_hits"] += 1
+                else:
+                    pinned = self._borrow_pinned(slot, key, source.shape, source.dtype)
+                    pinned.copy_(source)
                 # Keep the collation dict subclass and its static-layout metadata.
                 batch[key] = pinned.to(self.device, non_blocking=True)
                 used += pinned.numel() * pinned.element_size()
+            action_idx = getattr(batch, "action_token_indices", None)
+            if action_idx is not None and action_idx.device.type == "cpu":
+                backing = buffers.get(self._ACTION_INDICES_SLOT_KEY)
+                if (
+                    backing is not None
+                    and backing.dtype == action_idx.dtype
+                    and backing.numel() >= action_idx.numel()
+                    and action_idx.is_contiguous()
+                    and action_idx.data_ptr() == backing.data_ptr()
+                ):
+                    pinned_idx = action_idx
+                    self.receipt["direct_pinned_hits"] += 1
+                else:
+                    pinned_idx = self._borrow_pinned(
+                        slot, self._ACTION_INDICES_SLOT_KEY, action_idx.shape, action_idx.dtype
+                    )
+                    pinned_idx.copy_(action_idx)
+                batch.action_token_indices = pinned_idx.to(self.device, non_blocking=True)
+                used += pinned_idx.numel() * pinned_idx.element_size()
             event = self.stream.record_event()
         self.events[slot] = event
+        self._slot_ready[slot] = False
         self.pending = (number, batch, event)
         self.receipt["selected_batches"] += 1
         self.receipt["lookahead_batches"] += int(lookahead)
         self.receipt["transferred_bytes"] += used
-        live = sum(t.numel() * t.element_size() for b in self.host for t in b.values())
-        self.receipt["pinned_bytes_peak"] = max(self.receipt["pinned_bytes_peak"], live)
+        self.receipt["pinned_bytes_peak"] = max(self.receipt["pinned_bytes_peak"], self._live_pinned_bytes())
 
     def take(self, number):
         if self.pending is None or self.pending[0] != number:
@@ -97,4 +183,7 @@ class SelectedMicroH2D:
         # may be a later backward on the compute stream.
         for tensor in batch.values():
             tensor.record_stream(consumer)
+        action_idx = getattr(batch, "action_token_indices", None)
+        if action_idx is not None and action_idx.device.type == "cuda":
+            action_idx.record_stream(consumer)
         return batch
