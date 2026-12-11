@@ -1093,9 +1093,13 @@ class ReplayBufferActor:
                                    for source in ('real','imagined')},
                     rewards_refreshed=False, critic_refreshed=bool(refreshed is not None))
                 if self.trajectory_jit:
+                    admission_inventory = dict(
+                        self.fresh_store.model_free_inventory(len(sample_ids)),
+                        batch_size=len(sample_ids),
+                    )
                     metadata.update(jit_pending=True, real_sampling=placement['real_sampling']['actual'],
                                     **dependency_counts(self.fresh_store, sample_ids),
-                                    admission_inventory=self.fresh_store.model_free_inventory(len(sample_ids)))
+                                    admission_inventory=admission_inventory)
                     self.telemetry.event('trajectory_jit_placement', actual_batch=len(sample_ids),
                         details=dict(**placement, reservation_id=ledger['reservation_id'],
                                      policy_version=self.fresh_store.versions[0]))

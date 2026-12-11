@@ -168,6 +168,72 @@ class TrainerYieldPlanTests(unittest.TestCase):
         self.assertEqual(cnt, 5)
         self.assertAlmostEqual(per, 0.25 * 0.35, places=6)
 
+    def test_missing_batch_size_falls_back_to_default_batch_size(self):
+        # Regression for pos=209: FreshPolicyReplay.model_free_inventory() omits 'batch_size'.
+        raw_inv = {
+            "eligible_now": 452,
+            "eligible_next": 452,
+            "eligible_second": 452,
+            "next_two_batch_slots": 844,
+            "two_version_slots": 844,
+            "policy_version": 30,
+            "next_batch_ready": False,
+            "next_two_batches_ready": False,
+            "next_two_versions_ready": False,
+        }
+        trig, cnt, per = jit_rt.compute_trainer_yield_plan(
+            raw_inv, enabled=True, num_micros=6, default_batch_size=576,
+            max_per_micro_s=0.25, max_per_update_s=1.25,
+        )
+        self.assertTrue(trig)
+        self.assertEqual(cnt, 5)
+        self.assertAlmostEqual(per, 0.25 * 0.35, places=6)
+
+        # Also verify the real SegmentReplay.model_free_inventory() dict (which omits batch_size)
+        # triggers Band-3 via default_batch_size fallback both directly and inside run_jit_policy_update.
+        from fresh_policy_replay import SegmentReplay
+        replay = SegmentReplay(1000, SimpleNamespace(
+            real_only=True, replay_age_limits=True, max_policy_age=5, max_sample_uses=4,
+        ))
+        inv = replay.model_free_inventory(576)
+        self.assertNotIn("batch_size", inv)
+        trig_empty, cnt_empty, per_empty = jit_rt.compute_trainer_yield_plan(
+            inv, enabled=True, num_micros=6, default_batch_size=576,
+        )
+        self.assertTrue(trig_empty)
+        self.assertEqual(cnt_empty, 5)
+        self.assertAlmostEqual(per_empty, 0.25, places=6)
+
+        ids, batch, denoms = _make_cohort(144, version=5)
+        obs, actions, _, old_logits, _ = batch
+        owner, eng = _make_ddp_owner(
+            ids, micro=24, super_batch_size=144, version=5,
+            admission_inventory=raw_inv,
+        )
+        eng.backend = "deepspeed_zero2"
+        eng.communicates_during_backward = True
+        sleep_calls = []
+        env = {
+            "ACCERL_FAST_JIT_BOUNDARIES": "1",
+            "ACCERL_JIT_TRAIN_MICRO": "24",
+            "ACCERL_TRAINER_YIELD_GATE": "1",
+            "ACCERL_MF_H2D_PREFETCH": "0",
+        }
+        # In single-rank test, default_batch_size=len(obs)=144; with next_two_versions_ready=False,
+        # Band-3 floor (0.35 * 0.25) still triggers cleanly even without 'batch_size' in raw_inv.
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(jit_rt.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+            jit_rt.run_jit_policy_update(
+                owner, obs, actions, old_logits,
+                original_denominators=denoms,
+                micro_begin=lambda *a, **k: {}, micro_end=lambda *a, **k: None, trim=lambda *a: None,
+            )
+        self.assertEqual(len(sleep_calls), 5)
+        win = [ev[1]["details"] for ev in owner._events if ev[0] == "jit_gae_optimizer_window"][-1]
+        self.assertEqual(win["admission_batch_size"], 144)
+        self.assertTrue(win["trainer_yield_triggered"])
+        self.assertEqual(win["trainer_yield_micro_count"], 5)
+
 
 class DDPPostBackwardVoteAndYieldTests(unittest.TestCase):
     def test_ddp_post_backward_vote_and_yield_telemetry(self):

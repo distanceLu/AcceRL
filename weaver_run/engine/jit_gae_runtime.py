@@ -202,6 +202,7 @@ def _precompute(owner, segments, bundles, device, counters, context_micro):
 
 
 def compute_trainer_yield_plan(inventory, *, enabled, num_micros,
+                               default_batch_size=0,
                                max_per_micro_s=0.25, max_per_update_s=1.25):
     """Deterministic lockstep micro-yield plan when Replay inventory is at starvation risk.
 
@@ -213,7 +214,7 @@ def compute_trainer_yield_plan(inventory, *, enabled, num_micros,
     """
     if not enabled or not isinstance(inventory, dict) or num_micros <= 1:
         return False, 0, 0.0
-    batch = int(inventory.get('batch_size') or 0)
+    batch = int(inventory.get('batch_size') or default_batch_size or 0)
     eligible_next = int(inventory.get('eligible_next') or 0)
     next_two_ready = bool(inventory.get('next_two_versions_ready', True))
     if batch <= 0 or (eligible_next >= batch and next_two_ready):
@@ -331,8 +332,15 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     trainer_yield_gate = os.environ.get('ACCERL_TRAINER_YIELD_GATE') == '1'
     engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
     admission_inv = owner.capture_policy_metadata.get('admission_inventory')
+    admission_batch_size = int(
+        (admission_inv.get('batch_size') if isinstance(admission_inv, dict) else 0)
+        or (len(observations) * (dist.get_world_size() if _distributed() else 1))
+    )
     yield_triggered, yield_micro_count, yield_per_micro_s = compute_trainer_yield_plan(
-        admission_inv, enabled=trainer_yield_gate, num_micros=len(bundles)
+        admission_inv,
+        enabled=trainer_yield_gate,
+        num_micros=len(bundles),
+        default_batch_size=admission_batch_size,
     )
     recipe_state = ema.mean.new_tensor([expected, version, len(bundles), micro, before_steps, before_skips,
         ema.beta, ema.scale_floor, ('optimizer_window','ema_zscore','ema_rms').index(config.advantage_norm),
@@ -570,6 +578,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         trainer_yield_triggered=bool(yield_triggered),
         trainer_yield_micro_count=int(trainer_yield_actual_count),
         trainer_yield_total_s=float(trainer_yield_total_s),
+        admission_batch_size=int(admission_batch_size),
         admission_eligible_next=admission_inv.get('eligible_next') if isinstance(admission_inv, dict) else None,
         admission_next_two_versions_ready=admission_inv.get('next_two_versions_ready') if isinstance(admission_inv, dict) else None,
         train_micro=micro, gradient_accumulation=len(bundles),
