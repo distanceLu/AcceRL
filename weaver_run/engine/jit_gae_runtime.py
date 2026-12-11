@@ -330,8 +330,6 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     allow_distributed_deferred = os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE') == '1'
     trainer_yield_gate = os.environ.get('ACCERL_TRAINER_YIELD_GATE') == '1'
     engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
-    if trainer_yield_gate and engine_comm_in_backward:
-        raise ValueError('ACCERL_TRAINER_YIELD_GATE=1 requires a backward-communication-free backend (policy_backend=ddp)')
     admission_inv = owner.capture_policy_metadata.get('admission_inventory')
     yield_triggered, yield_micro_count, yield_per_micro_s = compute_trainer_yield_plan(
         admission_inv, enabled=trainer_yield_gate, num_micros=len(bundles)
@@ -506,7 +504,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             if yield_per_micro_s > 0.0 and number < last_bundle:
                 y_start = time.monotonic()
                 if torch.device(device).type == 'cuda':
-                    torch.cuda.current_stream(device).synchronize()
+                    # Drain all process-local streams (compute + ZeRO/FSDP reduction/prefetch streams)
+                    # before the lockstep gang yield so inference receives full SM/HBM headroom.
+                    torch.cuda.synchronize(device)
                 time.sleep(yield_per_micro_s)
                 trainer_yield_total_s += time.monotonic() - y_start
                 trainer_yield_actual_count += 1

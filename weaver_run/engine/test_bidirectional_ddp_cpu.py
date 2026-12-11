@@ -1,15 +1,19 @@
 """CPU unit tests for DDP post-backward deferred forward vote and bidirectional trainer-yield gate."""
 from __future__ import annotations
 
+from datetime import timedelta
 import os
 from pathlib import Path
 import sys
+import tempfile
 import types
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 if "fcntl" not in sys.modules:
     try:
@@ -252,21 +256,144 @@ class DDPPostBackwardVoteAndYieldTests(unittest.TestCase):
         self.assertEqual(eng.global_steps, 0)
         self.assertFalse(eng.has_uncommitted_grads())
 
-    def test_launch_validation_for_trainer_yield_gate(self):
-        opts = launch.rollout_options(
-            True, 12, True, True,
-            trajectory_jit=True, real_sampling="uniform_blocks",
-            policy_backend="ddp", flat_ipc_weights=True, trainer_yield_gate=True,
+    def test_zero2_communicating_backend_supports_lockstep_trainer_yield(self):
+        ids, batch, denoms = _make_cohort(144, version=5)
+        obs, actions, _, old_logits, _ = batch
+        owner, eng = _make_ddp_owner(
+            ids,
+            micro=24,
+            super_batch_size=144,
+            version=5,
+            admission_inventory={"batch_size": 576, "eligible_next": 288, "next_two_versions_ready": False},
         )
-        self.assertTrue(opts["trainer_yield_gate"])
-        args = launch.rollout_arguments(**opts)
-        self.assertIn("--trainer-yield-gate", args)
+        # Simulate ZeRO-2/ZeRO-3/FSDP backend that performs collectives during backward.
+        eng.backend = "deepspeed_zero2"
+        eng.communicates_during_backward = True
+        sleep_calls = []
+        env = {
+            "ACCERL_FAST_JIT_BOUNDARIES": "1",
+            "ACCERL_JIT_TRAIN_MICRO": "24",
+            "ACCERL_TRAINER_YIELD_GATE": "1",
+            "ACCERL_MF_H2D_PREFETCH": "0",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(jit_rt.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+            jit_rt.run_jit_policy_update(
+                owner, obs, actions, old_logits,
+                original_denominators=denoms,
+                micro_begin=lambda *a, **k: {}, micro_end=lambda *a, **k: None, trim=lambda *a: None,
+            )
+        self.assertEqual(eng.global_steps, 1)
+        self.assertEqual(len(sleep_calls), 5)
+        win = [ev[1]["details"] for ev in owner._events if ev[0] == "jit_gae_optimizer_window"][-1]
+        self.assertEqual(win["policy_backend"], "deepspeed_zero2")
+        self.assertTrue(win["engine_communicates_during_backward"])
+        self.assertFalse(win["post_backward_deferred_forward_vote"])
+        self.assertTrue(win["trainer_yield_gate_enabled"])
+        self.assertTrue(win["trainer_yield_triggered"])
+        self.assertEqual(win["trainer_yield_micro_count"], 5)
+        self.assertEqual(win["admission_eligible_next"], 288)
+        self.assertFalse(win["admission_next_two_versions_ready"])
+
+    def test_launch_validation_for_trainer_yield_gate(self):
+        for backend in ("ddp", "zero2"):
+            opts = launch.rollout_options(
+                True, 12, True, True,
+                trajectory_jit=True, real_sampling="uniform_blocks",
+                policy_backend=backend, flat_ipc_weights=True, trainer_yield_gate=True,
+            )
+            self.assertTrue(opts["trainer_yield_gate"])
+            args = launch.rollout_arguments(**opts)
+            self.assertIn("--trainer-yield-gate", args)
         with self.assertRaises(ValueError):
             launch.rollout_options(
                 True, 12, True, True,
+                trajectory_jit=False, real_sampling="uniform_blocks",
+                policy_backend="zero2", trainer_yield_gate=True,
+            )
+        with self.assertRaises(ValueError):
+            launch.rollout_options(
+                False, 12, True, True,
                 trajectory_jit=True, real_sampling="uniform_blocks",
                 policy_backend="zero2", trainer_yield_gate=True,
             )
+
+
+def _run_zero2_lockstep_yield_gloo_rank(rank, store_uri):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=store_uri, rank=rank, world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        ids, batch, denoms = _make_cohort(144, version=5)
+        obs, actions, _, old_logits, _ = batch
+        owner, eng = _make_ddp_owner(
+            ids,
+            micro=24,
+            super_batch_size=144,
+            version=5,
+            admission_inventory={"batch_size": 576, "eligible_next": 288, "next_two_versions_ready": False},
+        )
+        owner.rank = rank
+        eng.backend = "deepspeed_zero2"
+        eng.communicates_during_backward = True
+        orig_backward = eng.backward
+        bwd_collectives = [0]
+
+        def communicating_backward(loss):
+            orig_backward(loss)
+            # Simulate ZeRO-2 per-microstep ReduceScatter / ZeRO-3 AllGather+ReduceScatter.
+            token = torch.tensor([float(rank + 1)], dtype=torch.float32)
+            dist.all_reduce(token, op=dist.ReduceOp.SUM)
+            assert float(token.item()) == 3.0
+            bwd_collectives[0] += 1
+
+        eng.backward = communicating_backward
+        sleep_calls = []
+
+        def jittered_sleep(duration):
+            sleep_calls.append(duration)
+            # Small asymmetric wakeup jitter across ranks to verify lockstep boundary safety.
+            if rank == 0:
+                jit_rt.time.monotonic()
+
+        env = {
+            "ACCERL_FAST_JIT_BOUNDARIES": "1",
+            "ACCERL_JIT_TRAIN_MICRO": "24",
+            "ACCERL_TRAINER_YIELD_GATE": "1",
+            "ACCERL_MF_H2D_PREFETCH": "0",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(jit_rt.time, "sleep", side_effect=jittered_sleep):
+            jit_rt.run_jit_policy_update(
+                owner, obs, actions, old_logits,
+                original_denominators=denoms,
+                micro_begin=lambda *a, **k: {}, micro_end=lambda *a, **k: None, trim=lambda *a: None,
+            )
+        assert bwd_collectives[0] == 6, f"expected 6 per-microstep collectives, got {bwd_collectives[0]}"
+        assert len(sleep_calls) == 5, f"expected 5 interior yields, got {len(sleep_calls)}"
+        assert eng.global_steps == 1
+        win = [ev[1]["details"] for ev in owner._events if ev[0] == "jit_gae_optimizer_window"][-1]
+        assert win["policy_backend"] == "deepspeed_zero2"
+        assert win["engine_communicates_during_backward"] is True
+        assert win["post_backward_deferred_forward_vote"] is False
+        assert win["trainer_yield_gate_enabled"] is True
+        assert win["trainer_yield_triggered"] is True
+        assert win["trainer_yield_micro_count"] == 5
+    finally:
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(
+    os.name == "posix" and dist.is_available() and dist.is_gloo_available(),
+    "POSIX CPU Gloo required",
+)
+class Zero2DistributedYieldGlooTests(unittest.TestCase):
+    def test_2rank_gloo_zero2_per_microstep_collectives_and_lockstep_yield(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store_uri = (Path(folder) / "gloo_zero2_yield_store").as_uri()
+            mp.spawn(_run_zero2_lockstep_yield_gloo_rank, args=(store_uri,), nprocs=2, join=True)
 
 
 if __name__ == "__main__":

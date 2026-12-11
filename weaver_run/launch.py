@@ -335,7 +335,7 @@ def add_rollout_arguments(parser):
     parser.add_argument('--flat-ipc-weights', action='store_true',
                         help='With --trajectory-jit --no-micro-cache-trim, publish Policy weights through one persistent contiguous CUDA IPC buffer with periodic SHA-256 audits.')
     parser.add_argument('--trainer-yield-gate', action='store_true',
-                        help='With --policy-backend ddp, briefly yield at interior microstep boundaries when Replay inventory enters starvation risk (bidirectional scheduling).')
+                        help='With --model-free --trajectory-jit, briefly yield across all ranks in lockstep at interior microstep boundaries when Replay inventory enters starvation risk (backend-agnostic bidirectional scheduling for ZeRO-2 and DDP).')
     parser.add_argument('--policy-lr-decay-steps', type=int, default=None,
                         help='Override cosine decay horizon (in optimizer updates) for policy_lr in model-free training.')
     parser.add_argument('--policy-lr-min-ratio', type=float, default=None,
@@ -414,8 +414,8 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(not flat_ipc_weights or (model_free and trajectory_jit and no_micro_cache_trim),
             '--flat-ipc-weights requires --model-free, --trajectory-jit, and --no-micro-cache-trim')
     require(type(trainer_yield_gate) is bool, 'trainer_yield_gate must be bool')
-    require(not trainer_yield_gate or (model_free and trajectory_jit and policy_backend == 'ddp'),
-            '--trainer-yield-gate requires --model-free, --trajectory-jit, and --policy-backend ddp')
+    require(not trainer_yield_gate or (model_free and trajectory_jit),
+            '--trainer-yield-gate requires --model-free and --trajectory-jit')
     require(policy_lr_decay_steps is None
             or (type(policy_lr_decay_steps) is int and policy_lr_decay_steps > policy_train_start_step and model_free),
             '--policy-lr-decay-steps must be an integer greater than policy_train_start_step and requires --model-free')
