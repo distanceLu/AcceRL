@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -152,6 +154,30 @@ class RLinfWeightBridgeTests(unittest.TestCase):
 
 
 class UnifiedEvalSpecTests(unittest.TestCase):
+    def test_host_binding_accepts_only_the_four_leased_physical_cards(self):
+        uuids = list(unified.site.GPU_UUIDS)
+        host = [f"{i}, GPU-other-{i}" for i in range(4)] + [
+            f"{i}, {uuid}" for i, uuid in enumerate(uuids, 4)
+        ]
+        class ReachedWeights(Exception):
+            pass
+
+        for lease, inventory, expected in [
+            (uuids, host, ReachedWeights),
+            (uuids[::-1], host, ValueError),
+            (uuids, host[:-1], ValueError),
+            (uuids, host[:4] + [f"{i}, {uuid}" for i, uuid in enumerate(uuids[::-1], 4)], ValueError),
+        ]:
+            with self.subTest(lease=lease, inventory=inventory), tempfile.TemporaryDirectory() as tmp:
+                with patch.dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(lease)), \
+                        patch("subprocess.check_output", return_value="\n".join(inventory)), \
+                        patch.object(unified, "check_only", side_effect=ReachedWeights), \
+                        self.assertRaises(expected):
+                    unified.run_unified_eval(Path(tmp), [])
+                if expected is ReachedWeights:
+                    receipt = json.loads((Path(tmp) / "gpu_binding.json").read_text())
+                    self.assertEqual(receipt["cuda_visible_devices"], uuids)
+
     def test_resolve_arm_spec_and_repeatability(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -163,10 +164,28 @@ def check_only(arms: list[dict], *, skip_base_parity: bool = False) -> dict:
     }
 
 
+def verify_host_binding(root: Path) -> None:
+    lease = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    if lease != list(site.GPU_UUIDS):
+        raise ValueError("Unified evaluation requires the dispatcher's ordered GPU 4-7 UUID lease")
+    inventory = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], text=True
+    )
+    devices = {}
+    for line in inventory.splitlines():
+        index, uuid = line.split(",", 1)
+        devices[int(index)] = uuid.strip()
+    if [devices.get(i) for i in range(4, 8)] != lease:
+        raise ValueError(f"Physical GPUs 4-7 do not match the dispatcher lease: {devices}")
+    site.base_run.write_result(root / "gpu_binding.json", {
+        "inventory": inventory.splitlines(), "cuda_visible_devices": lease,
+    })
+
+
 def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None) -> dict:
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    site._verify_inside_gpus(root)
+    verify_host_binding(root)
     audit = check_only(arms, skip_base_parity=False)
     report = {
         "complete": False,
