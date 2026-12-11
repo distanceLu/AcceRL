@@ -194,9 +194,11 @@ def observe_batch(actor_class):
             kept = batch["loss_mask"].any(dim=(0, 2)).reshape(len(grouped_states), spec.cfg.group_size)
             if (kept.any(dim=1) != kept.all(dim=1)).any().item():
                 raise ValueError("RLinf GRPO filter kept only part of a group")
-            emit("grpo_groups", rank=worker._rank, group_size=spec.cfg.group_size,
+            retained = grouped_states[kept.all(dim=1).detach().cpu().numpy()]
+            emit("grpo_groups", rank=worker._rank, rank_update=getattr(worker, "_accerl_rank_update", 0) + 1,
+                 group_size=spec.cfg.group_size, kept_task_trial_ids=retained.tolist(),
                  task_trial_ids=grouped_states.tolist(),
-                 groups=len(grouped_states), kept_groups=int(kept.all(dim=1).sum().item()))
+                 groups=len(grouped_states), kept_groups=len(retained))
         worker._accerl_batch = trace[..., :2].reshape(-1, 2).tolist()
         return batch, metrics
 

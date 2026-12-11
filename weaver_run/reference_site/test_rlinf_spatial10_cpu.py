@@ -88,6 +88,36 @@ class FakeCli:
 
 
 class RlinfSpatial10CpuTests(unittest.TestCase):
+    def test_cross_eval_queues_the_same_pinned_runner_it_admitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            opts = dict(mode="grpo-cross-eval", rlinf_commit=sp10_run.RLINF_COMMIT)
+            sp10_queue.submit(cli, "cross", **opts)
+            argv = cli.created[0]["argv"]
+            self.assertEqual(Path(argv[3]).name, "rlinf_grpo_cross_eval.py")
+            self.assertEqual(argv[4:], ["--output", str(cli.EXPERIMENTS / "cross")])
+            self.assertEqual(cli.cpu_calls[-1], [*argv, "--check-only"])
+            with self.assertRaises(ValueError):
+                sp10_queue.submit(cli, "invalid", lr=1e-3, **opts)
+
+    def test_grpo_wallclock_arm_is_part_of_the_run_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = FakeCli(Path(tmp))
+            opts = dict(mode="sync512grpo", rlinf_commit=sp10_run.RLINF_COMMIT,
+                        native_recipe="tuned", training_seed=41, system_arm="sync",
+                        task_ids="5,7,8", match_generated_actions=True)
+            answer = json.dumps(dict(valid=True, cuda_initialized=False,
+                                    rlinf_git_commit=sp10_run.RLINF_COMMIT,
+                                    task_ids=[5, 7, 8], system_arm="sync"))
+            with patch.object(cli, "cpu", return_value=answer):
+                sp10_queue.submit(cli, "g16", grpo_wallclock_g16=True, **opts)
+                self.assertIn("--grpo-wallclock-g16", cli.created[0]["argv"])
+                self.assertEqual(cli.created[0]["timeout_seconds"], 5 * 3600)
+                with self.assertRaises(ValueError):
+                    sp10_queue.submit(cli, "g16", **opts)
+                with self.assertRaises(ValueError):
+                    sp10_queue.submit(cli, "ambiguous", final_eval_only=True, grpo_wallclock_g16=True, **opts)
+
     def test_paper_subset_is_pinned_in_queue_and_actual_training_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             cli = FakeCli(Path(tmp))

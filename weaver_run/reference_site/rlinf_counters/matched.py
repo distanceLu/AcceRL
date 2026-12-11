@@ -1,8 +1,15 @@
 """Use native RLinf optimizer boundaries and its checkpoint writer for an action budget."""
 import json
 import os
+import time
 from functools import wraps
 from pathlib import Path
+
+WALLCLOCK_MINUTES = (30, 60, 90, 120)
+
+
+def crossed_wall_minutes(start_ns, previous_ns, current_ns):
+    return [m for m in WALLCLOCK_MINUTES if previous_ns < start_ns + m * 60_000_000_000 <= current_ns]
 
 
 def verify_native_hooks(mode, training_seed, *, system_arm=None):
@@ -112,6 +119,10 @@ def install_runner(module, mode, target, directory):
     save = cls._save_checkpoint
     directory = Path(directory)
     targets = thresholds(target)
+    start = os.environ.get("ACCERL_GRPO_DISPATCHER_STARTED_NS")
+    clock_start = int(start) if start is not None else None
+    if clock_start is not None and (mode != "sync512grpo" or clock_start <= 0):
+        raise ValueError("Invalid synchronous GRPO wall-clock origin")
 
     @wraps(save)
     def gated_save(runner):
@@ -120,17 +131,25 @@ def install_runner(module, mode, target, directory):
         counter = runner._accerl_update_counts
         step = int(runner.global_step)
         previous = counter.generated
+        previous_cutoff = counter.last_cutoff
         cutoff, actions = counter.read_update(step)
-        crossed = [t for t in targets if previous < t <= actions]
+        crossed = [t for t in targets if previous < t <= actions] if clock_start is None else []
+        minutes = crossed_wall_minutes(clock_start, previous_cutoff, cutoff) if clock_start is not None else []
         at_cap = step == runner.max_steps
-        if crossed or at_cap:
+        saved = bool(crossed or minutes or at_cap)
+        if saved:
             save(runner)
         row = dict(global_step=step, update_completed_ns=cutoff, previous_update_actions=previous,
-                   generated_valid_actions=actions, crossed_targets=crossed, saved=bool(crossed or at_cap),
+                   generated_valid_actions=actions, crossed_targets=crossed, saved=saved,
                    safety_cap=at_cap, mode=mode)
+        if clock_start is not None:
+            row["crossed_wall_minutes"] = minutes
+            if saved:
+                # The pinned native save waits for all actors to finish writing.
+                row["checkpoint_completed_ns"] = time.time_ns()
         with (directory / "action_boundaries.jsonl").open("a", encoding="utf-8") as out:
             out.write(json.dumps(row) + "\n")
-        if actions >= target:
+        if (WALLCLOCK_MINUTES[-1] in minutes if clock_start is not None else actions >= target):
             if asynchronous:
                 # Upstream while loop exits through all of its normal drain and stop calls.
                 runner.max_steps = step
@@ -163,25 +182,34 @@ def install_runner(module, mode, target, directory):
 
 def read_boundaries(directory, schedule, mode):
     path = Path(directory) / "action_boundaries.jsonl"
-    target = schedule["generated_action_target"]
-    targets = thresholds(target)
+    clock_start = schedule.get("dispatcher_started_ns")
+    target = schedule.get("generated_action_target")
+    targets = thresholds(target) if clock_start is None else []
     saved = []
     last = 0
+    last_cutoff = clock_start or 0
+    complete = False
     with path.open(encoding="utf-8") as data:
         for step, line in enumerate(data, 1):
             row = json.loads(line)
             now = row["generated_valid_actions"]
             crossed = [t for t in targets if last < t <= now]
+            cutoff = row["update_completed_ns"]
+            minutes = crossed_wall_minutes(clock_start, last_cutoff, cutoff) if clock_start is not None else []
             if (step > schedule["max_steps"] or row["global_step"] != step or row["mode"] != mode
-                    or last >= target or now < last or row["previous_update_actions"] != last
+                    or complete or now < last or row["previous_update_actions"] != last or cutoff <= last_cutoff
                     or row["crossed_targets"] != crossed or row["safety_cap"] != (step == schedule["max_steps"])
-                    or row["saved"] != bool(crossed or row["safety_cap"])):
-                raise ValueError(f"Inconsistent action checkpoint boundary at update {step}")
+                    or (clock_start is not None and (row["crossed_wall_minutes"] != minutes
+                        or (row["saved"] and row["checkpoint_completed_ns"] < cutoff)))
+                    or row["saved"] != bool(crossed or minutes or row["safety_cap"])):
+                raise ValueError(f"Inconsistent checkpoint boundary at update {step}")
             if row["saved"]:
                 saved.append(row)
             last = now
-    if not saved or (last < target and not saved[-1]["safety_cap"]):
-        raise ValueError("Missing terminal action-budget boundary")
+            last_cutoff = cutoff
+            complete = (WALLCLOCK_MINUTES[-1] in minutes if clock_start is not None else now >= target)
+    if not saved or (not complete and (clock_start is not None or not saved[-1]["safety_cap"])):
+        raise ValueError("Missing terminal checkpoint-budget boundary")
     return saved
 
 

@@ -16,6 +16,7 @@ TIMEOUT_BY_MODE = {
     "task5-p0-mj337": 60 * 60,
     "suite-p0-mj337": 3 * 60 * 60,
     "rlinf-suite-p0-mj337": 3 * 60 * 60,
+    "grpo-cross-eval": 4 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
 }
@@ -71,9 +72,18 @@ def submit(
     recompute_logprobs=False,
     weight_syncer=None,
     grpo_p0=False,
+    grpo_wallclock_g16=False,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    if mode == "grpo-cross-eval":
+        cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir, temperature_train is not None,
+                             update_epoch is not None, staleness_threshold is not None, save_interval is not None,
+                             target_env_steps != 1_000_000, eval_batch_size != 1, critic_warmup_steps != 10)),
+                    "The paired GRPO evaluation uses two fixed protocols and checkpoints")
+    if grpo_wallclock_g16:
+        cli.require(mode == GRPO_MODE and evaluate_from is None and not final_eval_only and not grpo_p0,
+                    "The GRPO wall-clock arm requires fresh training and all four timed evaluations")
     if task_ids is not None:
         from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
         task_ids = parse_task_ids(task_ids)
@@ -184,6 +194,8 @@ def submit(
             settings["weight_syncer"] = weight_syncer
         if grpo_p0:
             settings["grpo_p0"] = True
+        if grpo_wallclock_g16:
+            settings["grpo_wallclock_g16"] = True
         if final_eval_only:
             settings["final_eval_only"] = True
         if task_ids is not None:
@@ -287,6 +299,8 @@ def submit(
         argv += ["--weight-syncer", weight_syncer]
     if grpo_p0:
         argv.append("--grpo-p0")
+    if grpo_wallclock_g16:
+        argv.append("--grpo-wallclock-g16")
     if final_eval_only:
         argv.append("--final-eval-only")
     if task_ids is not None:
@@ -301,6 +315,9 @@ def submit(
     if mode in FAIR_MODES:
         runner = runtime / "weaver_run/reference_site/spatial_fair.py"
         argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root)]
+    elif mode == "grpo-cross-eval":
+        runner = runtime / "weaver_run/reference_site/rlinf_grpo_cross_eval.py"
+        argv = [cli.PYTHON, "-I", "-B", str(runner), "--output", str(root)]
     output = cli.cpu([*argv, "--check-only"], cwd=runtime,
                      timeout=1200 if mode == "fair-short-batch" else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
@@ -337,6 +354,8 @@ def submit(
         timeout_seconds = (4 if target_env_steps <= 250_000 else 12) * 3600
     if source_root is not None:
         timeout_seconds = 2 * 3600
+    if grpo_wallclock_g16:
+        timeout_seconds = 5 * 3600
     job = dict(
         name=f"RLinf Spatial10 ({mode}) {label}",
         submission_id=sid,

@@ -652,7 +652,7 @@ def main():
         parser.add_argument('--task-ids', help='Three comma-separated LIBERO-Spatial IDs for training and frozen evaluation')
         parser.add_argument('--system-arm', choices=('scheduled', 'mps', 'colocated', 'separated', 'partial', 'sync'))
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'speed-sweep', 'train-1m', *TRAINING_MODES, *FAIR_MODES), required=True)
+        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'grpo-cross-eval', 'speed-sweep', 'train-1m', *TRAINING_MODES, *FAIR_MODES), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)
@@ -666,6 +666,8 @@ def main():
         parser.add_argument('--match-generated-actions', action='store_true',
                             help='Save weights at each quarter of the generated-action target')
         parser.add_argument('--grpo-p0', action='store_true', help='Freeze-evaluate the unmodified GRPO actor before this pilot')
+        parser.add_argument('--grpo-wallclock-g16', action='store_true',
+                            help='Collect 16 groups per round and save policies at 30/60/90/120 wall-clock minutes')
         parser.add_argument('--final-eval-only', action='store_true',
                             help='Keep intermediate weights and evaluate only the final checkpoint')
         parser.add_argument('--evaluate-from', metavar='EXPERIMENT',
@@ -723,6 +725,7 @@ def main():
                 lr_scheduler=opts.lr_scheduler, lr_warmup_steps=opts.lr_warmup_steps,
                 recompute_logprobs=opts.recompute_logprobs, weight_syncer=opts.weight_syncer,
                 final_eval_only=opts.final_eval_only, evaluate_from=opts.evaluate_from, grpo_p0=opts.grpo_p0,
+                grpo_wallclock_g16=opts.grpo_wallclock_g16,
                 eval_batch_size=opts.eval_batch_size,
                 source_commit=opts.source_commit,
                 task_ids=opts.task_ids, system_arm=opts.system_arm,

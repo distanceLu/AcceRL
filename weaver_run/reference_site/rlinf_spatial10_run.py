@@ -109,11 +109,29 @@ def verify_system_mode(system_arm, mode, task_ids, native_recipe):
         raise ValueError(f"System arm {system_arm!r} requires three tasks, tuned geometry, mode {expected}")
 
 
-def training_arm(mode, native_recipe, training_seed, system_arm, *, total_num_envs=None):
+def dispatcher_start_ns(label, database=None):
+    from contextlib import closing
+    import sqlite3
+    from weaver_run.reference_site.spatial_fair import QUEUE_DB
+
+    database = database or QUEUE_DB
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT started_ns FROM jobs WHERE submission_id=? AND state='running'",
+                         ("weaver-rlinf-sp10-" + label,)).fetchone()
+    if not row or not row[0]:
+        raise ValueError(f"No active four-GPU reservation start time for {label}")
+    return int(row[0])
+
+
+def training_arm(mode, native_recipe, training_seed, system_arm, *, total_num_envs=None, grpo_wallclock_g16=False):
     arm = reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
+    if grpo_wallclock_g16 and mode != GRPO_MODE:
+        raise ValueError("The 16-group wall-clock experiment requires synchronous GRPO")
     if mode == GRPO_MODE:
         if system_arm != "sync" or native_recipe != "tuned" or total_num_envs not in (None, 32):
             raise ValueError("Three-task GRPO requires synchronous 4-rank training with 32 envs and groups of 8")
+        if grpo_wallclock_g16:
+            arm.update(rollout_epoch=4, global_batch_size=2048)
         return arm
     if system_arm is not None:
         # All matrix arms see the same per-update action slots, global and micro batch.
@@ -149,6 +167,8 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
         f"actor.fsdp_config.gradient_checkpointing={'true' if arm['gradient_checkpointing'] else 'false'}",
         f"actor.optim.critic_warmup_steps={int(critic_warmup_steps)}",
     ]
+    if "rollout_epoch" in arm:
+        overrides.append(f"env.train.rollout_epoch={arm['rollout_epoch']}")
     if arm["name"] in TRAINING_MODES:
         overrides.extend([
             "env.train.auto_reset=" + str(arm["auto_reset"]).lower(),
@@ -227,11 +247,18 @@ def arm_hydra_overrides(arm, *, max_steps, save_interval, critic_warmup_steps, l
 
 def compute_training_schedule(arm, *, target_env_steps=1_000_000, save_interval=50,
                               match_generated_actions=False):
-    slots_per_step = int(arm["total_num_envs"]) * int(arm["max_steps_per_rollout_epoch"])
+    slots_per_step = int(arm["total_num_envs"]) * int(arm["max_steps_per_rollout_epoch"]) * arm.get("rollout_epoch", 1)
     if slots_per_step <= 0:
         raise ValueError(f"Invalid slots_per_step for arm: {arm}")
     if match_generated_actions and (target_env_steps < 4 or save_interval != 1):
         raise ValueError("Action matching requires at least four actions and a native callback each update")
+    if arm.get("rollout_epoch") == 4 and arm["name"] == GRPO_MODE:
+        if not match_generated_actions:
+            raise ValueError("Wall-clock GRPO requires per-update action receipts")
+        from weaver_run.reference_site.rlinf_counters.matched import WALLCLOCK_MINUTES
+        return dict(slots_per_step=slots_per_step, max_steps=120, save_interval=1,
+                    nominal_env_steps=120 * slots_per_step, max_steps_is_safety_cap=True,
+                    wallclock_minutes=list(WALLCLOCK_MINUTES))
     # Fixed-horizon GRPO pads 512 slots per trajectory even when a policy finishes early.
     safety_factor = 8 if arm.get("name") == GRPO_MODE else 2
     raw_steps = (math.ceil(safety_factor * target_env_steps / slots_per_step) if match_generated_actions
@@ -456,7 +483,8 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                   training_seed=None, match_generated_actions=False,
                   temperature_train=None, update_epoch=None, fix_carry_chunk_reward=False, task_ids=None, system_arm=None,
                   total_num_envs=None, clip_grad=None, clip_ratio_high=None, use_fp32_master_params=False,
-                  lr_scheduler=None, lr_warmup_steps=None, recompute_logprobs=False, weight_syncer=None):
+                  lr_scheduler=None, lr_warmup_steps=None, recompute_logprobs=False, weight_syncer=None,
+                  grpo_wallclock_g16=False):
     import torch
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -486,7 +514,8 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
         import mujoco
         if mujoco.__version__ != "3.3.7":
             raise ValueError(f"Expected MuJoCo 3.3.7, found {mujoco.__version__}")
-        arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm, total_num_envs=total_num_envs)]
+        arms_to_check = [training_arm(mode, native_recipe, training_seed, system_arm, total_num_envs=total_num_envs,
+                                      grpo_wallclock_g16=grpo_wallclock_g16)]
     shape = {"actor": 4, "env": 4, "rollout": 4}
     placement = {"actor,env,rollout" if mode == GRPO_MODE else "env,rollout,actor": "0-3"}
     if system_arm is not None:
@@ -544,7 +573,8 @@ def cpu_admission(mode, *, lr=None, value_lr=None, critic_warmup_steps=10, stale
                     if (not cfg.env.train.use_fixed_reset_state_ids or cfg.env.train.specific_reset_id is not None
                         or cfg.algorithm.adv_type != "grpo" or cfg.algorithm.group_size != 8
                         or cfg.env.train.group_size != 8 or cfg.env.train.total_num_envs != 32
-                        or cfg.env.train.rollout_epoch != 1 or cfg.env.train.reset_gripper_open
+                        or cfg.env.train.rollout_epoch != cand.get("rollout_epoch", 1) or cfg.env.train.reset_gripper_open
+                        or cfg.actor.global_batch_size != cand["global_batch_size"]
                         or cfg.actor.model.add_value_head or cfg.actor.model.is_lora
                         or not cfg.algorithm.filter_rewards or cfg.actor.optim.critic_warmup_steps != 0
                         or not match_generated_actions or not task_ids or system_arm != "sync"):
@@ -993,6 +1023,7 @@ def inner(root, args):
             use_fp32_master_params=args.use_fp32_master_params,
             lr_scheduler=args.lr_scheduler, lr_warmup_steps=args.lr_warmup_steps,
             recompute_logprobs=args.recompute_logprobs, weight_syncer=args.weight_syncer,
+            grpo_wallclock_g16=args.grpo_wallclock_g16,
         )))
         return
     _verify_inside_gpus(root)
@@ -1032,6 +1063,9 @@ def inner(root, args):
             if args.match_generated_actions:
                 env["ACCERL_MATCH_ACTION_TARGET"] = str(args.target_env_steps)
                 env["ACCERL_MATCH_MODE"] = args.mode
+            if args.grpo_wallclock_g16:
+                schedule = json.loads((root / "resolved_training_plan.json").read_bytes())["schedule"]
+                env["ACCERL_GRPO_DISPATCHER_STARTED_NS"] = str(schedule["dispatcher_started_ns"])
             if args.fix_carry_chunk_reward:
                 env["ACCERL_FIX_CARRY_CHUNK_REWARD"] = "1"
             if args.task_ids is not None:
@@ -1092,6 +1126,7 @@ def main():
     parser.add_argument("--recompute-logprobs", action="store_true")
     parser.add_argument("--weight-syncer", choices=("patch", "bucket"))
     parser.add_argument("--grpo-p0", action="store_true")
+    parser.add_argument("--grpo-wallclock-g16", action="store_true")
     parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--task-ids")
@@ -1103,6 +1138,9 @@ def main():
     args = parser.parse_args()
     if args.grpo_p0 and (args.mode != GRPO_MODE or args.evaluate_from is not None):
         parser.error("--grpo-p0 requires a fresh synchronous GRPO run")
+    if args.grpo_wallclock_g16 and (args.mode != GRPO_MODE or args.evaluate_from or not args.match_generated_actions
+                                    or args.final_eval_only or args.grpo_p0):
+        parser.error("--grpo-wallclock-g16 requires fresh matched synchronous GRPO and intermediate evaluations")
     if args.task_ids is not None:
         from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
         args.task_ids = parse_task_ids(args.task_ids)
@@ -1116,6 +1154,8 @@ def main():
         native_args += ["--training-seed", str(args.training_seed)]
     if args.match_generated_actions:
         native_args.append("--match-generated-actions")
+    if args.grpo_wallclock_g16:
+        native_args.append("--grpo-wallclock-g16")
     if args.temperature_train is not None:
         native_args += ["--temperature-train", str(args.temperature_train)]
     if args.update_epoch is not None:
@@ -1313,12 +1353,14 @@ def main():
         elif args.mode == "train-1m" or args.mode in TRAINING_MODES:
             if args.mode in TRAINING_MODES:
                 arm = training_arm(args.mode, args.native_recipe, args.training_seed, args.system_arm,
-                                   total_num_envs=args.total_num_envs)
+                                   total_num_envs=args.total_num_envs, grpo_wallclock_g16=args.grpo_wallclock_g16)
                 arm_source = "rlinf-upstream"
             else:
                 arm, arm_source = resolve_arm_from_sweep(args.speed_sweep_dir)
             sched = compute_training_schedule(arm, target_env_steps=args.target_env_steps, save_interval=args.save_interval,
                                               match_generated_actions=args.match_generated_actions)
+            if args.grpo_wallclock_g16:
+                sched["dispatcher_started_ns"] = dispatcher_start_ns(root.name)
             overrides = arm_hydra_overrides(
                 arm,
                 max_steps=sched["max_steps"],
@@ -1422,13 +1464,23 @@ def main():
                     if any(counts_by_step[row["global_step"]]["generated_valid_actions"] != row["generated_valid_actions"]
                            for row in matched):
                         raise ValueError("Offline action audit disagrees with live checkpoint gate")
-                    action_targets = select_action_milestones(counts_by_step, args.target_env_steps)
-                    base_run.write_result(root / "action_budget.json", {
-                        "target": args.target_env_steps, "reached": action_targets[-1]["global_step"] is not None,
-                        "maximum_overshoot_actions": max((item["overshoot_actions"] for item in action_targets
-                                                         if item["global_step"] is not None), default=None),
-                        "boundaries": matched, "milestones": action_targets,
-                    })
+                    if args.grpo_wallclock_g16:
+                        from weaver_run.reference_site.rlinf_counters.paper_task_subset import read_grpo_group_coverage
+                        coverage = read_grpo_group_coverage(root / "rollout_counters", args.task_ids,
+                                                            steps=step_num, epochs=arm["rollout_epoch"])
+                        base_run.write_result(root / "grpo_group_coverage.json", coverage)
+                        base_run.write_result(root / "wallclock_budget.json", {
+                            "dispatcher_started_ns": sched["dispatcher_started_ns"],
+                            "target_minutes": sched["wallclock_minutes"], "boundaries": matched,
+                        })
+                    else:
+                        action_targets = select_action_milestones(counts_by_step, args.target_env_steps)
+                        base_run.write_result(root / "action_budget.json", {
+                            "target": args.target_env_steps, "reached": action_targets[-1]["global_step"] is not None,
+                            "maximum_overshoot_actions": max((item["overshoot_actions"] for item in action_targets
+                                                             if item["global_step"] is not None), default=None),
+                            "boundaries": matched, "milestones": action_targets,
+                        })
                 if args.task_ids is not None:
                     from weaver_run.reference_site.rlinf_counters.paper_task_subset import read_training_task_histogram
                     histogram = read_training_task_histogram(root / "rollout_counters", args.task_ids,
@@ -1457,7 +1509,14 @@ def main():
                 if args.mode in TRAINING_MODES:
                     tag = f"frozen_step_{step}_rlinf" if intermediate else "frozen_final_rlinf"
                     summary = json.loads((root / f"{tag}_summary.json").read_bytes())
-                    milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"],
+                    clock = {}
+                    if args.grpo_wallclock_g16:
+                        boundary = next(b for b in matched if b["global_step"] == step)
+                        clock = {"crossed_wall_minutes": boundary["crossed_wall_minutes"],
+                                 "policy_available_minutes": (boundary["checkpoint_completed_ns"]
+                                                              - sched["dispatcher_started_ns"]) / 60e9,
+                                 "result_available_minutes": (time.time_ns() - sched["dispatcher_started_ns"]) / 60e9}
+                    milestones.append({"global_step": step, "nominal_env_steps": step * sched["slots_per_step"], **clock,
                                        "actual_action_counts": counts_by_step[step],
                                        **({"update_seconds_since_train_start": dict(cutoffs)[step] / 1e9 - train_started}
                                           if args.match_generated_actions else {}),

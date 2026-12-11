@@ -71,3 +71,34 @@ def read_training_task_histogram(directory, task_ids, *, cutoff_ns):
         raise ValueError("One or more selected tasks produced no valid actions")
     return dict(task_ids=list(task_ids), by_task=by_task, env_events=n_events,
                 generated_valid_actions=sum(by_task.values()), cutoff_ns=cutoff_ns)
+
+
+def read_grpo_group_coverage(directory, task_ids, *, steps, epochs):
+    """Audit the observed samples and filtered groups by outer update, rank and initial state."""
+    from collections import Counter
+    from .counts import events_from_directory
+
+    task_ids = parse_task_ids(task_ids)
+    observed, retained, seen = [], [], set()
+    by_update = {step: Counter({task: 0 for task in task_ids}) for step in range(1, steps + 1)}
+    for row in events_from_directory(directory):
+        if row["event"] != "grpo_groups":
+            continue
+        key = row["rank_update"], row["rank"]
+        all_keys = list(map(tuple, row["task_trial_ids"]))
+        kept_keys = list(map(tuple, row["kept_task_trial_ids"]))
+        if (key in seen or key[0] not in by_update or key[1] not in range(4)
+                or row["group_size"] != 8 or len(all_keys) != epochs or Counter(kept_keys) - Counter(all_keys)
+                or row["groups"] != len(all_keys) or row["kept_groups"] != len(kept_keys)
+                or any(task not in task_ids or not 0 <= trial < 50 for task, trial in all_keys)):
+            raise ValueError(f"Invalid GRPO rank/update group audit: {key}")
+        seen.add(key)
+        observed.extend(all_keys)
+        retained.extend(kept_keys)
+        by_update[key[0]].update(task for task, trial in kept_keys)
+    if len(seen) != 4 * steps:
+        raise ValueError("Missing GRPO rank/update group receipts")
+    return dict(raw_groups=len(observed), kept_groups=len(retained),
+                raw_unique_states=len(set(observed)), kept_unique_states=len(set(retained)),
+                kept_by_task_and_update=by_update,
+                kept_trial_ids={task: sorted({trial for t, trial in retained if t == task}) for task in task_ids})

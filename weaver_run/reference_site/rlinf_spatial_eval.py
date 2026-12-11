@@ -142,7 +142,7 @@ def request_actions(model, observation, description, case):
     return actions[0], tokens[0]
 
 
-def request_actions_batch(model, observations, descriptions, deterministic):
+def request_actions_batch(model, observations, descriptions, deterministic, *, temperature=1.0, top_k=0):
     import numpy as np
     import torch
 
@@ -156,8 +156,8 @@ def request_actions_batch(model, observations, descriptions, deterministic):
         actions, info = model.predict_action_batch(
             env_obs=batch,
             do_sample=not deterministic,
-            temperature=1.0,
-            top_k=0,
+            temperature=temperature,
+            top_k=top_k,
             calculate_logprobs=False,
             calculate_values=False,
         )
@@ -216,6 +216,8 @@ def _env_worker_main(conn, weaver_root_str, preprocess_mode, mujoco_337_str, all
 
         renderer_info = None
         verified_tasks = set()
+        native_eval = preprocess_mode == "upstream_grpo"
+        horizon, reset_steps = (512, 15) if native_eval else (220, 10)
         steps = 0
         total_return = 0.0
         conn.send(("ready", None))
@@ -231,24 +233,25 @@ def _env_worker_main(conn, weaver_root_str, preprocess_mode, mujoco_337_str, all
                     if env is not None:
                         env.close()
                         env = None
-                    env = SpatialInputEnv(
-                        benchmark_name="libero_spatial",
-                        task_id=tid,
-                        image_size=224,
-                        render_mode="rgb_array",
-                    )
+                    if native_eval:
+                        from weaver_run.reference_site.rlinf_native_paired_env import native_paired_env
+                        env = native_paired_env(tid)
+                    else:
+                        env = SpatialInputEnv(
+                            benchmark_name="libero_spatial", task_id=tid, image_size=224, render_mode="rgb_array",
+                        )
                     current_tid = tid
                     if renderer_info is None:
                         renderer_info = verify_environment_renderer()
                     if tid not in verified_tasks:
                         pool = initial_state_pool_metadata(env)
-                        if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
+                        if pool["count"] != 50 or env.max_episode_steps != horizon or env.num_steps_wait != reset_steps:
                             raise ValueError(f"Simulator or initial states differ for task {tid}")
                         if tid == 0 and not all_spatial_tasks and pool["sha256"] != TASK0_POOL_SHA:
                             raise ValueError("Task 0 initial-state pool SHA differs from reference")
                         verified_tasks.add(tid)
                 obs, reset_info = reset_with_initial_state(env, state_id, env_seed)
-                if reset_info["reset_env_steps"] != 10 or (
+                if reset_info["reset_env_steps"] != reset_steps or (
                     expected_state_hash is not None
                     and reset_info["initial_state_hash"] != expected_state_hash
                 ):
@@ -267,7 +270,7 @@ def _env_worker_main(conn, weaver_root_str, preprocess_mode, mujoco_337_str, all
                     if not math.isfinite(total_return):
                         raise ValueError("Nonfinite evaluation return")
                     if terminated or truncated:
-                        if truncated and not terminated and steps != 220:
+                        if truncated and not terminated and steps != horizon:
                             raise ValueError("Unexpected early truncation")
                         done_payload = dict(
                             steps=steps,
@@ -276,8 +279,8 @@ def _env_worker_main(conn, weaver_root_str, preprocess_mode, mujoco_337_str, all
                             termination="success" if info["is_success"] else "horizon" if truncated else "terminated",
                         )
                         break
-                    if steps == 220:
-                        raise ValueError("Spatial environment did not truncate at action 220")
+                    if steps == horizon:
+                        raise ValueError(f"Spatial environment did not truncate at action {horizon}")
                 conn.send(("step_ok", obs, done_payload))
             else:
                 raise ValueError(f"Unknown env worker command: {cmd!r}")

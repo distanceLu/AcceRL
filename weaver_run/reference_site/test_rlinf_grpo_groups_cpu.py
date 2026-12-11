@@ -56,3 +56,31 @@ class GroupedRolloutTests(unittest.TestCase):
         self.assertEqual(actor._accerl_batch, [[i, 3] for i in range(32)])
         self.assertEqual(emit.call_args.kwargs["task_trial_ids"], [[5, 9], [7, 43]])
         self.assertEqual(emit.call_args.kwargs["kept_groups"], 1)
+
+    def test_four_epoch_group_receipt_preserves_the_retained_initial_states(self):
+        import os
+        import torch
+        from weaver_run.reference_site.rlinf_counters import counts
+
+        class Actor:
+            _rank = 2
+            def _process_received_rollout_batch(self, batch, spec):
+                # Upstream moves epoch from the time axis into its batch axis.
+                mask = torch.zeros((2, 32, 8), dtype=torch.bool)
+                mask[0, 8:16, 0] = True
+                mask[0, 24:, 0] = True
+                return {"loss_mask": mask}, {}
+
+        counts.observe_batch(Actor)
+        trace = torch.zeros((8, 8, 4), dtype=torch.int64)
+        states = [[5, 1], [7, 2], [8, 3], [5, 4]]
+        for epoch, key in enumerate(states):
+            trace[2*epoch:2*epoch+2, :, 2:] = torch.tensor(key)
+        spec = SimpleNamespace(cfg=SimpleNamespace(group_size=8, rollout_epoch=4))
+        with patch.dict(os.environ, ACCERL_TRAIN_TASK_IDS="5,7,8"), patch.object(counts, "emit") as emit:
+            Actor()._process_received_rollout_batch({"trajectory_infos": {counts.TRACE: trace}}, spec)
+        receipt = emit.call_args.kwargs
+        self.assertEqual(receipt["task_trial_ids"], states)
+        self.assertEqual(receipt["kept_task_trial_ids"], [[7, 2], [5, 4]])
+        self.assertEqual(receipt["rank_update"], 1)
+        self.assertEqual(receipt["kept_groups"], 2)
