@@ -113,6 +113,15 @@ def main():
         ratio = float(min_ratio)
         if not args.model_free or decay_steps in (None, '') or not (0.0 <= ratio <= 1.0):
             raise ValueError('ACCERL_POLICY_LR_MIN_RATIO must be in [0, 1] and requires ACCERL_POLICY_LR_DECAY_STEPS')
+    freeze_vit = os.environ.get('ACCERL_FREEZE_VIT', '0')
+    if freeze_vit not in ('0', '1'):
+        raise ValueError('ACCERL_FREEZE_VIT must be 0 or 1')
+    if freeze_vit == '1' and not (args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'):
+        raise ValueError('ACCERL_FREEZE_VIT=1 requires model-free trajectory JIT')
+    lm_head_eps = os.environ.get('ACCERL_LM_HEAD_ADAM_EPS')
+    if lm_head_eps not in (None, ''):
+        if not args.model_free or float(lm_head_eps) <= 0.0:
+            raise ValueError('ACCERL_LM_HEAD_ADAM_EPS must be positive and requires model-free')
     if args.model_free or count!=3:
         expected.update(num_eval_workers=count,eval_inference_replicas=','.join(map(str,range(count))))
     if args.model_free:

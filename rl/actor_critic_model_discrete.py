@@ -119,6 +119,22 @@ class ActorCritic(nn.Module):
         for param in self.vla.language_model.lm_head.parameters():
             param.requires_grad = True
 
+        self._frozen_vit_tensor_count = 0
+        freeze_vit = bool(getattr(cfg, "freeze_vit", False) or os.environ.get("ACCERL_FREEZE_VIT") == "1")
+        if freeze_vit:
+            frozen_vit = 0
+            for name, param in self.vla.named_parameters():
+                if "vision_backbone" in name.split("."):
+                    if param.requires_grad:
+                        frozen_vit += 1
+                    param.requires_grad = False
+            if frozen_vit <= 0:
+                raise ValueError("freeze_vit requested, but no trainable vision_backbone parameters were found")
+            if getattr(self.vla, "vision_backbone", None) is not None:
+                self.vla.vision_backbone.eval()
+            self._frozen_vit_tensor_count = frozen_vit
+            print(f"已冻结全部 ViT 视觉骨干可训练张量: {frozen_vit} 个 (vision_backbone.eval())")
+
         self.bins = np.linspace(-1, 1, self.n_action_bins)
         self.bin_centers = (self.bins[:-1] + self.bins[1:]) / 2.0
 
@@ -144,21 +160,26 @@ class ActorCritic(nn.Module):
         if cfg.checkpoint2:
             self.load_checkpoint2(cfg.checkpoint2)
 
-    def get_parameter_groups(self) -> List[Dict[str, Any]]:
+    def get_parameter_groups(self, *, lm_head_eps: float | None = None) -> List[Dict[str, Any]]:
         """
-        将可训练参数分为 'policy' 和 'value' 两组。
-        这对于为不同组件设置不同的学习率至关重要。
+        将可训练参数分为 'policy' 和 'value' 两组（可选把 lm_head 拆成独立 eps 组）。
+        这对于为不同组件设置不同的学习率与 AdamW eps 至关重要。
         """
         self.vla.language_model: LlamaForCausalLM 
         
         # 1. 收集所有可训练参数
         policy_params = list(self.proprio_projector.parameters())
+        lm_head_params = []
         value_params = []
+        lm_head_set = set(self.vla.language_model.lm_head.parameters()) if lm_head_eps is not None else set()
         
         # 2. 收集 LoRA 适配器参数 (policy)
         for name, param in self.vla.named_parameters():
             if param.requires_grad:
-                policy_params.append(param)
+                if lm_head_eps is not None and param in lm_head_set:
+                    lm_head_params.append(param)
+                else:
+                    policy_params.append(param)
         
         # 3. 收集 value head 参数 (value)
         value_params.extend(list(self.value_head.parameters()))
@@ -167,7 +188,7 @@ class ActorCritic(nn.Module):
 
         # 4. 验证没有遗漏任何可训练参数
         all_trainable_params = set(filter(lambda p: p.requires_grad, self.parameters()))
-        grouped_params = set(policy_params) | set(value_params)
+        grouped_params = set(policy_params) | set(lm_head_params) | set(value_params)
         
         # 打印调试信息
         if all_trainable_params != grouped_params:
@@ -180,10 +201,13 @@ class ActorCritic(nn.Module):
                         break
             raise ValueError("参数分组不完整！请检查未分组的参数。")
         
-        return [
-            {"name": "policy", "params": policy_params},
-            {"name": "value", "params": value_params},
-        ]
+        groups = [{"name": "policy", "params": policy_params}]
+        if lm_head_eps is not None:
+            if not lm_head_params:
+                raise ValueError("lm_head_eps requested, but no trainable lm_head parameters were found")
+            groups.append({"name": "policy_lm_head", "params": lm_head_params, "eps": float(lm_head_eps)})
+        groups.append({"name": "value", "params": value_params})
+        return groups
 
     def _extract_actions_hidden(self, last_hidden_states: torch.Tensor, logits: torch.Tensor, labels, has_act_emb) -> torch.Tensor:
         """

@@ -5,8 +5,32 @@ import subprocess
 import time
 
 
-SYSTEM_ARMS = ("scheduled", "mps", "colocated", "separated", "partial", "sync")
+SYSTEM_ARMS = (
+    "scheduled",
+    "mps",
+    "colocated",
+    "separated",
+    "partial",
+    "sync",
+    "bidir",
+    "partial_mps",
+    "partial_bidir",
+)
 CLIENT_CAP = 90
+ACTOR_CLIENT_CAP = 90
+ROLLOUT_CLIENT_CAP = 100
+MPS_ARMS = ("scheduled", "mps", "bidir", "partial_mps", "partial_bidir")
+ASYM_MPS_ARMS = ("bidir", "partial_mps", "partial_bidir")
+ROLLOUT_GATE_ARMS = ("scheduled", "bidir", "partial_bidir")
+ACTOR_YIELD_ARMS = ("bidir", "partial_bidir")
+
+
+def expected_client_cap(arm, role):
+    if arm in ASYM_MPS_ARMS:
+        return str(ACTOR_CLIENT_CAP if role == "actor" else ROLLOUT_CLIENT_CAP)
+    if arm in ("scheduled", "mps"):
+        return str(CLIENT_CAP)
+    return None
 
 
 def system_shape(arm):
@@ -36,7 +60,7 @@ def verify_role_receipts(directory, arm, uuids):
             if (row["uuid"].lower().removeprefix("gpu-") != uuid or row["role"] != role
                     or row["arm"] != arm or row["sm_count"] <= 0):
                 raise ValueError(f"Unexpected RLinf role placement: {row}")
-            expected_cap = str(CLIENT_CAP) if arm in ("scheduled", "mps") else None
+            expected_cap = expected_client_cap(arm, role)
             if row["client_cap"] != expected_cap:
                 raise ValueError(f"CUDA client cap differs: {row}")
         rows.extend(by_rank)
@@ -54,7 +78,7 @@ def run_system_training(root, arm, cmd, env):
     root = Path(root)
     directory = root / "rollout_counters"
     env = dict(env, ACCERL_SYSTEM_ARM=arm)
-    uses_mps = arm in ("scheduled", "mps")
+    uses_mps = arm in MPS_ARMS
     if uses_mps:
         auth = short.mps_agent.mps_authorization(short.MPS_AUTH)
         server = auth["server"]["pid"]
@@ -68,8 +92,18 @@ def run_system_training(root, arm, cmd, env):
         if list(cmd[:len(private)]) != private:
             raise ValueError("Unexpected training sandbox prefix")
         cmd = [*shared, *cmd[len(private):]]
-        env.update(CUDA_MPS_PIPE_DIRECTORY=shared_env["CUDA_MPS_PIPE_DIRECTORY"],
-                   CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=str(CLIENT_CAP))
+        if arm in ASYM_MPS_ARMS:
+            env.update(
+                CUDA_MPS_PIPE_DIRECTORY=shared_env["CUDA_MPS_PIPE_DIRECTORY"],
+                CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=str(ROLLOUT_CLIENT_CAP),
+                ACCERL_ACTOR_MPS_PERCENT=str(ACTOR_CLIENT_CAP),
+                ACCERL_ROLLOUT_MPS_PERCENT=str(ROLLOUT_CLIENT_CAP),
+            )
+        else:
+            env.update(
+                CUDA_MPS_PIPE_DIRECTORY=shared_env["CUDA_MPS_PIPE_DIRECTORY"],
+                CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=str(CLIENT_CAP),
+            )
 
     verified = False
     proof_deadline = None
@@ -81,7 +115,8 @@ def run_system_training(root, arm, cmd, env):
                 actors, rollouts = pids("actor"), pids("rollout")
                 coverage = short.role_coverage(devices, actors, rollouts)
                 if coverage["complete"]:
-                    short.record_workers(root, "mps_active_workers.json", coverage, owned, ipc, server, CLIENT_CAP)
+                    launch_cap = ROLLOUT_CLIENT_CAP if arm in ASYM_MPS_ARMS else CLIENT_CAP
+                    short.record_workers(root, "mps_active_workers.json", coverage, owned, ipc, server, launch_cap)
                     verified = True
                     break
                 if len(actors) == len(rollouts) == 4:
@@ -106,10 +141,20 @@ def run_system_training(root, arm, cmd, env):
         raise RuntimeError("Missing or changed host MPS identity")
     rows = verify_role_receipts(directory, arm, short.sp.GPU_UUIDS)
     receipt = dict(arm=arm, shape=system_shape(arm), gpu_roles=rows, mps_verified=verified)
-    if arm == "scheduled":
+    if arm in ROLLOUT_GATE_ARMS:
         decisions = [json.loads(line) for p in directory.glob("gate-rollout-*.jsonl") for line in p.read_text().splitlines()]
         if {r["rank"] for r in decisions} != set(range(4)):
             raise RuntimeError("Missing scheduler receipts from one or more rollout workers")
         receipt.update(decisions=len(decisions), gated_seconds=sum(r["wait_seconds"] for r in decisions),
                        engaged=any(r["wait_seconds"] > 0 for r in decisions))
+    if arm in ACTOR_YIELD_ARMS:
+        yield_rows = [json.loads(line) for p in directory.glob("gate-actor-yield-*.jsonl") for line in p.read_text().splitlines()]
+        if {r["rank"] for r in yield_rows} != set(range(4)):
+            raise RuntimeError("Missing bidirectional actor-yield receipts from one or more actor workers")
+        receipt.update(
+            actor_yield_steps=len(yield_rows),
+            actor_yield_events=sum(int(r.get("yield_events", 0)) for r in yield_rows),
+            actor_yield_seconds=sum(float(r.get("yield_total_s", 0.0)) for r in yield_rows),
+            actor_yield_engaged=any(int(r.get("yield_events", 0)) > 0 for r in yield_rows),
+        )
     short.sp.base_run.write_result(root / "system_resources.json", receipt)

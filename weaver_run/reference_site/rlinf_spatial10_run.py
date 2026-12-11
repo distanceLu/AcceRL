@@ -102,7 +102,12 @@ def training_config(mode):
 
 def verify_system_mode(system_arm, mode, task_ids, native_recipe):
     from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
-    expected = {"partial": "async224carry", "sync": "sync224full"}.get(system_arm, "async224full")
+    expected = {
+        "partial": "async224carry",
+        "partial_mps": "async224carry",
+        "partial_bidir": "async224carry",
+        "sync": "sync224full",
+    }.get(system_arm, "async224full")
     if mode == GRPO_MODE:
         expected = GRPO_MODE if system_arm == "sync" else "sync only"
     if system_arm not in SYSTEM_ARMS or mode != expected or not task_ids or native_recipe != "tuned":
@@ -1138,7 +1143,8 @@ def main():
     parser.add_argument("--final-eval-only", action="store_true")
     parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--task-ids")
-    parser.add_argument("--system-arm", choices=("scheduled", "mps", "colocated", "separated", "partial", "sync"))
+    from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
+    parser.add_argument("--system-arm", choices=SYSTEM_ARMS)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--intermediate-eval", action="store_true")
@@ -1451,6 +1457,18 @@ def main():
             saved_steps = reference_checkpoints(sched) if args.mode in TRAINING_MODES else [step_num]
             if args.match_generated_actions:
                 saved_steps = [item["global_step"] for item in matched]
+            # Keep optimizer states (dcp_checkpoint) only on the final milestone to avoid multi-run disk bloat.
+            from weaver_run.reference_site.rlinf_counters.matched import prune_nonfinal_optimizer_state
+            pruned_summary = {}
+            for step in saved_steps:
+                if step != step_num:
+                    ckpt_dir = root / training_config(args.mode) / "checkpoints" / f"global_step_{step}"
+                    pruned_summary[str(step)] = prune_nonfinal_optimizer_state(ckpt_dir)
+            if pruned_summary:
+                base_run.write_result(root / "nonfinal_dcp_pruned.json", {
+                    "final_step_retained": step_num,
+                    "pruned_steps": pruned_summary,
+                })
             counts_by_step = {}
             action_targets = None
             if args.mode in TRAINING_MODES:

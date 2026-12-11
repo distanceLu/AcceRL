@@ -41,7 +41,7 @@ DEFAULT_ARMS = (
 )
 
 
-def resolve_arm_spec(name: str, kind: str, exp_label: str | None, *, experiments_root: Path = EXPERIMENTS_ROOT) -> dict:
+def resolve_arm_spec(name: str, kind: str, exp_label: str | None, *, experiments_root: Path = EXPERIMENTS_ROOT, milestone: str = "480000") -> dict:
     if kind == "p0":
         return {
             "name": name,
@@ -53,13 +53,13 @@ def resolve_arm_spec(name: str, kind: str, exp_label: str | None, *, experiments
         }
     exp_dir = experiments_root / str(exp_label)
     if kind == "accerl":
-        m_dir = exp_dir / "formal_v3" / "training" / "action_milestones" / "480000"
+        m_dir = exp_dir / "formal_v3" / "training" / "action_milestones" / str(milestone)
         measure_path = m_dir / "measurement.json"
         weights_path = m_dir / "latest_weights.pt"
         if not measure_path.is_file() or not weights_path.is_file():
-            raise FileNotFoundError(f"Missing AcceRL 480k milestone in {m_dir}")
+            raise FileNotFoundError(f"Missing AcceRL {milestone} milestone in {m_dir}")
         measure = json.loads(measure_path.read_bytes())
-        orig_full = exp_dir / "frozen_actions_480000" / "public_p0_weaver_full.json"
+        orig_full = exp_dir / f"frozen_actions_{milestone}" / "public_p0_weaver_full.json"
         return {
             "name": name,
             "kind": "accerl",
@@ -93,11 +93,34 @@ def resolve_arm_spec(name: str, kind: str, exp_label: str | None, *, experiments
 
 def parse_arms(arms_arg: str | None, *, experiments_root: Path = EXPERIMENTS_ROOT) -> list[dict]:
     catalog = {name: (kind, exp) for name, kind, exp in DEFAULT_ARMS}
-    selected_names = [a.strip() for a in arms_arg.split(",") if a.strip()] if arms_arg else [x[0] for x in DEFAULT_ARMS]
-    unknown = [n for n in selected_names if n not in catalog]
-    if unknown:
-        raise ValueError(f"Unknown unified-eval arm(s): {unknown}; choices={list(catalog)}")
-    return [resolve_arm_spec(n, *catalog[n], experiments_root=experiments_root) for n in selected_names]
+    selected_tokens = [a.strip() for a in arms_arg.split(",") if a.strip()] if arms_arg else [x[0] for x in DEFAULT_ARMS]
+    specs = []
+    seen = set()
+    for token in selected_tokens:
+        if "=" in token:
+            alias, rest = token.split("=", 1)
+            alias = alias.strip()
+            if not alias or ":" not in rest:
+                raise ValueError(f"Invalid custom unified-eval arm spec {token!r}; expected alias=accerl:label[@milestone] or alias=rlinf:label")
+            kind, target = rest.split(":", 1)
+            kind = kind.strip()
+            target = target.strip()
+            milestone = "480000"
+            if "@" in target:
+                target, milestone = target.split("@", 1)
+                target, milestone = target.strip(), milestone.strip()
+            if kind not in ("accerl", "rlinf") or not target or not milestone.isdigit():
+                raise ValueError(f"Invalid custom unified-eval arm spec {token!r}")
+            spec = resolve_arm_spec(alias, kind, target, experiments_root=experiments_root, milestone=milestone)
+        else:
+            if token not in catalog:
+                raise ValueError(f"Unknown unified-eval arm(s): {[token]}; choices={list(catalog)}")
+            spec = resolve_arm_spec(token, *catalog[token], experiments_root=experiments_root)
+        if spec["name"] in seen:
+            raise ValueError(f"Duplicate unified-eval arm name: {spec['name']!r}")
+        seen.add(spec["name"])
+        specs.append(spec)
+    return specs
 
 
 def _case_signature(rows: list[dict]) -> dict:

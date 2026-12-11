@@ -462,5 +462,59 @@ class Zero2DistributedYieldGlooTests(unittest.TestCase):
             mp.spawn(_run_zero2_lockstep_yield_gloo_rank, args=(store_uri,), nprocs=2, join=True)
 
 
+class FreezeVitAndLmHeadEpsTests(unittest.TestCase):
+    def test_ddp_engine_supports_separate_lm_head_adam_eps_group(self):
+        class _TwoHeadPolicy(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lora = torch.nn.Linear(4, 4, bias=False)
+                self.lm_head = torch.nn.Linear(4, 4, bias=False)
+                self.value_head = torch.nn.Linear(4, 1, bias=False)
+
+            def get_parameter_groups(self, *, lm_head_eps=None):
+                groups = [{"name": "policy", "params": list(self.lora.parameters())}]
+                if lm_head_eps is not None:
+                    groups.append({"name": "policy_lm_head", "params": list(self.lm_head.parameters()), "eps": float(lm_head_eps)})
+                else:
+                    groups[0]["params"].extend(list(self.lm_head.parameters()))
+                groups.append({"name": "value", "params": list(self.value_head.parameters())})
+                return groups
+
+        from weaver_run.engine.ddp_engine import PolicyDDPEngine
+        mod = _TwoHeadPolicy()
+        eng = PolicyDDPEngine(
+            mod, micro_batch=2, accumulation_steps=2, policy_lr=2.5e-5, value_lr=1e-4,
+            bf16=False, use_fused=False, lm_head_eps=1e-5,
+        )
+        names_and_eps = [(pg["name"], pg["eps"], pg["lr"]) for pg in eng.optimizer.param_groups]
+        self.assertEqual(names_and_eps, [
+            ("policy", 1e-8, 2.5e-5),
+            ("policy_lm_head", 1e-5, 2.5e-5),
+            ("value", 1e-8, 1e-4),
+        ])
+        x = torch.randn(2, 4)
+        for _ in range(2):
+            loss = mod.lm_head(mod.lora(x)).sum() + mod.value_head(x).sum()
+            eng.backward(loss)
+            eng.step()
+        self.assertEqual(eng.global_steps, 1)
+
+    def test_rollout_options_validate_freeze_vit_and_lm_head_eps(self):
+        from weaver_run import launch
+        opts = launch.rollout_options(
+            True, real_workers=12, no_micro_cache_trim=True, rollout_inventory_gate=True,
+            trajectory_jit=True, real_sampling="uniform_blocks", freeze_vit=True, lm_head_adam_eps=1e-5,
+        )
+        self.assertTrue(opts["freeze_vit"])
+        self.assertAlmostEqual(opts["lm_head_adam_eps"], 1e-5)
+        argv = launch.rollout_arguments(**opts)
+        self.assertIn("--freeze-vit", argv)
+        self.assertEqual(argv[argv.index("--lm-head-adam-eps") + 1], "1e-05")
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, trajectory_jit=False, freeze_vit=True)
+        with self.assertRaises(ValueError):
+            launch.rollout_options(True, trajectory_jit=True, lm_head_adam_eps=0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

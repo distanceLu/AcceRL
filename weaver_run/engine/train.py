@@ -3178,10 +3178,20 @@ class TrainerActor(TrainerActorCom):
                             dist.broadcast(tensor.data, src=0)
             self.base_model = model
 
-            param_groups = self.base_model.get_parameter_groups()
+            raw_lm_eps = os.environ.get("ACCERL_LM_HEAD_ADAM_EPS")
+            lm_head_eps = float(raw_lm_eps) if raw_lm_eps not in (None, "") else None
+            param_groups = (
+                self.base_model.get_parameter_groups(lm_head_eps=lm_head_eps)
+                if lm_head_eps is not None
+                else self.base_model.get_parameter_groups()
+            )
             optimizer_params = [
-                {"params": pg["params"], "name": pg["name"],
-                 "lr": self.policy_lr if pg["name"] == "policy" else self.value_lr}
+                {
+                    "params": pg["params"],
+                    "name": pg["name"],
+                    "lr": self.policy_lr if pg["name"] in ("policy", "policy_lm_head") else self.value_lr,
+                    **({"eps": float(pg["eps"])} if "eps" in pg else {}),
+                }
                 for pg in param_groups
             ]
 
@@ -3224,6 +3234,7 @@ class TrainerActor(TrainerActorCom):
                     value_lr=self.value_lr,
                     bf16=self.use_bf16,
                     gradient_clipping=1.0,
+                    lm_head_eps=lm_head_eps,
                 )
                 self.optimizer = self.model.optimizer
                 print(f"TrainerActor Rank {self.rank}: Actor PyTorch DDP + FusedAdamW engine (bf16) 初始化完成。")
@@ -4013,7 +4024,7 @@ class TrainerActor(TrainerActorCom):
         for param_group in self.optimizer.param_groups:
             if param_group['name'] == 'value':
                 param_group['lr'] = value_lr; current_lrs['value'] = value_lr
-            elif param_group['name'] == 'policy':
+            elif param_group['name'] in ('policy', 'policy_lm_head'):
                 param_group['lr'] = policy_lr; current_lrs['policy'] = policy_lr
 
         current_batch = self.next_ready_batch
@@ -4407,7 +4418,7 @@ class TrainerActor(TrainerActorCom):
         for param_group in self.optimizer.param_groups:
             if param_group['name'] == 'value':
                 param_group['lr'] = value_lr; current_lrs['value'] = value_lr
-            elif param_group['name'] == 'policy':
+            elif param_group['name'] in ('policy', 'policy_lm_head'):
                 param_group['lr'] = policy_lr; current_lrs['policy'] = policy_lr
 
         current_batch = self.next_ready_batch

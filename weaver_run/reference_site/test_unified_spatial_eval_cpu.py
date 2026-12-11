@@ -212,6 +212,19 @@ class UnifiedEvalSpecTests(unittest.TestCase):
             self.assertEqual(rep["original_greedy_wins"], 1)
             self.assertEqual(rep["unified_greedy_wins"], 1)
 
+            # Custom inline arm specs with explicit milestone support
+            m960 = root / "exp_accerl" / "formal_v3" / "training" / "action_milestones" / "960000"
+            m960.mkdir(parents=True)
+            (m960 / "measurement.json").write_text(json.dumps({"policy_step": 820, "known_action_steps": 960000}))
+            (m960 / "latest_weights.pt").write_bytes(b"stub960")
+            parsed = unified.parse_arms(
+                "p0_public_sft,a960=accerl:exp_accerl@960000,r480=rlinf:exp_rlinf",
+                experiments_root=root,
+            )
+            self.assertEqual([p["name"] for p in parsed], ["p0_public_sft", "a960", "r480"])
+            self.assertEqual(parsed[1]["policy_step"], 820)
+            self.assertEqual(parsed[2]["policy_step"], 101)
+
 
 if __name__ == "__main__":
     unittest.main()

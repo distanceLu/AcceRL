@@ -1,11 +1,26 @@
 """Use native RLinf optimizer boundaries and its checkpoint writer for an action budget."""
 import json
 import os
+import shutil
 import time
 from functools import wraps
 from pathlib import Path
 
 WALLCLOCK_MINUTES = (30, 60, 90, 120)
+
+
+def prune_nonfinal_optimizer_state(checkpoint_dir: Path) -> dict:
+    """Keep full_weights.pt for evaluation, but remove intermediate dcp_checkpoint optimizer state."""
+    checkpoint_dir = Path(checkpoint_dir)
+    full_weights = checkpoint_dir / "actor" / "model_state_dict" / "full_weights.pt"
+    dcp_dir = checkpoint_dir / "actor" / "dcp_checkpoint"
+    if not full_weights.is_file() or full_weights.stat().st_size <= 0:
+        return {"pruned_dcp": False, "freed_bytes": 0, "reason": "missing_full_weights"}
+    if not dcp_dir.is_dir():
+        return {"pruned_dcp": False, "freed_bytes": 0, "reason": "no_dcp_dir"}
+    freed = sum(p.stat().st_size for p in dcp_dir.rglob("*") if p.is_file())
+    shutil.rmtree(dcp_dir)
+    return {"pruned_dcp": True, "freed_bytes": int(freed)}
 
 
 def crossed_wall_minutes(start_ns, previous_ns, current_ns):
@@ -36,11 +51,16 @@ def verify_native_hooks(mode, training_seed, *, system_arm=None):
                        "assert Path(Rollout.predict.__wrapped__.__code__.co_filename).name == 'matched.py'; ")
         else:
             script += "assert Path(Rollout.predict.__code__.co_filename).name == 'matched.py'; "
-    if system_arm == "scheduled":
+    if system_arm in ("scheduled", "bidir", "partial_bidir"):
         script += ("from rlinf.workers.actor.async_ppo_fsdp_worker import AsyncPPOEmbodiedFSDPActor as Actor; "
                    "from rlinf.workers.rollout.hf.async_huggingface_worker import AsyncMultiStepRolloutWorker as AsyncRollout; "
                    "assert Actor.run_training.__code__.co_name == 'train_with_receipt'; "
                    "assert AsyncRollout.recv_from.__code__.co_name == 'governed_receive'; ")
+    if system_arm in ("bidir", "partial_bidir"):
+        script += ("assert Actor.before_micro_batch.__code__.co_name == 'yielding_before_micro_batch'; ")
+    if system_arm in ("bidir", "partial_mps", "partial_bidir"):
+        script += ("from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor as BaseActor; "
+                   "assert BaseActor.__init__.__code__.co_name == 'mps_capped_init'; ")
     subprocess.run([sys.executable, "-B", "-c", script + "assert not torch.cuda.is_initialized()"],
                    env=env, check=True)
 
@@ -137,11 +157,26 @@ def install_runner(module, mode, target, directory):
         minutes = crossed_wall_minutes(clock_start, previous_cutoff, cutoff) if clock_start is not None else []
         at_cap = step == runner.max_steps
         saved = bool(crossed or minutes or at_cap)
+        is_final = bool(at_cap or (WALLCLOCK_MINUTES[-1] in minutes if clock_start is not None else actions >= target))
+        prune_info = None
         if saved:
             save(runner)
+            if not is_final:
+                ckpt_dir = (
+                    Path(runner.cfg.runner.logger.log_path)
+                    / str(runner.cfg.runner.logger.experiment_name)
+                    / "checkpoints"
+                    / f"global_step_{step}"
+                )
+                prune_info = prune_nonfinal_optimizer_state(ckpt_dir)
         row = dict(global_step=step, update_completed_ns=cutoff, previous_update_actions=previous,
                    generated_valid_actions=actions, crossed_targets=crossed, saved=saved,
                    safety_cap=at_cap, mode=mode)
+        if prune_info is not None:
+            row["pruned_nonfinal_dcp"] = bool(prune_info["pruned_dcp"])
+            row["pruned_dcp_bytes"] = int(prune_info["freed_bytes"])
+        elif saved and is_final:
+            row["retained_final_optimizer_state"] = True
         if clock_start is not None:
             row["crossed_wall_minutes"] = minutes
             if saved:

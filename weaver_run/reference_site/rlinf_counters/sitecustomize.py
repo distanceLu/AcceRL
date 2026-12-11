@@ -24,7 +24,11 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                          else "rlinf.runners.embodied_runner")
     system_arm = os.environ.get("ACCERL_SYSTEM_ARM")
     rollout_module = "rlinf.workers.rollout.hf.huggingface_worker" if "ACCERL_TRAINING_SEED" in os.environ or system_arm else None
-    async_rollout_module = "rlinf.workers.rollout.hf.async_huggingface_worker" if system_arm == "scheduled" else None
+    async_rollout_module = (
+        "rlinf.workers.rollout.hf.async_huggingface_worker"
+        if system_arm in ("scheduled", "bidir", "partial_bidir")
+        else None
+    )
 
     class CounterImports:
         def find_spec(self, fullname, path, target=None):
@@ -50,7 +54,9 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                         from matched import seed_rollout_worker
                         seed_rollout_worker(module.MultiStepRolloutWorker)
                     if system_arm:
-                        from system_gate import record_role_method
+                        from system_gate import install_role_mps_init, record_role_method
+                        if system_arm in ("bidir", "partial_mps", "partial_bidir"):
+                            install_role_mps_init(module.MultiStepRolloutWorker, "rollout")
                         record_role_method(module.MultiStepRolloutWorker, "predict", "rollout")
                     return
                 if fullname == async_rollout_module:
@@ -66,11 +72,15 @@ if os.environ.get("ACCERL_ROLLOUT_COUNTER_DIR"):
                 for observer in observers:
                     getattr(counts, observer)(getattr(module, name))
                 if system_arm and "observe_training" in observers:
-                    from system_gate import record_role_method
+                    from system_gate import install_actor_gate, install_role_mps_init, record_role_method
+                    if system_arm in ("bidir", "partial_mps", "partial_bidir") and name == "EmbodiedFSDPActor":
+                        install_role_mps_init(getattr(module, name), "actor")
                     record_role_method(getattr(module, name), "run_training", "actor")
-                    if system_arm == "scheduled" and name == "AsyncPPOEmbodiedFSDPActor":
-                        from system_gate import install_actor_gate
-                        install_actor_gate(getattr(module, name))
+                    if system_arm in ("scheduled", "bidir", "partial_bidir") and name == "AsyncPPOEmbodiedFSDPActor":
+                        install_actor_gate(
+                            getattr(module, name),
+                            enable_bidir_yield=(system_arm in ("bidir", "partial_bidir")),
+                        )
             spec.loader.exec_module = install
             return spec
 

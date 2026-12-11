@@ -62,6 +62,7 @@ class PolicyDDPEngine(torch.nn.Module):
         gradient_clipping=1.0,
         world_size=None,
         use_fused=None,
+        lm_head_eps=None,
     ):
         super().__init__()
         if type(micro_batch) is not int or micro_batch < 1:
@@ -85,14 +86,18 @@ class PolicyDDPEngine(torch.nn.Module):
         self._gas = int(accumulation_steps)
         self._global_batch = self._micro_batch * self._gas * self.dp_world_size
 
-        raw_groups = module.get_parameter_groups()
+        raw_groups = (
+            module.get_parameter_groups(lm_head_eps=lm_head_eps)
+            if lm_head_eps is not None
+            else module.get_parameter_groups()
+        )
         self._trainable_params = []
         self._master_params = []
         master_groups = []
         device = None
         for pg in raw_groups:
             name = pg["name"]
-            lr = float(policy_lr if name == "policy" else value_lr)
+            lr = float(policy_lr if name in ("policy", "policy_lm_head") else value_lr)
             group_masters = []
             for param in pg["params"]:
                 if not param.requires_grad:
@@ -105,7 +110,10 @@ class PolicyDDPEngine(torch.nn.Module):
                 self._trainable_params.append(param)
                 self._master_params.append(master)
                 group_masters.append(master)
-            master_groups.append({"name": name, "params": group_masters, "lr": lr})
+            entry = {"name": name, "params": group_masters, "lr": lr}
+            if "eps" in pg:
+                entry["eps"] = float(pg["eps"])
+            master_groups.append(entry)
 
         if not self._trainable_params:
             raise ValueError("PolicyDDPEngine found no trainable parameters")
