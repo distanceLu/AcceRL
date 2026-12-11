@@ -201,6 +201,33 @@ def _precompute(owner, segments, bundles, device, counters, context_micro):
     return result
 
 
+def compute_trainer_yield_plan(inventory, *, enabled, num_micros,
+                               max_per_micro_s=0.25, max_per_update_s=1.25):
+    """Deterministic lockstep micro-yield plan when Replay inventory is at starvation risk.
+
+    3-band hysteresis companion to rollout_inventory_gate:
+    - Band 1 (surplus): rollout_inventory_gate pauses new rollout admission.
+    - Band 2 (balanced: eligible_next >= batch and next_two_versions_ready): zero yield.
+    - Band 3 (starvation risk: eligible_next < batch or not next_two_versions_ready):
+      brief synchronized microstep yield so colocated rollout inference clears promptly.
+    """
+    if not enabled or not isinstance(inventory, dict) or num_micros <= 1:
+        return False, 0, 0.0
+    batch = int(inventory.get('batch_size') or 0)
+    eligible_next = int(inventory.get('eligible_next') or 0)
+    next_two_ready = bool(inventory.get('next_two_versions_ready', True))
+    if batch <= 0 or (eligible_next >= batch and next_two_ready):
+        return False, 0, 0.0
+    deficit = max(0.0, min(1.0, float(batch - eligible_next) / float(batch)))
+    if not next_two_ready:
+        deficit = max(deficit, 0.35)
+    interior = int(num_micros) - 1
+    per_micro_s = min(float(max_per_micro_s), float(max_per_update_s) / float(interior), float(max_per_micro_s) * deficit)
+    if per_micro_s <= 0.0:
+        return False, 0, 0.0
+    return True, interior, round(per_micro_s, 6)
+
+
 def run_jit_policy_update(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_end, trim,
                           original_denominators=None, context_timer=None, config=None,
                           paired_micro=None, before_optimizer_step=None):
@@ -301,10 +328,19 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     expected = ema.updates
     before_steps, before_skips = int(owner.model.global_steps), int(owner.model.skipped_steps)
     allow_distributed_deferred = os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE') == '1'
+    trainer_yield_gate = os.environ.get('ACCERL_TRAINER_YIELD_GATE') == '1'
+    engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
+    if trainer_yield_gate and engine_comm_in_backward:
+        raise ValueError('ACCERL_TRAINER_YIELD_GATE=1 requires a backward-communication-free backend (policy_backend=ddp)')
+    admission_inv = owner.capture_policy_metadata.get('admission_inventory')
+    yield_triggered, yield_micro_count, yield_per_micro_s = compute_trainer_yield_plan(
+        admission_inv, enabled=trainer_yield_gate, num_micros=len(bundles)
+    )
     recipe_state = ema.mean.new_tensor([expected, version, len(bundles), micro, before_steps, before_skips,
         ema.beta, ema.scale_floor, ('optimizer_window','ema_zscore','ema_rms').index(config.advantage_norm),
         ('trainer_separate','fused').index(config.jit_gae_mode), owner.capture_policy_metadata['fresh_versions'][1],
-        config.policy_sampling == 'imagined_trajectories', fast, allow_distributed_deferred])
+        config.policy_sampling == 'imagined_trajectories', fast, allow_distributed_deferred,
+        trainer_yield_gate, int(round(yield_per_micro_s * 1_000_000))])
     _same_state(torch.cat((torch.stack((ema.mean, ema.variance)), recipe_state)))
     counters = dict(context_only_states=0, prepass_selected_and_context_states=0,
                     no_grad_forward_calls=0, selected_grad_states=0, selected_grad_forward_calls=0,
@@ -337,15 +373,17 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     # during microstep backward), making deferred boundary voting deadlock-free.
     # Opt-in ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE=1 also enables deferred
     # voting for ZeRO-2.
-    engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
     distributed_world = _distributed() and dist.get_world_size() > 1
     distributed_backward = distributed_world and engine_comm_in_backward
     deferred_vote = (fast and probe is None
                      and (not distributed_backward or allow_distributed_deferred)
                      and os.environ.get('ACCERL_DEFERRED_FORWARD_VOTE', '1') != '0')
+    post_backward_deferred_vote = deferred_vote and (not engine_comm_in_backward)
     deferred_failed = torch.zeros((), dtype=torch.int32, device=device) if deferred_vote else None
     deferred_error = None
     last_bundle = len(bundles) - 1
+    trainer_yield_total_s = 0.0
+    trainer_yield_actual_count = 0
     prepass_s = time.monotonic()-started
     for number,bundle in enumerate(bundles):
         indices = list(bundle.selected)
@@ -416,25 +454,38 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                     except Exception as exc:
                         deferred_error = exc
                         deferred_failed = torch.ones((), dtype=torch.int32, device=device)
-                if number == last_bundle:
+                if number == last_bundle and not post_backward_deferred_vote:
                     vote_started = time.monotonic()
                     _sum(deferred_failed)
                     any_failed = bool(deferred_failed)
                     owner._jit_times['forward_vote_host_wait_s'] += time.monotonic() - vote_started
                     if any_failed:
                         raise RuntimeError('JIT rank preparation/forward failed or nonfinite; stop the rank group') from deferred_error
-                elif deferred_error is not None:
+                elif deferred_error is not None and number < last_bundle:
                     micro_end(owner,capture,owner.model)
                     continue
             else:
                 loss,metric,advantage,target = _checked(forward, device,
                     valid=lambda rows:torch.stack([torch.isfinite(t).all() for t in rows]).all(), probe=probe,
                     timings=owner._jit_times, forward_context=(owner.rank, version + 1, number))
-            sums += raw_sums(advantage)
-            metrics.append(metric)
-            receipt_tensors.append(torch.stack((advantage,target),dim=1))
-            receipt_indices.extend(indices)
-            backward_start=time.monotonic();owner.model.backward(loss)
+            if deferred_error is None:
+                sums += raw_sums(advantage)
+                metrics.append(metric)
+                receipt_tensors.append(torch.stack((advantage,target),dim=1))
+                receipt_indices.extend(indices)
+                backward_start=time.monotonic();owner.model.backward(loss)
+            else:
+                backward_start=time.monotonic()
+            if number == last_bundle and post_backward_deferred_vote:
+                vote_started = time.monotonic()
+                _sum(deferred_failed)
+                any_failed = bool(deferred_failed)
+                vote_elapsed = time.monotonic() - vote_started
+                owner._jit_times['forward_vote_host_wait_s'] += vote_elapsed
+                if any_failed:
+                    if hasattr(owner.model, 'zero_grad'):
+                        owner.model.zero_grad(set_to_none=True)
+                    raise RuntimeError('JIT rank preparation/forward failed or nonfinite; stop the rank group') from deferred_error
             if before_optimizer_step is not None and number == last_bundle:
                 # ZeRO-2 exposes reduced GAS partitions here and releases them in step().
                 _checked(before_optimizer_step, device)
@@ -444,11 +495,21 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             owner.model.step()
             if probe is not None:
                 probe.mark('backward_done')
-            owner._jit_times['backward_step_host_call_wall_s']+=time.monotonic()-backward_start
+            step_wall = time.monotonic() - backward_start
+            if number == last_bundle and post_backward_deferred_vote:
+                step_wall = max(0.0, step_wall - vote_elapsed)
+            owner._jit_times['backward_step_host_call_wall_s'] += step_wall
             successful = max(0,int(owner.model.global_steps)-old_steps-int(owner.model.skipped_steps)+old_skips)
             counters['selected_grad_states'] += micro
             counters['selected_grad_forward_calls'] += 1
             del loss,advantage,target,metric
+            if yield_per_micro_s > 0.0 and number < last_bundle:
+                y_start = time.monotonic()
+                if torch.device(device).type == 'cuda':
+                    torch.cuda.current_stream(device).synchronize()
+                time.sleep(yield_per_micro_s)
+                trainer_yield_total_s += time.monotonic() - y_start
+                trainer_yield_actual_count += 1
         except BaseException as error:
             micro_end(owner,capture,owner.model,error=error)
             raise
@@ -502,8 +563,15 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         initialization_prepass=bool(need_prepass), fast_jit_boundaries=fast, batched_window_context=batched_context,
         deferred_forward_vote=deferred_vote,
         distributed_deferred_forward_vote=bool(deferred_vote and distributed_world),
+        post_backward_deferred_forward_vote=bool(post_backward_deferred_vote),
         policy_backend=getattr(owner.model, 'backend', 'deepspeed_zero2'),
         engine_communicates_during_backward=engine_comm_in_backward,
+        trainer_yield_gate_enabled=bool(trainer_yield_gate),
+        trainer_yield_triggered=bool(yield_triggered),
+        trainer_yield_micro_count=int(trainer_yield_actual_count),
+        trainer_yield_total_s=float(trainer_yield_total_s),
+        admission_eligible_next=admission_inv.get('eligible_next') if isinstance(admission_inv, dict) else None,
+        admission_next_two_versions_ready=admission_inv.get('next_two_versions_ready') if isinstance(admission_inv, dict) else None,
         train_micro=micro, gradient_accumulation=len(bundles),
         packed_readback_host_wall_s=packed_readback_s, idle_trim_host_wall_s=idle_trim_s,
         selected_micro_prefetch=prefetch.receipt if prefetch is not None else None,

@@ -334,6 +334,8 @@ def add_rollout_arguments(parser):
                         help='Distributed training backend for model-free trajectory JIT Policy (zero2 or ddp with no_sync + fused AdamW).')
     parser.add_argument('--flat-ipc-weights', action='store_true',
                         help='With --trajectory-jit --no-micro-cache-trim, publish Policy weights through one persistent contiguous CUDA IPC buffer with periodic SHA-256 audits.')
+    parser.add_argument('--trainer-yield-gate', action='store_true',
+                        help='With --policy-backend ddp, briefly yield at interior microstep boundaries when Replay inventory enters starvation risk (bidirectional scheduling).')
     parser.add_argument('--policy-lr-decay-steps', type=int, default=None,
                         help='Override cosine decay horizon (in optimizer updates) for policy_lr in model-free training.')
     parser.add_argument('--policy-lr-min-ratio', type=float, default=None,
@@ -349,7 +351,7 @@ def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_poli
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+                    *, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
@@ -411,6 +413,9 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(type(flat_ipc_weights) is bool, 'flat_ipc_weights must be bool')
     require(not flat_ipc_weights or (model_free and trajectory_jit and no_micro_cache_trim),
             '--flat-ipc-weights requires --model-free, --trajectory-jit, and --no-micro-cache-trim')
+    require(type(trainer_yield_gate) is bool, 'trainer_yield_gate must be bool')
+    require(not trainer_yield_gate or (model_free and trajectory_jit and policy_backend == 'ddp'),
+            '--trainer-yield-gate requires --model-free, --trajectory-jit, and --policy-backend ddp')
     require(policy_lr_decay_steps is None
             or (type(policy_lr_decay_steps) is int and policy_lr_decay_steps > policy_train_start_step and model_free),
             '--policy-lr-decay-steps must be an integer greater than policy_train_start_step and requires --model-free')
@@ -480,6 +485,8 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['policy_backend'] = policy_backend
     if flat_ipc_weights:
         explicit['flat_ipc_weights'] = True
+    if trainer_yield_gate:
+        explicit['trainer_yield_gate'] = True
     if policy_lr_decay_steps is not None:
         explicit['policy_lr_decay_steps'] = policy_lr_decay_steps
     if policy_lr_min_ratio is not None:
@@ -488,7 +495,7 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
@@ -538,6 +545,8 @@ def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_invento
         args.extend(['--policy-backend', policy_backend])
     if flat_ipc_weights:
         args.append('--flat-ipc-weights')
+    if trainer_yield_gate:
+        args.append('--trainer-yield-gate')
     if policy_lr_decay_steps is not None:
         args.extend(['--policy-lr-decay-steps', str(policy_lr_decay_steps)])
     if policy_lr_min_ratio is not None:

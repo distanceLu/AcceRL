@@ -812,7 +812,10 @@ def _isolated_engine_path(root):
 
 
 def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
-                               greedy_only=False, deadline_unix=None, task_ids=None):
+                               greedy_only=False, deadline_unix=None, task_ids=None,
+                               rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32):
+    if weights is not None and rlinf_weights is not None:
+        raise ValueError("Supply at most one of weights or rlinf_weights")
     if task_ids is not None:
         from weaver_run.reference_site.rlinf_counters.paper_task_subset import parse_task_ids
         task_ids = parse_task_ids(task_ids)
@@ -878,6 +881,11 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
             env["PYTHONPATH"] = engine_path
         if weights is not None:
             cmd += ["--weights", str(weights), "--policy-step", str(policy_step)]
+        elif rlinf_weights is not None:
+            cmd += ["--rlinf-full-weights", str(rlinf_weights),
+                    "--rlinf-lora-rank", str(int(rlinf_lora_rank)),
+                    "--rlinf-lora-alpha", str(int(rlinf_lora_alpha)),
+                    "--policy-step", str(policy_step)]
         timeout = None
         if deadline_unix is not None:
             timeout = int(deadline_unix - time.time())
@@ -890,7 +898,7 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
     with ThreadPoolExecutor(max_workers=4) as pool:
         shard_paths = list(pool.map(run_shard, reference or range(4)))
     merged = merge_eval_shards(shard_paths, modes)
-    if weights is not None or task_ids is not None:
+    if weights is not None or rlinf_weights is not None or task_ids is not None:
         wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes
                   and (task_ids is None or row["task_id"] in task_ids)}
         rows = merged["rows"]

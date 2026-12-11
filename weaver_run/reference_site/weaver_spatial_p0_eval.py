@@ -101,10 +101,16 @@ def main():
     parser.add_argument("--stage1c-reference", type=Path)
     parser.add_argument("--mujoco-337-package", type=Path)
     parser.add_argument("--weights", type=Path, help="Optional immutable WEAVER training policy snapshot")
+    parser.add_argument("--rlinf-full-weights", type=Path, help="Optional RLinf PPO/GRPO full_weights.pt checkpoint")
+    parser.add_argument("--rlinf-lora-rank", type=int, default=32)
+    parser.add_argument("--rlinf-lora-alpha", type=int, default=32)
     parser.add_argument("--policy-step", type=int, default=0)
     args = parser.parse_args()
-    if (args.weights is None) != (args.policy_step == 0) or args.policy_step < 0:
-        parser.error("Supply --weights and a positive --policy-step together for a trained policy")
+    if args.weights is not None and args.rlinf_full_weights is not None:
+        parser.error("Supply at most one of --weights or --rlinf-full-weights")
+    has_trained = (args.weights is not None) or (args.rlinf_full_weights is not None)
+    if (not has_trained) != (args.policy_step == 0) or args.policy_step < 0:
+        parser.error("Supply --weights or --rlinf-full-weights together with a positive --policy-step")
 
     weaver_root = args.weaver_root.resolve()
     sys.path.insert(0, str(weaver_root))
@@ -214,6 +220,16 @@ def main():
             raise ValueError("Training snapshot differs from the public Spatial single-camera BF16 policy recipe")
         identity.update(weights_path=descriptor["path"], weights_sha256=descriptor["sha256"],
                         policy_step=args.policy_step, training_run_id=metadata["training_run_id"])
+    rlinf_weights_sha = None
+    if args.rlinf_full_weights:
+        from weaver_run.reference_site.rlinf_weight_bridge import _file_sha256
+        rlinf_path = args.rlinf_full_weights.resolve()
+        if not rlinf_path.is_file():
+            raise FileNotFoundError(f"RLinf checkpoint missing: {rlinf_path}")
+        rlinf_weights_sha = _file_sha256(rlinf_path)
+        identity.update(rlinf_weights_path=str(rlinf_path), rlinf_weights_sha256=rlinf_weights_sha,
+                        rlinf_lora_rank=int(args.rlinf_lora_rank), rlinf_lora_alpha=int(args.rlinf_lora_alpha),
+                        policy_step=args.policy_step)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = dict(identity=identity, gpu=gpu, complete=False, rows=[])
     if args.output.exists():
@@ -250,6 +266,15 @@ def main():
         dtype = torch.bfloat16
         model = ActorCritic(cfg, torch_dtype=dtype).cuda().eval()
         model.requires_grad_(False)
+        if args.rlinf_full_weights:
+            from weaver_run.reference_site.rlinf_weight_bridge import load_rlinf_weights_into_actor_critic
+            load_audit = load_rlinf_weights_into_actor_critic(
+                args.rlinf_full_weights,
+                model,
+                lora_rank=int(args.rlinf_lora_rank),
+                lora_alpha=int(args.rlinf_lora_alpha),
+            )
+            result["load_audit"] = load_audit
     if cfg.unnorm_key not in model.vla.norm_stats:
         raise ValueError(f"Pretrained base model lacks norm_stats for {cfg.unnorm_key!r}")
 
