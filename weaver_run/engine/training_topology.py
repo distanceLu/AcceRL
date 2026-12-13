@@ -98,6 +98,7 @@ def ray_init_options(bindings, layout=DUAL_LAYOUT, active_kinds=None, inference_
                                                  "ACCERL_FLAT_IPC_WEIGHTS",
                                                  "ACCERL_FLAT_IPC_AUDIT_EVERY",
                                                  "ACCERL_TRAINER_YIELD_GATE",
+                                                 "ACCERL_TRAINER_YIELD_CONTROL",
                                                  "ACCERL_POLICY_LR_DECAY_STEPS",
                                                  "ACCERL_POLICY_LR_MIN_RATIO")
                if kinds == ("policy",) and os.environ.get(key)},

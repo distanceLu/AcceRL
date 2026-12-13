@@ -104,6 +104,11 @@ def main():
     if trainer_yield == '1' and not (
             args.model_free and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'):
         raise ValueError('ACCERL_TRAINER_YIELD_GATE=1 requires model-free trajectory JIT')
+    control = os.environ.get('ACCERL_TRAINER_YIELD_CONTROL')
+    if control is not None and not (
+            control in ('fixed', 'threshold') and trainer_yield == '0' and jit_micro == '24'
+            and os.environ.get('ACCERL_ROLLOUT_INVENTORY_GATE') == '1'):
+        raise ValueError('Trainer yield controls require m24 with only the rollout inventory gate')
     decay_steps = os.environ.get('ACCERL_POLICY_LR_DECAY_STEPS')
     if decay_steps not in (None, ''):
         if not args.model_free or int(decay_steps) <= args.policy_train_start_step:

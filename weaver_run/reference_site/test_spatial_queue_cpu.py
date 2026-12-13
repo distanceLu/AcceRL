@@ -16,6 +16,45 @@ sys.path.insert(0, str(ENGINE))
 
 
 class SpatialQueueTest(unittest.TestCase):
+    def test_three_task_short_run_retains_budget_and_skips_paired_p0(self):
+        from spatial_startup_probe import RECIPE
+        from weaver_run.reference_site.queue_wrapper import training_entry
+        with patch.dict(sys.modules, {'training_entry': training_entry}):
+            from weaver_run.reference_site.queue_wrapper import queue_entry
+        repo = Path(__file__).resolve().parents[2]
+        subset = dict(RECIPE, training_seed=41, train_task_ids=(5, 7, 8))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'mps.json').write_bytes(b'{}')
+            with (patch.object(cli, 'PARENT', root),
+                  patch.dict(cli.PROFILES, {'restore': {'mps_receipt': cli.digest(b'{}')}}),
+                  patch.object(cli, 'revision', return_value='a' * 40)):
+                for changed in (dict(policy_action_budget=1_000_000), dict(spatial_startup_probe=True),
+                                dict(real_env_step_budget=2_640_000)):
+                    with self.assertRaises(ValueError):
+                        cli.make_spec('restore', 'invalid', root, root, checkout=repo, **dict(subset, **changed))
+                record = cli.make_spec('restore', 'tri', root, root, checkout=repo, **subset,
+                                       jit_train_micro=24, trainer_yield_control='fixed')
+            self.assertEqual(record['action_milestones'], [])
+            self.assertEqual(record['policy_action_budget'], 1_000_000)
+            self.assertEqual(record['real_env_step_budget'], 11_000_000)
+            self.assertEqual(record['job']['timeout_seconds'], 1680)
+            self.assertEqual(record['pipeline']['train_task_ids'], [5, 7, 8])
+            self.assertEqual(cli.summary(record, None)['trainer_yield_control'], 'fixed')
+            argv = record['job']['argv']
+            self.assertIn('--trainer-yield-fixed', argv)
+            self.assertIn('--spatial-short-run', argv)
+            self.assertEqual(argv[argv.index('--train-task-ids') + 1], '5,7,8')
+            self.assertNotIn('--policy-action-budget', argv)
+            args = types.SimpleNamespace(**subset, root=root, source=ENGINE, validate_only=False)
+            with (patch.object(queue_entry, 'validate_budgets', return_value={}),
+                  patch('spatial_action_comparison.engine_overlay', return_value=root),
+                  patch.object(queue_entry.subprocess, 'run'),
+                  patch.object(queue_entry.training, 'run', side_effect=InterruptedError) as training):
+                with self.assertRaises(InterruptedError):
+                    queue_entry.run(args)
+                training.assert_called_once_with(args)
+
     def test_healthy_busy_queue_allows_comparison_and_only_comparison(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(cli, 'QUEUE', Path(folder)), patch.object(cli, 'active_jobs', return_value=[{'state':'running'}]):
             state = {'observed_ns':time.time_ns(), 'error':None, 'external_process_count':3, 'mps':{'clients':2}}

@@ -164,6 +164,10 @@ def run(args):
     training_seed = getattr(args, 'training_seed', None)
     task_ids = getattr(args, 'train_task_ids', None)
     action_budget = getattr(args, 'policy_action_budget', None)
+    if short_run and (action_budget is not None or root_record.get('policy_action_budget') != 1_000_000):
+        raise ValueError('Spatial short runs require the implicit 1M action budget')
+    if startup and task_ids is not None:
+        raise ValueError('The startup probe requires the full Spatial task set')
     if task_ids is not None or root_record.get('train_task_ids') is not None:
         if not comparison or list(task_ids or ()) != root_record.get('train_task_ids'):
             raise ValueError('Training task subset differs from the manifest')
@@ -217,7 +221,7 @@ def run(args):
     started = time.monotonic()
     if comparison:
         args.comparison_deadline_unix = started_wall + comparison_limit - 30
-    if task_ids is not None:
+    if task_ids is not None and not short_run:
         def paired_p0(abort):
             run_comparison_worker(args, p0=True, abort=abort)
             return training.read_json(args.root / "spatial_p0.json")
@@ -256,6 +260,10 @@ def run(args):
         report = build_report(args.root, receipt)
         report.update(precision=record['training_precision'], git_commit=record['git_commit'],
                       real_training_action_horizons_by_task=record['real_training_action_horizons_by_task'])
+        if task_ids is not None:
+            report['train_task_ids'] = list(task_ids)
+        if record.get('trainer_yield_control') is not None:
+            report['trainer_yield_control'] = record['trainer_yield_control']
         training.atomic_json(args.root/'spatial_short_run.json', report)
         receipt.update(state='succeeded', ordered_phases=['training', 'final_checkpoint_cpu_audit', 'short_run_report'],
                        evaluation_budget_seconds=0, evaluation={'skipped': True, 'reason':'separately_scheduled_frozen_panel'},

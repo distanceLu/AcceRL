@@ -21,6 +21,8 @@ from jit_gae_plan import build_plan
 
 
 SUPPORTED_JIT_TRAIN_MICROS = (16, 24, 36, 48)
+CONTROL_YIELD_SECONDS = 0.0875
+CONTROL_YIELD_THRESHOLD = 480
 
 
 def _expected_jit_train_micro(paired_micro):
@@ -201,7 +203,7 @@ def _precompute(owner, segments, bundles, device, counters, context_micro):
     return result
 
 
-def compute_trainer_yield_plan(inventory, *, enabled, num_micros,
+def compute_trainer_yield_plan(inventory, *, enabled, num_micros, control=None,
                                default_batch_size=0,
                                max_per_micro_s=0.25, max_per_update_s=1.25):
     """Deterministic lockstep micro-yield plan when Replay inventory is at starvation risk.
@@ -212,6 +214,16 @@ def compute_trainer_yield_plan(inventory, *, enabled, num_micros,
     - Band 3 (starvation risk: eligible_next < batch or not next_two_versions_ready):
       brief synchronized microstep yield so colocated rollout inference clears promptly.
     """
+    if control is not None:
+        if enabled or control not in ('fixed', 'threshold') or num_micros != 6:
+            raise ValueError('Trainer yield controls require six microsteps without the adaptive gate')
+        if control == 'threshold':
+            eligible_next = inventory.get('eligible_next') if isinstance(inventory, dict) else None
+            if type(eligible_next) is not int or eligible_next < 0:
+                raise ValueError('Threshold control requires eligible_next in the admission inventory')
+            if eligible_next >= CONTROL_YIELD_THRESHOLD:
+                return False, 0, 0.0
+        return True, num_micros - 1, CONTROL_YIELD_SECONDS
     if not enabled or not isinstance(inventory, dict) or num_micros <= 1:
         return False, 0, 0.0
     batch = int(inventory.get('batch_size') or default_batch_size or 0)
@@ -250,6 +262,9 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     version = int(owner.global_step)
     micro = owner.train_batch_size
     fast = os.environ.get('ACCERL_FAST_JIT_BOUNDARIES') == '1'
+    trainer_yield_gate = os.environ.get('ACCERL_TRAINER_YIELD_GATE') == '1'
+    yield_control = os.environ.get('ACCERL_TRAINER_YIELD_CONTROL')
+    yield_mode = yield_control or ('adaptive' if trainer_yield_gate else 'off')
     owner._jit_receipts = None
     owner._jit_times=dict.fromkeys(('input_prepare_host_call_wall_s','no_grad_forward_host_call_wall_s',
         'selected_forward_host_call_wall_s','gae_host_call_wall_s','backward_step_host_call_wall_s',
@@ -280,6 +295,16 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         elif any(obs['_jit_segment'].get('sampling') == 'imagined_trajectories' for obs in observations):
             raise ValueError('Trajectory transport received by a chunk-sampling trainer')
         segments, bundles = build_plan(observations, micro, version)
+        # Plan inside the existing all-rank preparation vote so invalid inventory
+        # or a mismatched control cannot strand peers in the next collective.
+        inventory = metadata.get('admission_inventory')
+        batch_size = int((inventory.get('batch_size') if isinstance(inventory, dict) else 0)
+                         or len(observations) * (dist.get_world_size() if _distributed() else 1))
+        if yield_control is not None and (micro != 24 or batch_size != 576):
+            raise ValueError('Trainer yield controls require m24 with global batch 576')
+        yield_plan = compute_trainer_yield_plan(
+            inventory, enabled=trainer_yield_gate, num_micros=len(bundles),
+            default_batch_size=batch_size, control=yield_control)
         masks = np.stack([obs['_fresh_action_mask'] for obs in observations])
         if (masks.dtype != np.bool_ or masks.shape != actions_np.shape
                 or old_logits_np.shape[:-1] != actions_np.shape
@@ -319,34 +344,25 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                 torch.as_tensor(tokens, device=device), torch.as_tensor(old_logits_np, device=device, dtype=torch.float32),
                 torch.as_tensor(masks, device=device), torch.as_tensor(weights, device=device),
                 torch.tensor(order, device=device, dtype=torch.long),
-                mover)
+                mover, inventory, batch_size, yield_plan)
 
     (segments, bundles, masks, weights, action_device, old_device,
-     mask_device, weight_device, order_device, prefetch) = _checked(prepare, device)
+     mask_device, weight_device, order_device, prefetch, admission_inv,
+     admission_batch_size, yield_plan) = _checked(prepare, device)
     if not hasattr(owner, 'advantage_ema'):
         owner.advantage_ema = AdvantageEMA(device, config.advantage_ema_beta, config.advantage_scale_floor)
     ema = owner.advantage_ema
     expected = ema.updates
     before_steps, before_skips = int(owner.model.global_steps), int(owner.model.skipped_steps)
     allow_distributed_deferred = os.environ.get('ACCERL_DISTRIBUTED_DEFERRED_FORWARD_VOTE') == '1'
-    trainer_yield_gate = os.environ.get('ACCERL_TRAINER_YIELD_GATE') == '1'
     engine_comm_in_backward = bool(getattr(owner.model, 'communicates_during_backward', True))
-    admission_inv = owner.capture_policy_metadata.get('admission_inventory')
-    admission_batch_size = int(
-        (admission_inv.get('batch_size') if isinstance(admission_inv, dict) else 0)
-        or (len(observations) * (dist.get_world_size() if _distributed() else 1))
-    )
-    yield_triggered, yield_micro_count, yield_per_micro_s = compute_trainer_yield_plan(
-        admission_inv,
-        enabled=trainer_yield_gate,
-        num_micros=len(bundles),
-        default_batch_size=admission_batch_size,
-    )
+    yield_triggered, yield_micro_count, yield_per_micro_s = yield_plan
     recipe_state = ema.mean.new_tensor([expected, version, len(bundles), micro, before_steps, before_skips,
         ema.beta, ema.scale_floor, ('optimizer_window','ema_zscore','ema_rms').index(config.advantage_norm),
         ('trainer_separate','fused').index(config.jit_gae_mode), owner.capture_policy_metadata['fresh_versions'][1],
         config.policy_sampling == 'imagined_trajectories', fast, allow_distributed_deferred,
-        trainer_yield_gate, int(round(yield_per_micro_s * 1_000_000))])
+        ('off', 'adaptive', 'fixed', 'threshold').index(yield_mode), yield_micro_count,
+        int(round(yield_per_micro_s * 1_000_000))])
     _same_state(torch.cat((torch.stack((ema.mean, ema.variance)), recipe_state)))
     counters = dict(context_only_states=0, prepass_selected_and_context_states=0,
                     no_grad_forward_calls=0, selected_grad_states=0, selected_grad_forward_calls=0,
@@ -389,6 +405,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     deferred_error = None
     last_bundle = len(bundles) - 1
     trainer_yield_total_s = 0.0
+    trainer_yield_drain_s = 0.0
     trainer_yield_actual_count = 0
     prepass_s = time.monotonic()-started
     for number,bundle in enumerate(bundles):
@@ -515,8 +532,10 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
                     # Drain all process-local streams (compute + ZeRO/FSDP reduction/prefetch streams)
                     # before the lockstep gang yield so inference receives full SM/HBM headroom.
                     torch.cuda.synchronize(device)
+                sleep_started = time.monotonic()
                 time.sleep(yield_per_micro_s)
                 trainer_yield_total_s += time.monotonic() - y_start
+                trainer_yield_drain_s += sleep_started - y_start
                 trainer_yield_actual_count += 1
         except BaseException as error:
             micro_end(owner,capture,owner.model,error=error)
@@ -575,6 +594,12 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         policy_backend=getattr(owner.model, 'backend', 'deepspeed_zero2'),
         engine_communicates_during_backward=engine_comm_in_backward,
         trainer_yield_gate_enabled=bool(trainer_yield_gate),
+        trainer_yield_mode=yield_mode,
+        trainer_yield_threshold=CONTROL_YIELD_THRESHOLD if yield_control == 'threshold' else None,
+        trainer_yield_per_micro_s=yield_per_micro_s,
+        trainer_yield_planned_s=yield_micro_count * yield_per_micro_s,
+        trainer_yield_drain_s=trainer_yield_drain_s,
+        trainer_yield_sleep_s=trainer_yield_total_s - trainer_yield_drain_s,
         trainer_yield_triggered=bool(yield_triggered),
         trainer_yield_micro_count=int(trainer_yield_actual_count),
         trainer_yield_total_s=float(trainer_yield_total_s),

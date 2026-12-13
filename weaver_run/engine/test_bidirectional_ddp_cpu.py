@@ -1,7 +1,10 @@
 """CPU unit tests for DDP post-backward deferred forward vote and bidirectional trainer-yield gate."""
 from __future__ import annotations
 
+import argparse
+from contextlib import redirect_stderr
 from datetime import timedelta
+import io
 import os
 from pathlib import Path
 import sys
@@ -114,6 +117,71 @@ def _make_ddp_owner(ids, *, micro=24, super_batch_size=144, version=5, admission
 
 
 class TrainerYieldPlanTests(unittest.TestCase):
+    def test_m24_controls_round_trip_through_queue(self):
+        from weaver_run.reference_site.queue_wrapper import training_entry
+        from training_topology import SPLIT_LAYOUT, ray_init_options
+        parser = argparse.ArgumentParser()
+        launch.add_rollout_arguments(parser)
+        self.assertIsNone(parser.parse_args([]).trainer_yield_control)
+        self.assertFalse(parser.parse_args([]).trainer_yield_gate)
+        for mode in ("fixed", "threshold"):
+            flag = "--trainer-yield-" + mode
+            parsed = parser.parse_args([flag, "--rollout-inventory-gate", "--jit-train-micro", "24",
+                                        "--real-workers", "12"])
+            self.assertEqual(parsed.trainer_yield_control, mode)
+            self.assertFalse(parsed.trainer_yield_gate)
+            parsed.model_free = parsed.trajectory_jit = parsed.batch_autotune = True
+            parsed.real_sampling = "uniform_blocks"
+            parsed.num_eval_workers = 0
+            parsed.source, parsed.root = REPO / "weaver_run/engine", REPO
+            opts = training_entry.mode_kwargs(parsed)
+            self.assertEqual(opts["trainer_yield_control"], mode)
+            self.assertIn(flag, training_entry.runner_command(parsed))
+            env = training_entry.launch_environment(parsed.root, parsed.source, {}, **opts)
+            self.assertEqual(env["ACCERL_TRAINER_YIELD_CONTROL"], mode)
+            self.assertNotIn("ACCERL_TRAINER_YIELD_GATE", env)
+            with patch.dict(os.environ, env):
+                ray = ray_init_options([], SPLIT_LAYOUT, active_kinds=("policy",))
+            self.assertEqual(ray["runtime_env"]["env_vars"]["ACCERL_TRAINER_YIELD_CONTROL"], mode)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args([flag, "--trainer-yield-gate"])
+            for micro, band1 in ((16, True), (24, False)):
+                with self.assertRaises(ValueError):
+                    launch.rollout_options(True, 12, True, band1, trajectory_jit=True,
+                                           real_sampling="uniform_blocks", jit_train_micro=micro,
+                                           trainer_yield_control=mode)
+
+    def test_threshold_control_rejects_missing_inventory_or_mixed_modes(self):
+        for inventory, enabled in ((None, False), ({}, False), ({"eligible_next": 475}, True)):
+            with self.assertRaises(ValueError):
+                jit_rt.compute_trainer_yield_plan(inventory, enabled=enabled, num_micros=6, control="threshold")
+
+    def test_m24_controls_keep_five_boundaries_and_record_actual_timings(self):
+        ids, batch, denoms = _make_cohort(144, version=5)
+        obs, actions, _, old_logits, _ = batch
+        for mode, eligible, count in (("fixed", 900, 5), ("fixed", 0, 5),
+                                      ("threshold", 479, 5), ("threshold", 480, 0)):
+            owner, eng = _make_ddp_owner(ids, admission_inventory=dict(
+                batch_size=576, eligible_next=eligible, next_two_versions_ready=eligible >= 576))
+            env = {"ACCERL_FAST_JIT_BOUNDARIES": "1", "ACCERL_JIT_TRAIN_MICRO": "24",
+                   "ACCERL_TRAINER_YIELD_GATE": "0", "ACCERL_TRAINER_YIELD_CONTROL": mode,
+                   "ACCERL_MF_H2D_PREFETCH": "0"}
+            sleeps = []
+            with patch.dict(os.environ, env), patch.object(jit_rt.time, "sleep", side_effect=sleeps.append):
+                jit_rt.run_jit_policy_update(
+                    owner, obs, actions, old_logits, original_denominators=denoms,
+                    micro_begin=lambda *a, **k: {}, micro_end=lambda *a, **k: None, trim=lambda *a: None,
+                )
+            self.assertEqual(eng.global_steps, 1)
+            self.assertEqual(sleeps, [0.0875] * count)
+            win = [ev[1]["details"] for ev in owner._events if ev[0] == "jit_gae_optimizer_window"][-1]
+            self.assertEqual(win["trainer_yield_mode"], mode)
+            self.assertEqual(win["trainer_yield_micro_count"], count)
+            self.assertEqual(win["trainer_yield_triggered"], bool(count))
+            self.assertAlmostEqual(win["trainer_yield_planned_s"], count * 0.0875)
+            self.assertAlmostEqual(win["trainer_yield_total_s"],
+                                   win["trainer_yield_drain_s"] + win["trainer_yield_sleep_s"])
+
     def test_healthy_inventory_zero_yield(self):
         trig, cnt, per = jit_rt.compute_trainer_yield_plan(
             {"batch_size": 576, "eligible_next": 600, "next_two_versions_ready": True},
