@@ -23,6 +23,7 @@ sys.path.insert(0, str(REPO / "weaver_run" / "engine"))
 
 from weaver_run.reference_site import rlinf_spatial10_run as site
 from weaver_run.reference_site.rlinf_weight_bridge import verify_rlinf_p0_base_parity
+from weaver_run.reference_site.weaver_spatial_p0_eval import spatial_freeze_vit
 
 TASKS = (5, 7, 8)
 MODES = ("greedy", "stochastic")
@@ -66,6 +67,7 @@ def resolve_arm_spec(name: str, kind: str, exp_label: str | None, *, experiments
             "experiment": exp_label,
             "weights": str(weights_path.resolve()),
             "policy_step": int(measure["policy_step"]),
+            "freeze_vit": spatial_freeze_vit(weights_path),
             "known_action_steps": measure.get("known_action_steps"),
             "original_eval_full": str(orig_full.resolve()) if orig_full.is_file() else None,
         }
@@ -182,7 +184,8 @@ def check_only(arms: list[dict], *, skip_base_parity: bool = False) -> dict:
         "modes": list(MODES),
         "public_model": str(site.PUBLIC_MODEL.resolve()),
         "arm_count": len(arms),
-        "arms": [{k: a[k] for k in ("name", "kind", "experiment", "policy_step", "weights")} for a in arms],
+        "arms": [{k: a[k] for k in ("name", "kind", "experiment", "policy_step", "weights", "freeze_vit")
+                  if k in a} for a in arms],
         "p0_base_parity": parity,
     }
 
@@ -240,6 +243,13 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
                 policy_step=arm["policy_step"],
             )
         summary = site._run_weaver_public_p0_host(arm_dir, **kwargs)
+        if arm["kind"] == "accerl":
+            audits = summary.get("load_audits") or []
+            if (len(audits) != len(site.GPU_UUIDS) or any(a != audits[0] for a in audits)
+                    or audits[0]["freeze_vit"] != arm["freeze_vit"]
+                    or bool(audits[0]["frozen_vit_tensor_count"]) != arm["freeze_vit"]
+                    or audits[0]["policy_step"] != arm["policy_step"]):
+                raise ValueError(f"AcceRL shard load receipts disagree for {arm['name']}")
         full = json.loads((arm_dir / "public_p0_weaver_full.json").read_bytes())
         sig = _case_signature(full["rows"])
         if common_sig is None:

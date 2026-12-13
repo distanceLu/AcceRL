@@ -1,12 +1,56 @@
 """Sharded 4-GPU WEAVER P0 evaluator for public LIBERO-Spatial single-image checkpoints."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import time
+
+
+def spatial_freeze_vit(weights, *, training_run_id=None):
+    """Read the training flag from the experiment that owns this snapshot."""
+    if weights is None:
+        return False
+    path = Path(weights).resolve()
+    # Use the source experiment, never the unified evaluator's output directory.
+    training = next((p for p in path.parents if p.name == "training" and p.parent.name == "formal_v3"), None)
+    if training is None:
+        return False
+    root = training.parent.parent
+    spec_path = root / "experiment.json"
+    if not spec_path.is_file():
+        return False  # Legacy standalone snapshots still undergo exact trainable-name checks.
+    spec = json.loads(spec_path.read_bytes())
+    frozen = spec.get("freeze_vit", False)
+    if (type(frozen) is not bool or spec.get("label") != root.name
+            or Path(spec.get("root", "")).resolve() != root):
+        raise ValueError("Invalid Spatial experiment identity or freeze_vit recipe")
+    argv = spec.get("job", {}).get("argv")
+    if argv is not None and ("--freeze-vit" in argv) != frozen:
+        raise ValueError("Spatial freeze_vit recipe differs from the training command")
+    receipt = root / "training_queue_receipt.json"
+    if training_run_id is not None and receipt.is_file():
+        if json.loads(receipt.read_bytes()).get("run_id") != training_run_id:
+            raise ValueError("Spatial training run differs from the snapshot")
+    return frozen
+
+
+@contextmanager
+def actor_freeze_vit(frozen):
+    """Scope the ActorCritic constructor's environment to this single-model shard."""
+    key = "ACCERL_FREEZE_VIT"
+    previous = os.environ.get(key)
+    os.environ[key] = "1" if frozen else "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 def select_eval_device(visible, index):
@@ -220,6 +264,9 @@ def main():
             raise ValueError("Training snapshot differs from the public Spatial single-camera BF16 policy recipe")
         identity.update(weights_path=descriptor["path"], weights_sha256=descriptor["sha256"],
                         policy_step=args.policy_step, training_run_id=metadata["training_run_id"])
+        freeze_vit = spatial_freeze_vit(descriptor["path"], training_run_id=metadata["training_run_id"])
+        if freeze_vit:
+            identity["freeze_vit"] = True
     rlinf_weights_sha = None
     if args.rlinf_full_weights:
         from weaver_run.reference_site.rlinf_weight_bridge import _file_sha256
@@ -245,7 +292,12 @@ def main():
         return
 
     if payload is not None:
-        model, cfg, dtype = restore_policy(payload, load_deadline)
+        with actor_freeze_vit(freeze_vit):
+            model, cfg, dtype = restore_policy(payload, load_deadline)
+        result["load_audit"] = dict(
+            freeze_vit=freeze_vit, frozen_vit_tensor_count=getattr(model, "_frozen_vit_tensor_count", 0),
+            weights_sha256=descriptor["sha256"], trainable_names_sha256=metadata["trainable_names_sha256"],
+            training_run_id=metadata["training_run_id"], policy_step=metadata["policy_step"])
         del payload
     else:
         cfg = GenerateConfig(
@@ -264,7 +316,8 @@ def main():
         )
         torch.manual_seed(0)
         dtype = torch.bfloat16
-        model = ActorCritic(cfg, torch_dtype=dtype).cuda().eval()
+        with actor_freeze_vit(False):
+            model = ActorCritic(cfg, torch_dtype=dtype).cuda().eval()
         model.requires_grad_(False)
         if args.rlinf_full_weights:
             from weaver_run.reference_site.rlinf_weight_bridge import load_rlinf_weights_into_actor_critic

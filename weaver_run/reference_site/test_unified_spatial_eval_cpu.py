@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,8 @@ from weaver_run.reference_site.rlinf_weight_bridge import (
     slice_lm_head_for_actor_critic,
 )
 from weaver_run.reference_site import unified_spatial_eval as unified
+from weaver_run.reference_site import weaver_spatial_p0_eval as worker
+import frozen_policy_eval as frozen
 
 
 class _TinyVLA(nn.Module):
@@ -154,6 +157,94 @@ class RLinfWeightBridgeTests(unittest.TestCase):
 
 
 class UnifiedEvalSpecTests(unittest.TestCase):
+    def test_accerl_four_shards_must_restore_the_same_weights_and_recipe(self):
+        arm = dict(name="f41", kind="accerl", experiment="exp", weights="weights.pt",
+                   policy_step=425, freeze_vit=True)
+        receipt = dict(freeze_vit=True, frozen_vit_tensor_count=422, weights_sha256="a"*64,
+                       trainable_names_sha256="b"*64, training_run_id="run", policy_step=425)
+        audit = dict(public_model="model", p0_base_parity=None)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(unified, "verify_host_binding"), \
+                patch.object(unified, "check_only", return_value=audit), \
+                patch.object(unified.site, "_run_weaver_public_p0_host") as run:
+            for bad in ([], [receipt]*3 + [dict(receipt, weights_sha256="c"*64)],
+                        [dict(receipt, frozen_vit_tensor_count=0)]*4,
+                        [dict(receipt, policy_step=424)]*4):
+                run.return_value = dict(load_audits=bad)
+                with self.assertRaisesRegex(ValueError, "shard load receipts"):
+                    unified.run_unified_eval(Path(tmp), [arm])
+
+    def test_frozen_milestone_uses_own_experiment_and_checks_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exp = root / "exp_freeze"
+            folder = exp / "formal_v3" / "training" / "action_milestones" / "480000"
+            folder.mkdir(parents=True)
+            weights = folder / "latest_weights.pt"
+            weights.write_bytes(b"stub")
+            (folder / "measurement.json").write_text(json.dumps({"policy_step": 425}))
+            record = dict(label=exp.name, root=str(exp), freeze_vit=True, job={"argv": ["--freeze-vit"]})
+            (exp / "experiment.json").write_text(json.dumps(record))
+            (exp / "training_queue_receipt.json").write_text(json.dumps({"run_id": "freeze_run"}))
+            parsed = unified.parse_arms("p0_public_sft,f41=accerl:exp_freeze@480000", experiments_root=root)
+            self.assertTrue(parsed[1]["freeze_vit"])
+            self.assertTrue(worker.spatial_freeze_vit(weights, training_run_id="freeze_run"))
+            with self.assertRaisesRegex(ValueError, "run"):
+                worker.spatial_freeze_vit(weights, training_run_id="another")
+            for bad in (dict(record, freeze_vit="false"), dict(record, label="another"),
+                        dict(record, job={"argv": []})):
+                (exp / "experiment.json").write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    worker.spatial_freeze_vit(weights)
+
+    def test_spatial_restore_isolates_freeze_recipe_and_preserves_strict_loading(self):
+        class TinyActor(nn.Module):
+            def __init__(self, cfg, torch_dtype):
+                super().__init__()
+                self.vla = nn.Module()
+                self.vla.norm_stats = {cfg.unnorm_key: {}}
+                self.vla.vision_backbone = nn.Module()
+                self.vla.vision_backbone.lora_A = nn.Linear(1, 1, bias=False)
+                self.vla.lora_A = nn.Linear(1, 1, bias=False)
+                self.vla.lm_head = nn.Linear(1, 1, bias=False)
+                self.attn_pool = nn.Linear(1, 1, bias=False)
+                self.value_head = nn.Linear(1, 1, bias=False)
+                self._frozen_vit_tensor_count = int(os.environ.get("ACCERL_FREEZE_VIT") == "1")
+                self.vla.vision_backbone.requires_grad_(not self._frozen_vit_tensor_count)
+                self.to(dtype=torch_dtype)
+
+            def cuda(self):
+                return self
+
+        modules = {"experiments.robot.libero.libero_utils": SimpleNamespace(GenerateConfig=SimpleNamespace),
+                   "prismatic.vla.constants": SimpleNamespace(NUM_ACTIONS_CHUNK=8),
+                   "rl.actor_critic_model_discrete": SimpleNamespace(ActorCritic=TinyActor)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), \
+                patch.dict(os.environ, ACCERL_FREEZE_VIT="1"):
+            args = dict(pretrained_checkpoint=tmp, checkpoint2=None, benchmark="libero_spatial",
+                        num_images_in_input=1, use_proprio=False, use_bf16=True)
+            for freeze in (False, True, False):
+                names = ["vla.lora_A.weight", "vla.lm_head.weight", "attn_pool.weight", "value_head.weight"]
+                if not freeze:
+                    names.append("vla.vision_backbone.lora_A.weight")
+                state = {k: torch.ones(1, 1, dtype=torch.bfloat16) for k in names}
+                payload = dict(format=frozen.CHECKPOINT_FORMAT,
+                    manifest=dict(format=frozen.CHECKPOINT_FORMAT, weights_only=True,
+                                  steps={"policy": 425}, tensor_counts={"policy": len(state)},
+                                  metadata=dict(run_id="test", args=args)),
+                    models={"policy": dict(state_dict=state, trainable_names=names, full_state=False)})
+                with worker.actor_freeze_vit(freeze):
+                    model, _, _ = frozen.restore_policy(payload, float("inf"))
+                self.assertEqual(model._frozen_vit_tensor_count, int(freeze))
+                self.assertTrue(torch.equal(model.vla.lm_head.weight, state["vla.lm_head.weight"]))
+                self.assertEqual(os.environ["ACCERL_FREEZE_VIT"], "1")
+                with self.assertRaisesRegex(ValueError, "trainable parameter names"), worker.actor_freeze_vit(not freeze):
+                    frozen.restore_policy(payload, float("inf"))
+                self.assertEqual(os.environ["ACCERL_FREEZE_VIT"], "1")
+                state["vla.lm_head.weight"] = torch.ones(2, 1, dtype=torch.bfloat16)
+                with self.assertRaisesRegex(ValueError, "tensor signature"), worker.actor_freeze_vit(freeze):
+                    frozen.restore_policy(payload, float("inf"))
+                self.assertEqual(os.environ["ACCERL_FREEZE_VIT"], "1")
+
     def test_host_binding_accepts_only_the_four_leased_physical_cards(self):
         uuids = list(unified.site.GPU_UUIDS)
         host = [f"{i}, GPU-other-{i}" for i in range(4)] + [
@@ -188,6 +279,7 @@ class UnifiedEvalSpecTests(unittest.TestCase):
             (m480 / "latest_weights.pt").write_bytes(b"stub")
             spec_a = unified.resolve_arm_spec("accerl_cos_gate41", "accerl", "exp_accerl", experiments_root=root)
             self.assertEqual(spec_a["policy_step"], 423)
+            self.assertFalse(spec_a["freeze_vit"])
 
             # Fake RLinf arm
             r_exp = root / "exp_rlinf"
