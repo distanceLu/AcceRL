@@ -31,6 +31,84 @@ class Method:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_short_subset_finishes_inflight_before_standard_stop(self):
+        from spatial_short_run import subset_drain_pending
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            run = self.runtime()
+            run.environment.update(ACCERL_DATA_DIR=temp, ACCERL_RUN_ID='mine', ACCERL_SPATIAL_SHORT_RUN='1')
+            state = run.status()
+            tasks = [5, 7, 8]
+            state['initial_states'].update(train_task_ids=tasks, policy_actions_by_task={},
+                state_count=500, state_asset_sha256='a'*64, episodes_assigned=2, episodes_completed=1,
+                known_action_steps=100, known_reset_steps=10, completed_state_counts={},
+                assigned_state_counts={}, episodes_inflight=1, reserved_env_steps=220)
+            state['budget'].update(active_real=1)
+            receipt = dict(run_id='mine', stop_trigger=dict(reason='short_steady_window_elapsed', at_ns=123))
+            self.assertTrue(subset_drain_pending(directory, receipt, tasks, elapsed=0, interrupted=False))
+            calls = []
+            def pause(value):
+                self.assertTrue(value)
+                state['budget']['paused'] = True
+                calls.append('pause')
+            def await_stop(seconds):
+                self.assertTrue(state['budget']['paused'])
+                if state['budget']['active_real']:
+                    self.assertTrue(subset_drain_pending(directory, receipt, tasks, elapsed=1, interrupted=False))
+                    state['budget']['active_real'] = 0
+                    state['initial_states'].update(episodes_inflight=0, reserved_env_steps=0, episodes_completed=2)
+                    calls.append('completed')
+                else:
+                    self.assertFalse(subset_drain_pending(directory, receipt, tasks, elapsed=2, interrupted=False))
+                    calls.append('stop_requested')
+            run.collector.set_paused = Method(pause)
+            run.sleep = await_stop
+            run.requested_stop = lambda: 'stop_requested' in calls
+            self.assertEqual(run.before_update(57), 'requested_stop')
+            self.assertEqual(calls, ['pause', 'completed', 'stop_requested'])
+            self.assertEqual(self.admissions, [])
+            run.collector.stop_pipeline = Method(lambda: calls.append('stop_pipeline'))
+            fields = run.finish(57)
+            self.assertEqual(calls[-1], 'stop_pipeline')
+            self.assertEqual(fields['budget_status']['train_task_subset_scope']['completed_episodes'], 2)
+            self.assertEqual(fields['budget_status']['episodes_cancelled'], 0)
+
+    def test_subset_drain_does_not_delay_fault_manual_stop_or_other_workloads(self):
+        from spatial_short_run import subset_drain_pending, SUBSET_DRAIN_SECONDS, SAVE_RESERVE_SECONDS
+        self.assertLess(SUBSET_DRAIN_SECONDS, SAVE_RESERVE_SECONDS)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for reason, tasks, interrupted in [('short_steady_window_elapsed', None, False),
+                                               ('short_steady_window_elapsed', [5,7,8], True),
+                                               ('exact_user_stop_flag', [5,7,8], False),
+                                               ('runner_error_state', [5,7,8], False),
+                                               ('spatial_comparison_wall_limit', [5,7,8], False)]:
+                receipt = dict(run_id='mine', stop_trigger=dict(reason=reason, at_ns=123))
+                self.assertFalse(subset_drain_pending(directory, receipt, tasks, elapsed=0, interrupted=interrupted))
+            self.assertEqual(list(directory.iterdir()), [])
+            receipt = dict(run_id='mine', stop_trigger=dict(reason='short_steady_window_elapsed', at_ns=123))
+            self.assertTrue(subset_drain_pending(directory, receipt, [5,7,8], elapsed=0, interrupted=False))
+            self.assertFalse(subset_drain_pending(directory, receipt, [5,7,8],
+                                                  elapsed=SUBSET_DRAIN_SECONDS, interrupted=False))
+
+    def test_explicit_stop_interrupts_subset_drain_and_no_foreign_ack_is_accepted(self):
+        from spatial_short_run import subset_drain_pending, SUBSET_DRAIN_ACK
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            tasks = [5, 7, 8]
+            receipt = dict(run_id='mine', stop_trigger=dict(reason='short_steady_window_elapsed', at_ns=123))
+            self.assertTrue(subset_drain_pending(directory, receipt, tasks, elapsed=0, interrupted=False))
+            run = self.runtime()
+            run.environment.update(ACCERL_DATA_DIR=temp, ACCERL_RUN_ID='mine', ACCERL_SPATIAL_SHORT_RUN='1')
+            run.status()['budget']['active_real'] = 1
+            run.last_budget['train_task_subset_scope'] = dict(task_ids=tasks)
+            run.sleep = lambda _: setattr(run, 'requested_stop', lambda: True)
+            self.assertTrue(run._short_subset_stop())
+            self.assertFalse((directory / SUBSET_DRAIN_ACK).exists())
+            (directory / SUBSET_DRAIN_ACK).write_text('{"run_id":"other"}')
+            with self.assertRaisesRegex(ValueError, 'acknowledgement'):
+                subset_drain_pending(directory, receipt, tasks, elapsed=1, interrupted=False)
+
     def runtime(self, *, exhausted=False, ready=True):
         self.events, self.admissions = [], []
         scheduler = dict(max_env_steps=100, consumed_env_steps=100 if exhausted else 10,

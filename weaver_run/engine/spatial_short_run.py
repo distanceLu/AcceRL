@@ -10,6 +10,34 @@ HARD_LIMIT_SECONDS = 1680
 STEADY_SECONDS = 720
 WARMUP_UPDATES = 8
 SAVE_RESERVE_SECONDS = 300
+SUBSET_DRAIN_SECONDS = 90
+SUBSET_DRAIN_REQUEST = 'short_subset_drain_request.json'
+SUBSET_DRAIN_ACK = 'short_subset_drained.json'
+
+
+def subset_drain_pending(directory, receipt, task_ids, *, elapsed, interrupted):
+    """Delay only the wrapper's normal three-task window stop, never an external stop."""
+    trigger = receipt['stop_trigger']
+    if (not task_ids or len(task_ids) != 3 or trigger['reason'] != 'short_steady_window_elapsed'
+            or interrupted):
+        return False
+    from frozen_policy_eval import atomic_json
+    request = dict(run_id=receipt['run_id'], task_ids=list(task_ids), trigger_ns=trigger['at_ns'])
+    if 'subset_drain' not in receipt:
+        atomic_json(directory / SUBSET_DRAIN_REQUEST, request)
+        receipt['subset_drain'] = dict(request, timeout_seconds=SUBSET_DRAIN_SECONDS)
+    ack = directory / SUBSET_DRAIN_ACK
+    if ack.is_file():
+        if json.loads(ack.read_bytes()) != request:
+            raise ValueError('Short-run drain acknowledgement does not match the active window')
+        receipt['subset_drain']['outcome'] = 'drained'
+    elif elapsed >= SUBSET_DRAIN_SECONDS:
+        # Fall back to the ordinary stop protocol. Any cancellation must still fail audit.
+        receipt['subset_drain']['outcome'] = 'timeout'
+    else:
+        return True
+    receipt['subset_drain']['elapsed_seconds'] = elapsed
+    return False
 
 
 def connect(data):

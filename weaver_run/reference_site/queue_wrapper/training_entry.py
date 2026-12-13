@@ -1153,7 +1153,7 @@ def run(args, *, before_training=None):
     short_run = getattr(args, 'spatial_short_run', False)
     startup = getattr(args, 'spatial_startup_probe',False)
     if getattr(args, 'spatial_comparison', False):
-        from spatial_short_run import SAVE_RESERVE_SECONDS, measurement_due as short_measurement_due
+        from spatial_short_run import SAVE_RESERVE_SECONDS, measurement_due as short_measurement_due, subset_drain_pending
         from spatial_startup_probe import STARTUP_SAVE_RESERVE, comparison_limit, stop_due as startup_due
         budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=comparison_limit(short_run, startup))
     expected_mode = '1' if budgets['expected_queue_manual'] else '0'
@@ -1270,7 +1270,11 @@ def run(args, *, before_training=None):
                 receipt['stop_observation'] = stop_evidence
                 receipt['stop_deadlines'] = stop_limits
                 receipt['runner_error'] = state.get('error')
-            if (stop_at is not None and not external_flag and not receipt.get('stop_ack') and receipt['run_id']
+            waiting_for_drain = (short_run and not startup and stop_at is not None
+                and not receipt.get('stop_ack') and receipt['run_id'] and not external_flag and not runner_failed
+                and subset_drain_pending(data / 'training', receipt, getattr(args, 'train_task_ids', None),
+                                         elapsed=now - stop_at, interrupted=bool(received or wall_stop or measurement_due)))
+            if (stop_at is not None and not waiting_for_drain and not external_flag and not receipt.get('stop_ack') and receipt['run_id']
                     and not runner_failed and state.get('state') in ('starting', 'running') and (data / 'training').is_dir()
                     and now - last_stop_attempt >= 5):
                 last_stop_attempt = now

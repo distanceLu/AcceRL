@@ -1,5 +1,6 @@
 """Driver-only admission and finite validation; no model state is reconstructed."""
 from pathlib import Path
+import json
 import time
 
 from model_free_control import ModelFreeControl, collection_budget
@@ -84,6 +85,9 @@ class ModelFreeRuntime:
             reason = self.boundary_reason(policy_step)
             if reason is not None:
                 return reason
+            if (self.environment.get('ACCERL_SPATIAL_SHORT_RUN') == '1'
+                    and 'train_task_subset_scope' in self.last_budget and self._short_subset_stop()):
+                return 'requested_stop'
             if self.control.should_validate(self.last_budget['consumed_env_steps'], policy_step):
                 validation_started = time.monotonic()
                 try:
@@ -126,9 +130,40 @@ class ModelFreeRuntime:
                 raise TimeoutError('Model-free Replay did not supply a complete eligible cohort in 3600 seconds')
             self.sleep(.25)
 
-    def drain(self):
+    def _short_subset_stop(self):
+        """Pause admission before the normal window stop flag can cancel in-flight tasks."""
+        from spatial_short_run import SUBSET_DRAIN_REQUEST, SUBSET_DRAIN_ACK, SUBSET_DRAIN_SECONDS
+        directory = Path(self.environment['ACCERL_DATA_DIR'])
+        request_file = directory / SUBSET_DRAIN_REQUEST
+        if not request_file.is_file():
+            return False
+        request = json.loads(request_file.read_bytes())
+        if (request.get('run_id') != self.environment['ACCERL_RUN_ID']
+                or request.get('task_ids') != self.last_budget['train_task_subset_scope']['task_ids']
+                or type(request.get('trigger_ns')) is not int):
+            raise ValueError('Short-run drain request differs from the active training run')
+        from frozen_policy_eval import atomic_json
+        self.ray.get(self.collector.set_paused.remote(True), timeout=15)
+        try:
+            self.drain(timeout=SUBSET_DRAIN_SECONDS)
+        except ValidationInterrupted:
+            return True
+        if not self.last_budget['paused']:
+            raise RuntimeError('Collector reopened during the short-run drain')
+        atomic_json(directory / SUBSET_DRAIN_ACK, request)
+        # Only the normal queue stop command may end this run. Never infer
+        # successful completion from the drain acknowledgement alone.
+        deadline = time.monotonic() + 30
+        while not self.requested_stop():
+            self.check_workers()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Missing queue stop after the short-run drain')
+            self.sleep(.25)
+        return True
+
+    def drain(self, *, timeout=1800):
         """Wait for every admitted real lease, including its acknowledged statistics."""
-        deadline = time.monotonic() + 1800
+        deadline = time.monotonic() + timeout
         while True:
             if self.requested_stop():
                 raise ValidationInterrupted()
