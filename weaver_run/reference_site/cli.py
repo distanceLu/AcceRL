@@ -615,6 +615,7 @@ def main():
         p = argparse.ArgumentParser(prog='./run.sh unified-eval', description='Unified 4-GPU frozen evaluation across AcceRL & RLinf checkpoints')
         p.add_argument('--id', dest='label', required=True)
         p.add_argument('--arms', help='Comma-separated arms to evaluate (default: P0 + all 8 480k endpoints)')
+        p.add_argument('--trace-first-action', action='store_true', help='Fingerprint model and first action per episode')
         p.add_argument('--check-only', action='store_true', help='CPU admission and P0 base parity check only')
         opts = p.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
@@ -623,7 +624,9 @@ def main():
         from weaver_run.reference_site.unified_spatial_eval import submit as submit_unified
         with (EXPERIMENTS / '.launch.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            print(json.dumps(submit_unified(sys.modules[__name__], opts.label, arms_arg=opts.arms, check_only_mode=opts.check_only), indent=2))
+            print(json.dumps(submit_unified(sys.modules[__name__], opts.label, arms_arg=opts.arms,
+                                            trace_first_action=opts.trace_first_action,
+                                            check_only_mode=opts.check_only), indent=2))
         return
     if sys.argv[1:2] == ["task0-distill"]:
         sys.path.insert(0, str(CHECKOUT))

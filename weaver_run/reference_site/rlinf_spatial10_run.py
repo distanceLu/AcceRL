@@ -818,7 +818,7 @@ def _isolated_engine_path(root):
 
 def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
                                greedy_only=False, deadline_unix=None, task_ids=None,
-                               rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32):
+                               rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32, trace_first_action=False):
     if weights is not None and rlinf_weights is not None:
         raise ValueError("Supply at most one of weights or rlinf_weights")
     if task_ids is not None:
@@ -884,6 +884,8 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
                 cmd += ["--task-ids", ",".join(map(str, task_ids))]
             cmd += ["--mujoco-337-package", str(MUJOCO_337)]
             env["PYTHONPATH"] = engine_path
+        if trace_first_action:
+            cmd.append("--trace-first-action")
         if weights is not None:
             cmd += ["--weights", str(weights), "--policy-step", str(policy_step)]
         elif rlinf_weights is not None:

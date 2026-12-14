@@ -3,7 +3,8 @@
 Runs Shared Public SFT P0 plus all requested AcceRL and RLinf 480k checkpoints through the
 EXACT SAME weaver_spatial_p0_eval.py entrypoint (ActorCritic, MuJoCo 3.3.7, NVIDIA EGL,
 Stage 1C initial states/seeds, action_horizon=220, reset_steps=10, inference_batch_size=1,
-150 greedy + 150 stochastic), completely eliminating cross-evaluator P0 discrepancies.
+150 greedy + 150 stochastic). Matching seeds and state IDs alone do not guarantee
+identical trajectories across launches.
 """
 from __future__ import annotations
 
@@ -208,7 +209,8 @@ def verify_host_binding(root: Path) -> None:
     })
 
 
-def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None) -> dict:
+def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None,
+                     trace_first_action: bool = False) -> dict:
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     verify_host_binding(root)
@@ -224,6 +226,8 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
         "results": {},
     }
     summary_path = root / "unified_eval_summary.json"
+    if trace_first_action:
+        report["first_action_trace_version"] = 1
     site.base_run.write_result(summary_path, report)
 
     common_sig = None
@@ -233,6 +237,8 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
         arm_dir.mkdir(parents=True, exist_ok=True)
         started = time.time()
         kwargs = dict(suite337=True, task_ids=TASKS, greedy_only=False, deadline_unix=deadline_unix)
+        if trace_first_action:
+            kwargs["trace_first_action"] = True
         if arm["kind"] == "accerl":
             kwargs.update(weights=Path(arm["weights"]), policy_step=arm["policy_step"])
         elif arm["kind"] == "rlinf":
@@ -251,6 +257,8 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
                     or audits[0]["policy_step"] != arm["policy_step"]):
                 raise ValueError(f"AcceRL shard load receipts disagree for {arm['name']}")
         full = json.loads((arm_dir / "public_p0_weaver_full.json").read_bytes())
+        if trace_first_action and not all(row.get("first_action", {}).get("model_sha256") for row in full["rows"]):
+            raise ValueError(f"Missing first action trace for {arm['name']}")
         sig = _case_signature(full["rows"])
         if common_sig is None:
             common_sig = sig
@@ -294,13 +302,14 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
     return report
 
 
-def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode: bool = False) -> dict:
+def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode: bool = False,
+           trace_first_action: bool = False) -> dict:
     cli_mod.require(bool(label and cli_mod.LABEL.fullmatch(label)), "Choose a valid --id label")
     commit = cli_mod.revision(cli_mod.CHECKOUT)
     arms = parse_arms(arms_arg)
     audit = check_only(arms, skip_base_parity=False)
     if check_only_mode:
-        return {"check_only": True, "git_commit": commit, **audit}
+        return {"check_only": True, "git_commit": commit, "trace_first_action": trace_first_action, **audit}
 
     cli_mod.published(cli_mod.CHECKOUT, commit)
     cli_mod.ready(allow_waiting=True)
@@ -313,6 +322,7 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         cli_mod.PYTHON, "-Bu", str(script),
         "--output", str(root),
         *(["--arms", arms_arg] if arms_arg else []),
+        *(["--trace-first-action"] if trace_first_action else []),
     ]
     sid = f"weaver-unified-eval-{label}"
     existing = cli_mod.lookup(sid)
@@ -331,6 +341,7 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         "label": label,
         "git_commit": commit,
         "arms": [a["name"] for a in arms],
+        "trace_first_action": trace_first_action,
         "p0_base_parity": audit["p0_base_parity"],
         "submission": submitted,
     })
@@ -342,13 +353,15 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--arms", help="Comma-separated subset of arms to evaluate (default: P0 + all 8 480k endpoints)")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--trace-first-action", action="store_true")
     parser.add_argument("--deadline-seconds", type=int, default=14400)
     args = parser.parse_args()
     arms = parse_arms(args.arms)
     if args.check_only:
         print(json.dumps(check_only(arms), indent=2))
         return
-    run_unified_eval(args.output, arms, deadline_unix=time.time() + args.deadline_seconds)
+    run_unified_eval(args.output, arms, deadline_unix=time.time() + args.deadline_seconds,
+                     trace_first_action=args.trace_first_action)
 
 
 if __name__ == "__main__":

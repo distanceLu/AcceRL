@@ -149,6 +149,7 @@ def main():
     parser.add_argument("--rlinf-lora-rank", type=int, default=32)
     parser.add_argument("--rlinf-lora-alpha", type=int, default=32)
     parser.add_argument("--policy-step", type=int, default=0)
+    parser.add_argument("--trace-first-action", action="store_true")
     args = parser.parse_args()
     if args.weights is not None and args.rlinf_full_weights is not None:
         parser.error("Supply at most one of --weights or --rlinf-full-weights")
@@ -241,6 +242,8 @@ def main():
         action_horizon=220,
         reset_steps=10,
     )
+    if args.trace_first_action:
+        identity["first_action_trace_version"] = 1
     if args.stage1c_reference:
         identity.update(engine=engine, stage1c_shard=str(args.stage1c_reference),
                         stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),
@@ -331,6 +334,16 @@ def main():
     if cfg.unnorm_key not in model.vla.norm_stats:
         raise ValueError(f"Pretrained base model lacks norm_stats for {cfg.unnorm_key!r}")
 
+    if args.trace_first_action:
+        from weaver_run.reference_site.first_action_trace import model_sha256, trace_first_action
+        model_digest = model_sha256(model)
+        result.setdefault("trace_sessions", []).append(dict(
+            first_row=len(rows), model_sha256=model_digest, python_hash_seed=os.environ.get("PYTHONHASHSEED"),
+            torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
+            deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
+            cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+        ))
+
     def action_chunk(policy, observation, description, case):
         inputs = prepare_one_obs(cfg, policy.processor, observation, description, dtype)
         with torch.inference_mode():
@@ -338,6 +351,9 @@ def main():
             logits, _ = policy(batch)
             _, tokens, actions = policy.post_process(logits, deterministic=[case["deterministic"]])
             actions_env = policy.vla._unnormalize_actions(actions[0], cfg.unnorm_key).astype(np.float32)
+            if args.trace_first_action and not first_action:
+                first_action.update(trace_first_action(model_digest, envs[tid], observation,
+                                                       inputs, logits, tokens, actions_env))
             return actions_env, tokens.detach().cpu().contiguous().numpy()
 
     envs = {}
@@ -355,8 +371,11 @@ def main():
                 if pool["count"] != 50 or env.max_episode_steps != 220 or env.num_steps_wait != 10:
                     raise ValueError(f"Simulator or initial states differ for task {tid}")
                 envs[tid] = env
+            first_action = {}
             row = run_case(envs[tid], model, case, deadline, action_fn=action_chunk,
                            expected_state_hash=reference_hashes.get(case["pair_id"]))
+            if args.trace_first_action:
+                row["first_action"] = first_action
             rows.append(row)
             atomic_json(args.output, result)
             if len(rows) % 10 == 0 or len(rows) == len(cases):
