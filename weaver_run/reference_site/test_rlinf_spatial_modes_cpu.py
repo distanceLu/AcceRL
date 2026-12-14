@@ -103,6 +103,8 @@ class SpatialModesTests(unittest.TestCase):
                 worker = directory / "worker-1.jsonl"
                 class Native:
                     def __init__(self):
+                        logger = SimpleNamespace(log_path=tmp, experiment_name="test")
+                        self.cfg = SimpleNamespace(runner=SimpleNamespace(logger=logger))
                         self.global_step = 0
                         self.max_steps = 8
                         self.saved = []
