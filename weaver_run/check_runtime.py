@@ -175,12 +175,20 @@ def main():
     if all_spatial_tasks not in ('0','1') or (all_spatial_tasks=='1' and not args.model_free):
         raise ValueError('Unexpected LIBERO task scope')
     task_ids = list(range(10)) if all_spatial_tasks=='1' else [0]
+    refill = os.environ.get('ACCERL_EARLY_REFILL', 'off')
+    if refill != 'off' and not (
+            refill in ('shadow', 'limited') and all_spatial_tasks == '1' and benchmark_name == 'libero_spatial'
+            and os.environ.get('ACCERL_POLICY_ACTION_BUDGET') and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
+            and os.environ.get('ACCERL_ROLLOUT_INVENTORY_GATE') == '1' and trainer_yield == '0' and control is None):
+        raise ValueError('Early refill requires gated ten-task Spatial training without trainer yields')
     expected_horizon = spec['benchmark_action_horizon']
     if all_spatial_tasks=='1':
         assert benchmark.get_benchmark_dict()[benchmark_name]().n_tasks == len(task_ids)
         pipeline = json.loads(Path(os.environ['ACCERL_PIPELINE_CONFIG']).read_bytes())
         horizons = pipeline['real_training_action_horizons_by_task']
         if pipeline.get('train_task_ids') is not None:
+            if refill != 'off':
+                raise ValueError('Early refill cannot run on a task subset')
             from libero_benchmark import spatial_training_subset
             assert benchmark_name == 'libero_spatial' and os.environ.get('ACCERL_POLICY_ACTION_BUDGET')
             task_ids = list(spatial_training_subset(pipeline['train_task_ids']))

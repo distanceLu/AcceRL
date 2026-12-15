@@ -34,8 +34,24 @@ def configured_episode_rate(value, *, model_free, real_workers, trajectory_jit, 
     return rate
 
 
+def configured_early_refill(env, pipeline, benchmark):
+    """Opt in on the driver. Never inherit an independent mode in worker processes."""
+    mode = env.get('ACCERL_EARLY_REFILL', 'off')
+    if mode == 'off':
+        return mode
+    if (mode not in ('shadow', 'limited') or not pipeline.model_free
+            or not pipeline.initial_state_enabled or pipeline.initial_state_count != 500
+            or benchmark != 'libero_spatial' or env.get('ACCERL_ALL_SPATIAL_TASKS') != '1'
+            or pipeline.train_task_id is not None or pipeline.train_task_ids is not None
+            or env.get('ACCERL_ROLLOUT_INVENTORY_GATE') != '1'
+            or env.get('ACCERL_TRAINER_YIELD_GATE') == '1'
+            or env.get('ACCERL_TRAINER_YIELD_CONTROL') not in (None, 'off')):
+        raise ValueError('Early refill requires shadow or limited mode on gated ten-task Spatial without trainer yield')
+    return mode
+
+
 class RealCollectionCoordinator:
-    def __init__(self, pipeline_config, *, real_episodes_per_minute=0.):
+    def __init__(self, pipeline_config, *, real_episodes_per_minute=0., early_refill='off'):
         self.pipeline_config = PipelineBudgetConfig.from_json(pipeline_config)
         if not self.pipeline_config.model_free:
             raise ValueError('RealCollectionCoordinator requires model_free collection')
@@ -49,6 +65,12 @@ class RealCollectionCoordinator:
         self._gate_deferred_polls = 0
         self._gate_transitions = 0
         self._episode_rate = _episode_rate(real_episodes_per_minute)
+        if early_refill not in ('off', 'shadow', 'limited') or (self._episode_rate and early_refill != 'off'):
+            raise ValueError('Invalid early refill mode or incompatible fixed episode rate')
+        self._early_refill = early_refill
+        self._gate_policy = self._gate_stock = None
+        self._refill = dict(mode=early_refill, candidate_versions=0, grants=0, version_grants=0,
+                            last_candidate=None, last_grant=None)
         self._episode_interval = 60. / self._episode_rate if self._episode_rate else 0.
         self._next_episode_at = float('-inf')
         self._rate_deferred_polls = 0
@@ -152,6 +174,30 @@ class RealCollectionCoordinator:
         self._initial_state_owner(training_pool)
         return self.initial_state_checkpoint()
 
+    def _refill_candidate(self, status):
+        # Only the serialized lease owner can observe the live count. The model-free
+        # coordinator has no pending episode queue. Include any recovered reservations.
+        if (self._early_refill == 'off' or not self._versions or self._versions[0] < 8
+                or self._gate_policy != self._versions[0] or self._gate_stock is None
+                or self._gate_stock > 1152 or self._refill['version_grants'] >= 2
+                or max(len(self._leases), status.get('episodes_inflight', 0)) > 2
+                or status.get('recovery_required_tokens')):
+            return None
+        if status and status['available_env_steps'] <= self.initial_state_pool['reset_steps']:
+            return None
+        if 'policy_action_budget' in status:
+            reserved = sum(x['initial_state']['max_action_steps'] for x in self._leases.values())
+            if status['known_action_steps'] + reserved >= status['policy_action_budget']:
+                return None
+        candidate = dict(policy_version=self._gate_policy, revision=self._gate_revision,
+                         eligible_next=self._gate_stock, active_real=len(self._leases),
+                         pending_episode_count=0)
+        prior = self._refill['last_candidate']
+        if prior is None or prior['policy_version'] != self._gate_policy:
+            self._refill['candidate_versions'] += 1
+            self._refill['last_candidate'] = candidate
+        return candidate if self._early_refill == 'limited' else None
+
     def acquire_real(self, worker_id, initial_state_pool=None):
         if self.pipeline_stopped:
             return {'stopped': True}
@@ -180,9 +226,12 @@ class RealCollectionCoordinator:
         if active_count >= self.pipeline_config.max_real_in_flight:
             return None
         # 只挡新回合。已分配的初态、在途动作和预算收尾照常处理。
+        grant = None
         if self._gate_closed_since is not None:
-            self._gate_deferred_polls += 1
-            return None
+            grant = self._refill_candidate(status if owner is not None else {})
+            if grant is None:
+                self._gate_deferred_polls += 1
+                return None
         initial_state = None
         if owner is not None:
             action_limit = initial_state_pool['max_action_steps']
@@ -199,6 +248,10 @@ class RealCollectionCoordinator:
             lease['initial_state'] = initial_state
         self._leases[lease['token']] = lease
         self._counts['real_admitted'] += 1
+        if grant is not None:
+            self._refill['grants'] += 1
+            self._refill['version_grants'] += 1
+            self._refill['last_grant'] = grant
         if self._episode_interval:
             self._next_episode_at = lease['acquired_at'] + self._episode_interval
             self._rate_idle_budget = None
@@ -286,6 +339,11 @@ class RealCollectionCoordinator:
     def pipeline_status(self):
         self._check_leases()
         states = self.initial_state_scheduler.status() if self.initial_state_scheduler else {}
+        extra = {}
+        if self._early_refill != 'off':
+            extra['early_refill'] = dict(deepcopy(self._refill),
+                current_version=self._versions[0] if self._versions else None,
+                gate_policy_version=self._gate_policy, eligible_next=self._gate_stock)
         return dict(budget=dict(config=self.pipeline_config.to_dict(),
                     active_real=len(self._leases), active_imagine=0,
                     reserved_frame_bytes=0, pending_episode_count=0, pending_seed_count=0,
@@ -300,7 +358,7 @@ class RealCollectionCoordinator:
                     real_episodes_per_minute=self._episode_rate,
                     real_rate_deferred_polls=self._rate_deferred_polls,
                     real_rate_wait_seconds=max(0., self._next_episode_at - time.monotonic()),
-                    **self._counts), initial_states=states,
+                    **extra, **self._counts), initial_states=states,
                     frames={'resident_frame_bytes': 0}, train_windows=0, eval_windows=0, pending_draws=0)
 
     def _budget_exhausted(self, states):
@@ -311,12 +369,17 @@ class RealCollectionCoordinator:
             and not states['recovery_required_tokens']
             and states['available_env_steps'] <= self.initial_state_pool['reset_steps'])
 
-    def set_rollout_gate(self, revision, closed):
+    def set_rollout_gate(self, revision, closed, policy_version=None, eligible_next=None):
         # Replay 是唯一发布方。迟到的旧通知不能覆盖较新的准入状态。
         if self._episode_rate:
             raise ValueError('The fixed real episode rate and Replay inventory gate are mutually exclusive')
         if revision <= self._gate_revision:
             return
+        if self._early_refill != 'off':
+            if (policy_version is not None and (type(policy_version) is not int or policy_version < 0)
+                    or type(eligible_next) is not int or eligible_next < 0):
+                raise ValueError('Expected versioned inventory for early refill')
+            self._gate_policy, self._gate_stock = policy_version, eligible_next
         self._gate_revision = revision
         if closed == (self._gate_closed_since is not None):
             return
@@ -351,5 +414,7 @@ class RealCollectionCoordinator:
             raise ValueError('Model-free publication requires a nonnegative Policy version and no World version')
         if self._versions is not None and policy < self._versions[0]:
             raise ValueError('Policy publication versions cannot move backwards')
+        if self._versions is None or self._versions[0] != policy:
+            self._refill['version_grants'] = 0
         self._versions = policy, 0
         return {'production_versions': [policy, 0]}

@@ -738,7 +738,10 @@ class ReplayBufferActor:
         self.real_sampling = os.environ.get('ACCERL_REAL_SAMPLING', 'chunks')
         self.rollout_gate_collector = None
 
-    def configure_rollout_inventory_gate(self, collector, batch_size):
+    def configure_rollout_inventory_gate(self, collector, batch_size, early_refill='off'):
+        if early_refill not in ('off', 'shadow', 'limited') or (early_refill != 'off' and batch_size != 576):
+            raise ValueError('Early refill requires a 576-chunk global batch')
+        self.early_refill = early_refill
         self.rollout_gate_collector = collector
         self.rollout_gate_batch = batch_size
         self.rollout_gate_closed = False
@@ -756,11 +759,16 @@ class ReplayBufferActor:
         elif stock['eligible_next'] >= 2 * batch:
             closed = True
         changed = closed != self.rollout_gate_closed
-        if changed or reason in ('published', 'configured'):
+        # Refresh the closed-gate stock on both reservations and arrivals. The
+        # current policy version must match at the lease owner before a grant.
+        refill = self.early_refill != 'off'
+        if changed or reason in ('published', 'configured') or (
+                refill and closed and (stock['policy_version'] or 0) >= 8):
             self.rollout_gate_closed = closed
             self.rollout_gate_revision += 1
             # 工作者只查本地租约状态，库存变化异步通知，不在动作路径上做 RPC。
-            self.rollout_gate_collector.set_rollout_gate.remote(self.rollout_gate_revision, closed)
+            extra = (stock['policy_version'], stock['eligible_next']) if refill else ()
+            self.rollout_gate_collector.set_rollout_gate.remote(self.rollout_gate_revision, closed, *extra)
             self.telemetry.event('rollout_inventory_gate_decision', details=dict(stock,
                 closed=closed, changed=changed, revision=self.rollout_gate_revision,
                 reason=reason, batch_size=batch, close_at=2*batch, open_at=5*batch//4))
@@ -4733,7 +4741,8 @@ def main(args):
     if all_spatial and (not model_free or args.benchmark not in SUPPORTED_BENCHMARKS or not pipeline_config.initial_state_enabled):
         raise ValueError('Ten-task training requires model-free LIBERO with explicit initial-state allocation')
     rollout_inventory_gate = os.environ.get('ACCERL_ROLLOUT_INVENTORY_GATE') == '1'
-    from real_collection import configured_episode_rate
+    from real_collection import configured_episode_rate, configured_early_refill
+    early_refill = configured_early_refill(os.environ, pipeline_config, args.benchmark)
     real_episode_rate = configured_episode_rate(os.environ.get('ACCERL_REAL_EPISODES_PER_MINUTE', '0'),
         model_free=model_free, real_workers=pipeline_config.real_workers, trajectory_jit=trajectory_jit,
         real_sampling=real_sampling, inventory_gate=rollout_inventory_gate)
@@ -4923,7 +4932,7 @@ def main(args):
     if model_free:
         from real_collection import RealCollectionCoordinator
         producer_coordinators = [ray.remote(RealCollectionCoordinator).remote(
-            pipeline_config.to_dict(), real_episodes_per_minute=real_episode_rate)]
+            pipeline_config.to_dict(), real_episodes_per_minute=real_episode_rate, early_refill=early_refill)]
     else:
         producer_coordinators = wm_replay_buffers
     batch_coordinator = (ray.remote(GlobalBatchCoordinator).remote(
@@ -5182,7 +5191,8 @@ def main(args):
                  for index, replay in enumerate(replay_buffers)])
         if rollout_inventory_gate:
             batch = args.train_batch_size * args.accumulation_steps * args.num_trainer_gpus
-            ray.get(replay_buffers[0].configure_rollout_inventory_gate.remote(producer_coordinators[0], batch))
+            ray.get(replay_buffers[0].configure_rollout_inventory_gate.remote(
+                producer_coordinators[0], batch, early_refill=early_refill))
 
     def sync_model(kind, pool):
         publication_started_ns = time.time_ns()

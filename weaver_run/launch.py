@@ -351,6 +351,8 @@ def add_rollout_arguments(parser):
                         help='Optional AdamW eps override for the 256-bin lm_head parameter group (e.g. 1e-5 to suppress tail drift).')
     parser.add_argument('--rollout-inventory-gate', action='store_true',
                         help='Limit new real rollouts by eligible replay inventory during eight-worker trajectory JIT.')
+    parser.add_argument('--early-refill', choices=('off', 'shadow', 'limited'), default='off',
+                        help='Record or apply early refill for a gated ten-task Spatial comparison without trainer yields.')
 
 
 def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_policy):
@@ -360,7 +362,7 @@ def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_poli
 
 
 def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False,
-                    *, trainer_yield_control=None, trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
+                    *, trainer_yield_control=None, early_refill='off', trajectory_jit=False, real_sampling='chunks', compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None):
     require(benchmark in SUPPORTED_BENCHMARKS, f'Unsupported LIBERO benchmark: {benchmark!r}')
     require(benchmark == DEFAULT_BENCHMARK or model_free, '--benchmark other than libero_spatial requires --model-free')
     require(pretrained_policy in SUPPORTED_PRETRAINED_POLICIES, f'Unsupported pretrained policy: {pretrained_policy!r}')
@@ -459,6 +461,10 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(not rollout_inventory_gate or (model_free and real_workers in (8, 12) and trajectory_jit and
                                           real_sampling in REAL_BLOCK_SAMPLING),
             'Rollout inventory gate requires eight- or twelve-worker model-free JIT with uniform_blocks or first_use_blocks')
+    require(early_refill in ('off', 'shadow', 'limited'), 'Unknown early refill mode')
+    require(early_refill == 'off' or (rollout_inventory_gate and all_spatial_tasks and
+            benchmark == 'libero_spatial' and not trainer_yield_gate and trainer_yield_control is None),
+            '--early-refill requires gated ten-task LIBERO-Spatial training without trainer yields')
     require(type(real_workers) is int and real_workers in (4, 8, 12), 'Model-free rollout count must be 4, 8, or 12')
     require(type(no_micro_cache_trim) is bool, 'no_micro_cache_trim must be bool')
     require(model_free or (real_workers == 4 and not no_micro_cache_trim),
@@ -509,6 +515,8 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
         explicit['trainer_yield_gate'] = True
     if trainer_yield_control is not None:
         explicit['trainer_yield_control'] = trainer_yield_control
+    if early_refill != 'off':
+        explicit['early_refill'] = early_refill
     if policy_lr_decay_steps is not None:
         explicit['policy_lr_decay_steps'] = policy_lr_decay_steps
     if policy_lr_min_ratio is not None:
@@ -521,7 +529,7 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
                 rollout_inventory_gate=rollout_inventory_gate, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, compile_action_inference=compile_action_inference)
 
 
-def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None, trainer_yield_control=None):
+def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None, trainer_yield_control=None, early_refill='off'):
     args = [] if real_workers == 4 else ['--real-workers', str(real_workers)]
     if all_spatial_tasks:
         args.append('--all-spatial-tasks')
@@ -575,6 +583,8 @@ def rollout_arguments(real_workers=4, no_micro_cache_trim=False, rollout_invento
         args.append('--trainer-yield-gate')
     if trainer_yield_control is not None:
         args.append('--trainer-yield-' + trainer_yield_control)
+    if early_refill != 'off':
+        args.extend(['--early-refill', early_refill])
     if policy_lr_decay_steps is not None:
         args.extend(['--policy-lr-decay-steps', str(policy_lr_decay_steps)])
     if policy_lr_min_ratio is not None:
@@ -643,7 +653,7 @@ def exec_managed_driver(overrides=()):
                     selected.rollout_inventory_gate, real_episodes_per_minute=selected.real_episodes_per_minute, trainer_mps_percent=selected.trainer_mps_percent, all_spatial_tasks=selected.all_spatial_tasks, trainer_compile=selected.trainer_compile, compile_action_inference=selected.compile_action_inference, fp8_base_linear=selected.fp8_base_linear, fp8_bf16_forward=selected.fp8_bf16_forward,
                     jit_train_micro=selected.jit_train_micro, distributed_deferred_forward_vote=selected.distributed_deferred_forward_vote,
                     policy_backend=selected.policy_backend, flat_ipc_weights=selected.flat_ipc_weights,
-                    trainer_yield_gate=selected.trainer_yield_gate, trainer_yield_control=selected.trainer_yield_control,
+                    trainer_yield_gate=selected.trainer_yield_gate, trainer_yield_control=selected.trainer_yield_control, early_refill=selected.early_refill,
                     policy_lr_decay_steps=selected.policy_lr_decay_steps, policy_lr_min_ratio=selected.policy_lr_min_ratio,
                     benchmark=selected.benchmark, train_task_id=selected.train_task_id, real_env_step_budget=selected.real_env_step_budget,
                     pretrained_policy=selected.pretrained_policy, policy_train_start_step=selected.policy_train_start_step,
@@ -736,6 +746,11 @@ def exec_managed_driver(overrides=()):
         env['ACCERL_TRAINER_YIELD_CONTROL'] = selected.trainer_yield_control
     else:
         env.pop('ACCERL_TRAINER_YIELD_CONTROL', None)
+    # The driver's parsed argv takes precedence over inherited settings.
+    if selected.early_refill == 'off':
+        env.pop('ACCERL_EARLY_REFILL', None)
+    else:
+        env['ACCERL_EARLY_REFILL'] = selected.early_refill
     if selected.policy_lr_decay_steps is not None:
         env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(selected.policy_lr_decay_steps)
     else:
@@ -759,10 +774,12 @@ def exec_managed_driver(overrides=()):
     os.execve(sys.executable,[sys.executable,str(ENGINE/"train.py"),*argv],env)
 
 
-def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None, trainer_yield_control=None):
+def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed_validation=None, batch_autotune=False, trajectory_jit=False, real_sampling='chunks', real_workers=4, no_micro_cache_trim=False, rollout_inventory_gate=False, compile_action_inference=False, real_episodes_per_minute=0.0, trainer_mps_percent=100, trainer_compile='auto', all_spatial_tasks=False, fp8_base_linear=False, fp8_bf16_forward=False, jit_train_micro=None, distributed_deferred_forward_vote=False, policy_backend='zero2', flat_ipc_weights=False, trainer_yield_gate=False, policy_lr_decay_steps=None, policy_lr_min_ratio=None, freeze_vit=False, lm_head_adam_eps=None, benchmark=DEFAULT_BENCHMARK, real_env_step_budget=None, pretrained_policy='default', policy_train_start_step=0, max_policy_updates=None, initial_weights=None, train_task_id=None, spatial_comparison=False, training_seed=None, train_task_ids=None, policy_action_budget=None, policy_lr=None, value_lr=None, kl_coef=None, policy_warmup_steps=None, value_warmup_steps=None, trainer_yield_control=None, early_refill='off'):
     rollout_options(model_free, real_workers, no_micro_cache_trim, rollout_inventory_gate,
-                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_backend=policy_backend, flat_ipc_weights=flat_ipc_weights, trainer_yield_gate=trainer_yield_gate, trainer_yield_control=trainer_yield_control, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, freeze_vit=freeze_vit, lm_head_adam_eps=lm_head_adam_eps, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
+                    trajectory_jit=trajectory_jit, real_sampling=real_sampling, real_episodes_per_minute=real_episodes_per_minute, trainer_mps_percent=trainer_mps_percent, all_spatial_tasks=all_spatial_tasks, trainer_compile=trainer_compile, compile_action_inference=compile_action_inference, fp8_base_linear=fp8_base_linear, fp8_bf16_forward=fp8_bf16_forward, jit_train_micro=jit_train_micro, distributed_deferred_forward_vote=distributed_deferred_forward_vote, policy_backend=policy_backend, flat_ipc_weights=flat_ipc_weights, trainer_yield_gate=trainer_yield_gate, trainer_yield_control=trainer_yield_control, early_refill=early_refill, policy_lr_decay_steps=policy_lr_decay_steps, policy_lr_min_ratio=policy_lr_min_ratio, freeze_vit=freeze_vit, lm_head_adam_eps=lm_head_adam_eps, benchmark=benchmark, train_task_id=train_task_id, real_env_step_budget=real_env_step_budget, pretrained_policy=pretrained_policy, policy_train_start_step=policy_train_start_step, max_policy_updates=max_policy_updates, initial_weights=initial_weights, policy_lr=policy_lr, value_lr=value_lr, kl_coef=kl_coef, policy_warmup_steps=policy_warmup_steps, value_warmup_steps=value_warmup_steps)
     batch_autotune_options(model_free,num_eval_workers,batch_autotune)
+    require(early_refill == 'off' or (spatial_comparison and train_task_ids is None),
+            '--early-refill requires the complete ten-task Spatial comparison')
     put(work/'visualization_config.json',read(RECIPE/'visualization.json'))
     host=settings()
     recipe = policy_recipe(benchmark, pretrained_policy)
@@ -866,6 +883,8 @@ def prepare(work, ids, run_id, *, model_free=False, num_eval_workers=None, fixed
         env['ACCERL_TRAINER_YIELD_GATE'] = '1'
     if trainer_yield_control is not None:
         env['ACCERL_TRAINER_YIELD_CONTROL'] = trainer_yield_control
+    if early_refill != 'off':
+        env['ACCERL_EARLY_REFILL'] = early_refill
     if policy_lr_decay_steps is not None:
         env['ACCERL_POLICY_LR_DECAY_STEPS'] = str(policy_lr_decay_steps)
     if policy_lr_min_ratio is not None:
@@ -1034,7 +1053,7 @@ def main():
                               args.rollout_inventory_gate, real_episodes_per_minute=args.real_episodes_per_minute, trainer_mps_percent=args.trainer_mps_percent, all_spatial_tasks=args.all_spatial_tasks, trainer_compile=args.trainer_compile, compile_action_inference=args.compile_action_inference, fp8_base_linear=args.fp8_base_linear, fp8_bf16_forward=args.fp8_bf16_forward,
                               jit_train_micro=args.jit_train_micro, distributed_deferred_forward_vote=args.distributed_deferred_forward_vote,
                               policy_backend=args.policy_backend, flat_ipc_weights=args.flat_ipc_weights,
-                              trainer_yield_gate=args.trainer_yield_gate, trainer_yield_control=args.trainer_yield_control,
+                              trainer_yield_gate=args.trainer_yield_gate, trainer_yield_control=args.trainer_yield_control, early_refill=args.early_refill,
                               policy_lr_decay_steps=args.policy_lr_decay_steps, policy_lr_min_ratio=args.policy_lr_min_ratio,
                               benchmark=args.benchmark, train_task_id=args.train_task_id, real_env_step_budget=args.real_env_step_budget,
                               pretrained_policy=args.pretrained_policy, policy_train_start_step=args.policy_train_start_step,

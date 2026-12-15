@@ -163,6 +163,10 @@ def run(args):
     root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
     training_seed = getattr(args, 'training_seed', None)
     task_ids = getattr(args, 'train_task_ids', None)
+    early_refill = getattr(args, 'early_refill', 'off')
+    if (early_refill != root_record.get('early_refill', 'off') or
+            (early_refill != 'off' and (not comparison or startup or task_ids is not None))):
+        raise ValueError('Early refill requires the matching ten-task Spatial comparison manifest')
     action_budget = getattr(args, 'policy_action_budget', None)
     if short_run and (action_budget is not None or root_record.get('policy_action_budget') != 1_000_000):
         raise ValueError('Spatial short runs require the implicit 1M action budget')
@@ -264,6 +268,8 @@ def run(args):
             report['train_task_ids'] = list(task_ids)
         if record.get('trainer_yield_control') is not None:
             report['trainer_yield_control'] = record['trainer_yield_control']
+        if early_refill != 'off':
+            report['early_refill'] = early_refill
         training.atomic_json(args.root/'spatial_short_run.json', report)
         receipt.update(state='succeeded', ordered_phases=['training', 'final_checkpoint_cpu_audit', 'short_run_report'],
                        evaluation_budget_seconds=0, evaluation={'skipped': True, 'reason':'separately_scheduled_frozen_panel'},
