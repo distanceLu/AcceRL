@@ -8,6 +8,30 @@ from spatial_short_run import measurement_due, build_report
 
 
 class ShortRunTest(unittest.TestCase):
+    def test_clock_crossing_before_policy_ack_does_not_drain(self):
+        ns=10**9
+        for mode, seconds in [('off',720),('shadow',1080),('limited',1080),('first-two',1080)]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                receipt = dict(run_id='mine', early_refill=mode, last_synchronized_epochs=58,
+                    short_measurement=dict(policy_step=8,start_ns=ns,steady_seconds=seconds))
+                target = (seconds+1)*ns
+                with sqlite3.connect(root/'collection.sqlite') as db:
+                    db.execute('create table events(run_id,workload,kind,model_version,ts_ns,details_json)')
+                    def publish(run,step,stamp,kind='policy'):
+                        db.execute("insert into events values(?,null,'weight_publication_committed',?,?,?)",
+                                   (run,step,stamp,json.dumps(dict(kind=kind,ack_completed_ns=stamp))))
+                        db.commit()
+                    publish('mine',8,ns)
+                    publish('mine',58,target-841103375)
+                    publish('other',59,target)
+                    publish('mine',59,target,'world')
+                    self.assertFalse(measurement_due(receipt,root,target+1))
+                    publish('mine',59,target+14*ns)
+                    self.assertFalse(measurement_due(receipt,root,target+13*ns))
+                    self.assertTrue(measurement_due(receipt,root,target+14*ns))
+                db.close()
+
     def test_refill_windows_are_bound_to_the_requested_mode(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

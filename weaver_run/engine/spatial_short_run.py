@@ -91,7 +91,17 @@ def measurement_due(receipt, directory, now_ns):
         if anchor is None:
             return False
         measurement.update(start_ns=anchor, policy_step=step, steady_seconds=duration)
-    return now_ns >= measurement['start_ns'] + duration * 10**9
+    target = measurement['start_ns'] + duration * 10**9
+    if now_ns < target:
+        return False
+    # The learner can be between updates when the wall clock crosses the
+    # target. Draining at that instant can leave the last publication short.
+    # Only use the same per-run policy ACKs as build_report. The wrapper's
+    # independent wall deadline and manual stop still preempt this condition.
+    with closing(connect(directory)) as db:
+        publications = publication_rows(db, receipt['run_id'])
+    return any(step > measurement['policy_step'] and target <= stamp <= now_ns
+               for step, stamp in publications.items())
 
 
 def weights(directory, run_id, reason):
