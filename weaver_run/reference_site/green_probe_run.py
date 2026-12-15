@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from weaver_run.git_version import revision
 from weaver_run.reference_site.dispatcher.worker import GPU_UUIDS, MPS_PIPE
+from weaver_run.reference_site.green_probe_analysis import summarize_graph, summarize_pairs
 
 GPU_IDS = (4, 5, 6, 7)
 NVCC = '/usr/local/cuda-13.0/bin/nvcc'
@@ -33,6 +34,12 @@ MODES = {
     'two_mps_100': (ROLES, True, 100, 100),
     'two_mps_95': (ROLES, True, 95, 100),
 }
+CONTRAST = {
+    'paired_mps_100': (ROLES, True, 100, 100),
+    'graph_direct': (('graph',), False, None, None),
+    'graph_mps_100': (('graph',), True, 100, 100),
+}
+CONFIGS = {**MODES, **CONTRAST}
 
 
 def need(ok, msg):
@@ -53,7 +60,7 @@ def environment(root, gpu=None, mode=None, role=None):
              CUDA_VISIBLE_DEVICES='', CUDA_CACHE_PATH=str(root / 'cuda_cache'),
              PATH='/usr/local/cuda-13.0/bin:/usr/bin:/bin')
     if gpu is not None:
-        roles, mps, tr, inf = MODES[mode]
+        roles, mps, tr, inf = CONFIGS[mode]
         need(gpu in GPU_IDS and role in roles, 'invalid child assignment')
         e['CUDA_VISIBLE_DEVICES'] = GPU_UUIDS[GPU_IDS.index(gpu)]
         # An isolated empty directory disables auto-discovery of a default server.
@@ -131,7 +138,9 @@ def summarize(records):
 
 
 def collect(root, name, server):
-    roles, use_mps, _, _ = MODES[name]
+    roles, use_mps, _, _ = CONFIGS[name]
+    paired = name == 'paired_mps_100'
+    graph = name.startswith('graph_')
     folder = root / name
     folder.mkdir()
     children, seen, observations = {}, set(), []
@@ -145,8 +154,9 @@ def collect(root, name, server):
                     prefix = sync / role
                     out, err = [stack.enter_context(prefix.with_suffix(s).open('xb'))
                                 for s in ('.jsonl', '.log')]
-                    args = [str(root / 'green_probe'), '0', role, str(SMALL), str(REPS)]
-                    if role != 'both':
+                    lane = 'paired_' + role if paired else role
+                    args = [str(root / 'green_probe'), '0', lane, str(SMALL), '6' if paired else str(REPS)]
+                    if role in ROLES:
                         args.append(str(sync))
                     children[gpu, role] = subprocess.Popen(
                         args, cwd=root, env=environment(root, gpu, name, role),
@@ -185,12 +195,18 @@ def collect(root, name, server):
                 for line in lines:
                     x = json.loads(line)
                     need(x['pid'] == proc.pid and x['device'] == 0 and
-                         (role == 'both' or x['role'] == role), 'process/role mismatch')
+                         (role == 'both' or x['role'] == ('infer' if graph else role)), 'process/role mismatch')
                     need(x['uuid'].lower().removeprefix('gpu-') == GPU_UUIDS[GPU_IDS.index(gpu)][4:],
                          'wrong physical GPU')
                     data.append(x)
             vals['visible_sms'] = {x['role']: x['visible_sms'] for x in data}
-            vals.update(summarize(data))
+            if paired:
+                vals.update(summarize_pairs(data))
+            elif graph:
+                vals.update(summarize_graph(data))
+            else:
+                vals.update(summarize(data))
+                vals['smid_scope'] = 'client-local' if use_mps else 'observed identifiers'
         except (ValueError, KeyError, TypeError) as e:
             vals['error'] = str(e)[:750]
         results[str(gpu)] = vals
@@ -201,12 +217,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--check-only', action='store_true')
+    parser.add_argument('--contrast', action='store_true')
     args = parser.parse_args()
     root = args.output.resolve(strict=True)
     need(root == args.output and root.parent == Path('/mnt/data/lcx1/dong/WEAVER/experiments'),
          'expected a dedicated experiment on the project disk')
     commit = revision(REPO)
-    report = dict(git_commit=commit, gpu_ids=list(GPU_IDS), cuda_initialized=False)
+    report = dict(git_commit=commit, gpu_ids=list(GPU_IDS), cuda_initialized=False, contrast=args.contrast)
     if args.check_only:
         need(os.environ.get('CUDA_VISIBLE_DEVICES') == '', 'CPU-only validation')
         report.update(build=compile_probe(root), valid=True)
@@ -214,7 +231,7 @@ def main():
         return
     from weaver_run.reference_site.green_probe_queue import verify_lease
     from weaver_run.reference_site.queue_wrapper.training_entry import mps_authorization
-    report['lease'] = verify_lease(root, commit)
+    report['lease'] = verify_lease(root, commit, contrast=args.contrast)
     auth = mps_authorization()
     server = auth['server']['pid']
     report['server'] = server
@@ -222,7 +239,7 @@ def main():
     (root / 'no_server').mkdir(mode=0o700)
     report['modes'] = {}
     report['complete'] = False
-    for mode in MODES:
+    for mode in (CONTRAST if args.contrast else MODES):
         need(mps_authorization()['server']['pid'] == server, 'MPS identity changed')
         for _ in range(30):
             if not mps_clients(server):

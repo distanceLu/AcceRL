@@ -637,6 +637,7 @@ def main():
     if sys.argv[1:2] == ["green-probe"]:
         parser = argparse.ArgumentParser(prog="./run.sh green-probe", allow_abbrev=False)
         parser.add_argument("--id", dest="label", required=True)
+        parser.add_argument("--contrast", action="store_true", help="Run the separate contrast protocol")
         parser.add_argument("--check-only", action="store_true", help="CPU admission and isolated queue check")
         args = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, "h20-xyff52ab-0001") and
@@ -647,7 +648,8 @@ def main():
         from weaver_run.reference_site.green_probe_queue import submit
         with (EXPERIMENTS / ".launch.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            print(json.dumps(submit(sys.modules[__name__], args.label, check_only=args.check_only), indent=2))
+            print(json.dumps(submit(sys.modules[__name__], args.label, check_only=args.check_only,
+                                    contrast=args.contrast), indent=2))
         return
     if sys.argv[1:2] == ["replay-probe"]:
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and

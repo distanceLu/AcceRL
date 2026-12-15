@@ -91,7 +91,37 @@ class GreenProbeQueueTest(unittest.TestCase):
         self.assertEqual(job["timeout_seconds"], 900)
         self.assertEqual(job["cwd"], str(self.runtime))
         self.assertEqual(job["argv"][-2:], ["--output", str(self.root)])
+        self.assertNotIn("--contrast", job["argv"])
+        self.assertFalse(first["contrast"])
         self.assertEqual(first["gpu_ids"], [4, 5, 6, 7])
+
+    def test_contrast_preflight_and_queue_preserve_argument_order(self):
+        self.admit["contrast"] = True
+        dry = probe.submit(self.cli, self.label, contrast=True, check_only=True)
+        self.assertTrue(dry["contrast"])
+        self.assertFalse(self.root.exists())
+        first = probe.submit(self.cli, self.label, contrast=True)
+        self.assertTrue(first["contrast"])
+        self.assertEqual(first, probe.submit(self.cli, self.label, contrast=True))
+        self.assertEqual(len(self.cli.cpu.call_args_list), 2)
+        for check in self.cli.cpu.call_args_list:
+            self.assertEqual(check.args[0][4:6], ["--contrast", "--output"])
+        self.assertEqual(self.store.list()[0]["argv"][4:], ["--contrast", "--output", str(self.root)])
+        self.assertTrue(json.loads((self.root / "experiment.json").read_bytes())["contrast"])
+        with self.assertRaisesRegex(ValueError, "Different experiment"):
+            probe.submit(self.cli, self.label)
+        self.cli.create.assert_called_once()
+
+    def test_contrast_rejects_unmatched_or_missing_cpu_flag(self):
+        for response in ({}, {"contrast": False}, {"contrast": 1}):
+            with self.subTest(response=response), patch.dict(self.admit, response):
+                with self.assertRaisesRegex(ValueError, "CPU admission"):
+                    probe.submit(self.cli, self.label, contrast=True)
+        self.admit["contrast"] = True
+        with self.assertRaisesRegex(ValueError, "CPU admission"):
+            probe.submit(self.cli, self.label)
+        self.assertFalse(self.root.exists())
+        self.cli.create.assert_not_called()
 
     def test_garbage_or_reused_output_blocked(self):
         for name in ("../escape", "", "q" * 41):
@@ -136,8 +166,9 @@ class GreenProbeQueueTest(unittest.TestCase):
             probe.submit(self.cli, self.label)
         self.assertEqual(len(self.store.list()), 1)
 
-    def lease(self):
-        first = probe.submit(self.cli, self.label)
+    def lease(self, *, contrast=False):
+        self.admit["contrast"] = contrast
+        first = probe.submit(self.cli, self.label, contrast=contrast)
         env = dict(EXPERIMENT_QUEUE_JOB_ID=first["job_id"], EXPERIMENT_QUEUE_MANUAL="0",
                    EXPERIMENT_QUEUE_TIMEOUT_SECONDS="900", CUDA_VISIBLE_DEVICES=",".join(probe.GPU_UUIDS),
                    CUDA_MPS_PIPE_DIRECTORY=probe.MPS_PIPE)
@@ -155,6 +186,8 @@ class GreenProbeQueueTest(unittest.TestCase):
     def test_live_claim_requires_same_process_birth_and_exact_gpu_scope(self):
         first = self.lease()
         result = probe.verify_lease(self.root, self.head)
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            probe.verify_lease(self.root, self.head, contrast=True)
         self.assertEqual(result["job_id"], first["job_id"])
         self.assertEqual(result["state"], "running")
         with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1,2,3"}):
@@ -163,6 +196,18 @@ class GreenProbeQueueTest(unittest.TestCase):
         self.live.return_value = dict(self.live.return_value, birth_ticks=765)
         with self.assertRaisesRegex(ValueError, "birth mismatch"):
             probe.verify_lease(self.root, self.head)
+
+    def test_contrast_lease_cannot_be_used_for_the_original_probe(self):
+        self.lease(contrast=True)
+        self.assertTrue(probe.verify_lease(self.root, self.head, contrast=True)["contrast"])
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            probe.verify_lease(self.root, self.head)
+        with self.store.connect() as db:
+            cmd = json.loads(db.execute("SELECT argv_json FROM jobs").fetchone()[0])
+            cmd.remove("--contrast")
+            db.execute("UPDATE jobs SET argv_json=?", (json.dumps(cmd),))
+        with self.assertRaisesRegex(ValueError, "running"):
+            probe.verify_lease(self.root, self.head, contrast=True)
 
     def test_stale_claim_cannot_launch_cuda(self):
         first = self.lease()

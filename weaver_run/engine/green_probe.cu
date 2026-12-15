@@ -1,7 +1,9 @@
 // CUDA 13, Hopper. nvcc -std=c++17 -O3 -arch=sm_90 green_probe.cu -lcuda -o green_probe
 // green_probe DEVICE both SMALL_SMS REPEATS
+// green_probe DEVICE graph SMALL_SMS REPEATS  (standalone capture/launch test)
 // green_probe DEVICE train|infer SMALL_SMS REPEATS SHARED_EMPTY_DIRECTORY
-// One split, two pre-created streams. Switching occurs between completed kernels.
+// green_probe DEVICE paired_train|paired_infer 16 6 SHARED_EMPTY_DIRECTORY
+// Pre-created streams. Switching occurs between completed kernels.
 // Independently split clients have no contractual guarantee of complementary masks.
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -41,7 +43,7 @@ __device__ __forceinline__ Tick gpu_timer() {
 __device__ __forceinline__ unsigned sm_id() {
     unsigned id;
     asm volatile("mov.u32 %0, %%smid;" : "=r"(id) :: "memory");
-    return id;  // Physical indices may be sparse.
+    return id;  // May be sparse or virtualized. Compare within an address space.
 }
 
 // Per-CTA intervals describe observed device time, which may include preemption.
@@ -166,8 +168,8 @@ struct Device {
     std::string uuid;
 };
 
-void submit(const Lane &lane, Record *buffer, unsigned salt) {
-    tiles<<<kBlocks, 32 * kWarps, 0, lane.stream>>>(buffer, salt);
+void submit(const Lane &lane, Record *buffer, unsigned salt, unsigned blocks = kBlocks) {
+    tiles<<<blocks, 32 * kWarps, 0, lane.stream>>>(buffer, salt);
     CUDA_OK(cudaGetLastError());
 }
 
@@ -183,14 +185,15 @@ void print_set(const std::set<Tick> &values) {
 }
 
 void emit(const Device &gpu, const Lane &lane, const char *phase, int rep, unsigned salt,
-          Record *buffer, Tick host_start, Tick host_end) {
-    std::vector<Record> records(kBlocks);
-    CUDA_OK(cudaMemcpy(records.data(), buffer, sizeof(Record) * kBlocks, cudaMemcpyDeviceToHost));
+          Record *buffer, Tick host_start, Tick host_end, unsigned blocks = kBlocks,
+          const char *partition = nullptr) {
+    std::vector<Record> records(blocks);
+    CUDA_OK(cudaMemcpy(records.data(), buffer, sizeof(Record) * blocks, cudaMemcpyDeviceToHost));
     std::set<Tick> smids, bins;
     unsigned migrations = 0;
     uint32_t checksum = 2166136261u;
     Tick first = ULLONG_MAX, last = 0;
-    for (unsigned i = 0; i < kBlocks; ++i) {
+    for (unsigned i = 0; i < blocks; ++i) {
         const auto &v = records[i];
         require(v.first && v.last >= v.first, "CTA timestamp mismatch");
         first = std::min(first, v.first);
@@ -218,8 +221,131 @@ void emit(const Device &gpu, const Lane &lane, const char *phase, int rep, unsig
     print_set(smids);
     std::cout << ",\"active_10us_bins\":";
     print_set(bins);
+    if (partition)
+        std::cout << ",\"blocks\":" << blocks << ",\"partition\":\"" << partition << "\"";
     std::cout << "}" << std::endl;
     require(bool(std::cout), "cannot write measurement");
+}
+
+// The capture stream and the launch stream are separate experimental factors.
+// Both descriptors came from this process's single split, so compare observed
+// SM IDs with same-process direct controls, never with another run's masks.
+struct CapturedTile {
+    cudaGraph_t source = nullptr;
+    cudaGraphExec_t executable = nullptr;
+
+    CapturedTile() = default;
+    CapturedTile(const CapturedTile &) = delete;
+    CapturedTile &operator=(const CapturedTile &) = delete;
+    ~CapturedTile() {
+        if (executable) cudaGraphExecDestroy(executable);
+        if (source) cudaGraphDestroy(source);
+    }
+
+    void record(const Lane &lane, Record *buffer) {
+        CUDA_OK(cudaStreamBeginCapture(lane.stream, cudaStreamCaptureModeThreadLocal));
+        try {
+            submit(lane, buffer, 1);
+        } catch (...) {
+            (void)cudaStreamEndCapture(lane.stream, &source);
+            throw;
+        }
+        CUDA_OK(cudaStreamEndCapture(lane.stream, &source));
+        size_t count = 0;
+        CUDA_OK(cudaGraphGetNodes(source, nullptr, &count));
+        require(count == 1, "expected one captured tile launch");
+        cudaGraphNode_t node{};
+        CUDA_OK(cudaGraphGetNodes(source, &node, &count));
+        cudaGraphNodeType type{};
+        CUDA_OK(cudaGraphNodeGetType(node, &type));
+        require(type == cudaGraphNodeTypeKernel, "expected a kernel graph node");
+        CUDA_OK(cudaGraphInstantiateWithFlags(&executable, source, 0));
+    }
+};
+
+void graph_matrix(const Device &gpu, const Lane &small, const Lane &large,
+                  const Lane &full, Record *buffer, int repeats) {
+    const Lane *lanes[] = {&small, &large, &full};
+    const std::string names[] = {"small", "large", "full"};
+    CapturedTile graphs[3];
+    for (int i = 0; i < 3; ++i) {
+        std::cerr << "capture=" << names[i] << std::endl;
+        graphs[i].record(*lanes[i], buffer);
+    }
+    // All launches are serial. The addresses, kernel, input, and graph
+    // executables stay fixed. Clear device stamps outside each measurement
+    // so a failed or empty replay cannot validate using an earlier result.
+    for (int rep = -1; rep < repeats; ++rep) {
+        for (int offset = 0; offset < 4; ++offset) {
+            for (int item = 0; item < 3; ++item) {
+                const int src = (item + rep + 1) % 3;
+                const int dest = (src + (offset ? offset - 1 : 0)) % 3;
+                const Lane &launch = *lanes[dest];
+                const std::string phase = offset ? "graph_" + names[src] + "_to_" + names[dest]
+                                                 : "direct_" + names[dest];
+                if (rep < 0) std::cerr << "warmup=" << phase << std::endl;
+                CUDA_OK(cudaMemsetAsync(buffer, 0, kBlocks * sizeof(Record), launch.stream));
+                CUDA_OK(cuStreamSynchronize(launch.stream));
+                const Tick start = host_ns();
+                if (offset) CUDA_OK(cudaGraphLaunch(graphs[src].executable, launch.stream));
+                else submit(launch, buffer, 1);
+                CUDA_OK(cuStreamSynchronize(launch.stream));
+                const Tick end = host_ns();
+                if (rep >= 0) emit(gpu, launch, phase.c_str(), rep, 1, buffer, start, end);
+            }
+        }
+    }
+}
+
+// Across clients neither local SM numbers nor independently chosen resources
+// establish disjointness. Compare actual paired makespan under both assignments.
+// The load-aware policy knows the next work size and measures an oracle upper
+// bound on placement choices. There is no predictor or online training here.
+void paired_matrix(const Device &gpu, const Lane equal[2], const Lane &small,
+                   const Lane &large, const Lane &full, Record *buffer, unsigned salt,
+                   int repeats, const std::string &dir) {
+    const std::string role = salt ? "infer" : "train";
+    auto measure = [&](int phase, const std::string &name, int rep, const Lane &lane,
+                       const char *partition, unsigned blocks) {
+        CUDA_OK(cudaMemsetAsync(buffer, 0, blocks * sizeof(Record), lane.stream));
+        CUDA_OK(cuStreamSynchronize(lane.stream));
+        rendezvous(dir, role, phase, rep);
+        const Tick start = host_ns();
+        submit(lane, buffer, salt, blocks);
+        CUDA_OK(cuStreamSynchronize(lane.stream));
+        const Tick end = host_ns();
+        emit(gpu, lane, name.c_str(), rep, salt, buffer, start, end, blocks, partition);
+    };
+
+    // A and B are symmetrical resources from the same split in this process.
+    // Sequence indices rotate between rounds; rendezvous keys are stable.
+    const char *control[] = {"same_aa", "split_ab", "split_ba", "same_bb"};
+    for (int rep = 0; rep < repeats; ++rep) {
+        for (int j = 0; j < 4; ++j) {
+            const int arm = (j + rep) % 4;
+            const int lane = salt ? (arm & 1) : (arm >> 1);
+            measure(arm, control[arm], rep, equal[lane], lane ? "b" : "a", kBlocks);
+        }
+    }
+
+    // Each policy faces one train-heavy and one infer-heavy stage per round.
+    // Swap stage order in alternate rounds and rotate the tested policy.
+    const std::string policy[] = {"full", "static_train", "static_infer", "dynamic"};
+    for (int rep = 0; rep < repeats; ++rep) {
+        for (int j = 0; j < 4; ++j) {
+            const int arm = (j + rep) % 4;
+            for (int order = 0; order < 2; ++order) {
+                const unsigned heavy = (rep + order) % 2;  // 0 train, 1 infer
+                const bool use_large = (arm == 1 && !salt) || (arm == 2 && salt) ||
+                                       (arm == 3 && salt == heavy);
+                const Lane &lane = !arm ? full : (use_large ? large : small);
+                const char *part = !arm ? "full" : (use_large ? "large" : "small");
+                const std::string name = policy[arm] + (heavy ? "_infer" : "_train");
+                measure(4 + 2 * arm + heavy, name, rep, lane, part,
+                        salt == heavy ? 4 * kBlocks : kBlocks);
+            }
+        }
+    }
 }
 
 int integer(const char *s, int low, int high) {
@@ -233,11 +359,15 @@ int run(int argc, char **argv) {
     require(argc >= 3 && argc <= 6, "usage: green_probe DEVICE ROLE [SMALL_SMS REPEATS [SYNC_DIR]]");
     const std::string mode = argv[2];
     const bool both = mode == "both";
-    require((both && argc <= 5) || ((mode == "train" || mode == "infer") && argc == 6 && argv[5][0]),
-            "use both or a train/infer client pair with a shared directory");
+    const bool graph_mode = mode == "graph";
+    const bool paired = mode == "paired_train" || mode == "paired_infer";
+    require(((both || graph_mode) && argc <= 5) ||
+            ((mode == "train" || mode == "infer" || paired) && argc == 6 && argv[5][0]),
+            "use both, graph, or a train/infer or paired_train/paired_infer pair with a shared directory");
     const int ordinal = integer(argv[1], 0, 63);
     const unsigned request = argc >= 4 ? integer(argv[3], 1, 128) : 16;
     const int repeats = argc >= 5 ? integer(argv[4], 1, 24) : 5;
+    require(!paired || request == 16, "paired controls require 16 SMs per small partition");
     CUDA_OK(cuInit(0));
     CUDA_OK(cudaSetDevice(ordinal));
     CUDA_OK(cudaFree(nullptr));
@@ -269,17 +399,42 @@ int run(int argc, char **argv) {
     full[1].init(dev, gpu.device_sms, nullptr);
     small.init(dev, gpu.device_sms, &first);
     large.init(dev, gpu.device_sms, &rest);
+    Lane equal[2];
+    if (paired) {
+        CUdevResource halves[2]{};
+        unsigned count = 2;
+        CUDA_OK(cuDevSmResourceSplitByCount(halves, &count, &root, nullptr, 0, request));
+        require(count == 2 && small.target == request && halves[0].sm.smCount == request &&
+                halves[1].sm.smCount == request, "unavailable equal-size SM groups");
+        for (int i = 0; i < 2; ++i) equal[i].init(dev, gpu.device_sms, &halves[i]);
+    }
+    const unsigned capacity = paired ? 4 * kBlocks : kBlocks;
     Record *buffers[2]{};
     for (int i = 0; i < 2; ++i) {
-        CUDA_OK(cudaMalloc(&buffers[i], kBlocks * sizeof(Record)));
-        submit(full[i], buffers[i], i);
+        CUDA_OK(cudaMalloc(&buffers[i], capacity * sizeof(Record)));
+        submit(full[i], buffers[i], i, capacity);
         CUDA_OK(cuStreamSynchronize(full[i].stream));
         Lane &part = i ? small : large;
-        submit(part, buffers[i], i);
+        submit(part, buffers[i], i, capacity);
         CUDA_OK(cuStreamSynchronize(part.stream));
+        if (paired) {
+            submit(equal[i], buffers[i], i);
+            CUDA_OK(cuStreamSynchronize(equal[i].stream));
+        }
     }
     std::cerr << "READY pid=" << getpid() << " uuid=" << gpu.uuid << std::endl;
     sleep_until(host_ns() + 1500000000ULL);  // Allow the supervisor to inspect MPS membership.
+    if (graph_mode) {
+        graph_matrix(gpu, small, large, full[1], buffers[1], repeats);
+        for (auto *p : buffers) CUDA_OK(cudaFree(p));
+        return 0;
+    }
+    if (paired) {
+        const unsigned salt = mode == "paired_infer" ? 1 : 0;
+        paired_matrix(gpu, equal, small, large, full[salt], buffers[salt], salt, repeats, argv[5]);
+        for (auto *p : buffers) CUDA_OK(cudaFree(p));
+        return 0;
+    }
     const char *names[] = {"full", "train_large", "infer_large", "train_large_again"};
     for (int phase = 0; phase < 4; ++phase) {
         Lane *lanes[] = {&full[0], &full[1]};
