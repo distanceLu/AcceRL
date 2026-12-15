@@ -120,6 +120,9 @@ class ActualReplayRuntimeTests(unittest.IsolatedAsyncioTestCase):
         replay.configure_fresh([SimpleNamespace(evaluate_values=SimpleNamespace(remote=evaluate))])
         replay.set_fresh_versions(5,1);replay.add_segment(segment())
         result=await replay.sample(2)
+        added = [v['details'] for k,v in replay.telemetry.events if k == 'fresh_segment_added']
+        self.assertEqual(len(added), 1)
+        self.assertNotIn('episode_id', added[0])
         self.assertEqual(calls,[(3,5)])
         self.assertEqual(result[-1]['reservation_id'],'ledger-reservation:one')
         self.assertTrue(result[-1]['fresh_reservation_token'].startswith('fresh-reservation:'))

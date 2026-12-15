@@ -893,6 +893,7 @@ class ReplayBufferActor:
             self.cost_admitted_chunks[segment.source] += segment.count
         self.telemetry.event('fresh_segment_added', actual_batch=segment.count,
             details={'segment_id':segment.segment_id,'source':segment.source,
+                **({'episode_id': segment.episode_id} if self.trajectory_jit else {}),
                 'reward_source':segment.reward_source,'ordered_observations':segment.count+1})
 
     def scheduler_inventory(self):
@@ -1108,8 +1109,12 @@ class ReplayBufferActor:
                     metadata.update(jit_pending=True, real_sampling=placement['real_sampling']['actual'],
                                     **dependency_counts(self.fresh_store, sample_ids),
                                     admission_inventory=admission_inventory)
+                    # Reuse the post-reservation inventory. No extra replay query or driver RPC.
+                    supply = {key: admission_inventory[key] for key in
+                              ('eligible_next', 'two_version_slots', 'policy_version', 'batch_size')}
                     self.telemetry.event('trajectory_jit_placement', actual_batch=len(sample_ids),
                         details=dict(**placement, reservation_id=ledger['reservation_id'],
+                                     supply_shadow_v1=dict(supply, fresh_reservation_token=token),
                                      policy_version=self.fresh_store.versions[0]))
                 elif self.fresh_config.signal_telemetry:
                     for record in records:

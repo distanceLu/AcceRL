@@ -18,7 +18,7 @@ class TrajectoryReplayTests(unittest.TestCase):
             with self.subTest(requested=requested), patch.dict(os.environ,
                     ACCERL_TRAJECTORY_JIT='1', ACCERL_REAL_SAMPLING=requested):
                 replay = runtime_replay_class()(2400, dict(real_only=True, real_fraction=1.,
-                    real_policy_replay=True, refresh_gae=True, signal_telemetry=True))
+                    real_policy_replay=True, refresh_gae=True, signal_telemetry=True, replay_age_limits=True))
                 replay.capture_ledger, replay.telemetry = Ledger(), Writer()
                 replay.configure_fresh([object()]*4)
                 replay.set_fresh_versions(5, 0)
@@ -31,6 +31,14 @@ class TrajectoryReplayTests(unittest.TestCase):
                 placement = next(row['details'] for kind, row in replay.telemetry.events
                                  if kind == 'trajectory_jit_placement')
                 self.assertEqual(placement['real_sampling']['actual'], requested)
+                inv = shards[0][-1]['admission_inventory']
+                self.assertEqual(placement['supply_shadow_v1'], dict(eligible_next=inv['eligible_next'],
+                    two_version_slots=inv['two_version_slots'], batch_size=576, policy_version=5,
+                    fresh_reservation_token=admission['reservation_token']))
+                self.assertNotEqual(placement['reservation_id'], admission['reservation_token'])
+                self.assertEqual([e['details']['episode_id'] for k, e in replay.telemetry.events
+                                  if k == 'fresh_segment_added'],
+                                 [real_segment(i, 9).episode_id for i in range(83)])
                 for rank, shard in enumerate(shards):
                     observations, _, _, _, _, meta = shard
                     self.assertEqual(meta['real_sampling'], requested)
@@ -45,7 +53,7 @@ class TrajectoryReplayTests(unittest.TestCase):
     def test_admission_placement_receipts_and_exact_uses(self):
         with patch.dict(os.environ, ACCERL_TRAJECTORY_JIT='1'):
             replay = runtime_replay_class()(2400, dict(real_only=True, real_fraction=1., real_policy_replay=True,
-                                                       refresh_gae=True, signal_telemetry=True))
+                                                       refresh_gae=True, signal_telemetry=True, replay_age_limits=True))
         replay.capture_ledger, replay.telemetry = Ledger(), Writer()
         replay.configure_fresh([object()] * 4)
         replay.set_fresh_versions(5, 0)
