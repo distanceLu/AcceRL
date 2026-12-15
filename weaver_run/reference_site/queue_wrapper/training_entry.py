@@ -1160,10 +1160,12 @@ def run(args, *, before_training=None):
         raise ValueError('Queue GPU/MPS environment does not match the validated receipt')
     short_run = getattr(args, 'spatial_short_run', False)
     startup = getattr(args, 'spatial_startup_probe',False)
+    early_refill = getattr(args, 'early_refill', 'off')
     if getattr(args, 'spatial_comparison', False):
         from spatial_short_run import SAVE_RESERVE_SECONDS, measurement_due as short_measurement_due, subset_drain_pending
         from spatial_startup_probe import STARTUP_SAVE_RESERVE, comparison_limit, stop_due as startup_due
-        budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=comparison_limit(short_run, startup))
+        budgets.update(expected_queue_manual=False,
+                       expected_queue_timeout_seconds=comparison_limit(short_run, startup, early_refill))
     expected_mode = '1' if budgets['expected_queue_manual'] else '0'
     if (os.environ.get('EXPERIMENT_QUEUE_MANUAL') != expected_mode
             or os.environ.get('EXPERIMENT_QUEUE_TIMEOUT_SECONDS') != str(budgets['expected_queue_timeout_seconds'])):
@@ -1186,6 +1188,9 @@ def run(args, *, before_training=None):
     if short_run:
         receipt.update(short_measurement={}, stop_authorization='short-run publication window with reserved checkpoint time',
                        comparison_deadline_unix=args.comparison_deadline_unix)
+        if early_refill != 'off':
+            from spatial_short_run import steady_seconds
+            receipt['short_measurement']['steady_seconds'] = steady_seconds(early_refill)
     if startup:
         receipt.update(stop_authorization='P2 publication ACK or startup probe save deadline',spatial_startup_probe=True)
     if getattr(args,'stop_control',None) is not None:

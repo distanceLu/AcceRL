@@ -46,6 +46,9 @@ class EarlyRefillQueueTests(unittest.TestCase):
                 root = Path(folder)
                 record = self.make(root, early_refill=mode, training_seed=41)
                 self.assertEqual(record['early_refill'], mode)
+                self.assertEqual(record['steady_seconds'], 1080)
+                self.assertEqual(record['wall_limit_seconds'], 2040)
+                self.assertEqual(record['job']['timeout_seconds'], 2040)
                 self.assertEqual(cli.summary(record, None)['early_refill'], mode)
                 argv = record['job']['argv']
                 self.assertEqual(argv[argv.index('--early-refill')+1], mode)
@@ -70,6 +73,80 @@ class EarlyRefillQueueTests(unittest.TestCase):
                     dict(benchmark='libero_10', pretrained_policy='trajall'), dict(early_refill='typo')):
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as folder, self.assertRaises(ValueError):
                 self.make(Path(folder), **dict({'early_refill': 'limited'}, **bad))
+
+    def test_only_refill_short_runs_use_extended_clock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plain = self.make(root)
+            self.assertEqual((plain['steady_seconds'], plain['wall_limit_seconds']), (720, 1680))
+            for mode in ('shadow', 'limited'):
+                full = self.make(root, early_refill=mode, spatial_short_run=False)
+                self.assertEqual(full['job']['timeout_seconds'], 86400)
+                self.assertNotIn('steady_seconds', full)
+
+    def test_refill_short_rejects_stale_window_before_training(self):
+        with patch.dict(sys.modules, {'training_entry': training_entry}):
+            from weaver_run.reference_site.queue_wrapper import queue_entry
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            record = self.make(root, early_refill='shadow')
+            args = types.SimpleNamespace(**RECIPE, root=root, source=launch.ENGINE,
+                                         early_refill='shadow', validate_only=False)
+            for changed in (dict(steady_seconds=720), dict(wall_limit_seconds=1680)):
+                cli.json_write(root / 'experiment.json', dict(record, **changed))
+                with patch.object(queue_entry, 'validate_budgets', return_value={}), self.assertRaisesRegex(
+                        ValueError, 'Spatial'):
+                    queue_entry.run(args)
+
+    def test_refill_short_timeout_and_initial_receipt(self):
+        for mode in ('shadow', 'limited'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                args = types.SimpleNamespace(**RECIPE, root=root, source=launch.ENGINE,
+                                             git_commit='e' * 40, early_refill=mode, validate_only=False,
+                                             post_stop_grace_seconds=1800, comparison_deadline_unix=12345)
+                env = dict(EXPERIMENT_QUEUE_JOB_ID='test', EXPERIMENT_QUEUE_MANUAL='0',
+                           CUDA_VISIBLE_DEVICES=','.join(training_entry.GPUS),
+                           CUDA_MPS_PIPE_DIRECTORY=training_entry.PIPE,
+                           EXPERIMENT_QUEUE_TIMEOUT_SECONDS='1680')
+                with (patch.dict(os.environ, env), patch.object(sys, 'platform', 'linux'),
+                      patch.object(os, 'getuid', create=True, return_value=1004),
+                      patch.object(training_entry, 'validate', return_value={}),
+                      patch.object(training_entry, 'launch_environment', return_value={}),
+                      patch.object(training_entry, 'runner_command', return_value=[]),
+                      patch.object(training_entry, 'atomic_json', side_effect=InterruptedError) as write):
+                    with self.assertRaisesRegex(ValueError, 'timeout'):
+                        training_entry.run(args)
+                    self.assertFalse((root/'queue_entry.lock').exists())
+                    os.environ['EXPERIMENT_QUEUE_TIMEOUT_SECONDS'] = '2040'
+                    with self.assertRaises(InterruptedError):
+                        training_entry.run(args)
+                    receipt = write.call_args.args[1]
+                    self.assertEqual(receipt['expected_queue_timeout_seconds'], 2040)
+                    self.assertEqual(receipt['early_refill'], mode)
+                    self.assertEqual(receipt['short_measurement'], {'steady_seconds': 1080})
+
+    def test_refill_short_report_matches_admission(self):
+        with patch.dict(sys.modules, {'training_entry': training_entry}):
+            from weaver_run.reference_site.queue_wrapper import queue_entry
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make(root, early_refill='limited')
+            args = types.SimpleNamespace(**RECIPE, root=root, source=launch.ENGINE, evaluation_seconds=0,
+                                         early_refill='limited', validate_only=False)
+            cli.json_write(root/'queue_receipt.json', dict(early_refill='limited',
+                                                       short_measurement=dict(steady_seconds=1080)))
+            with (patch.object(queue_entry, 'validate_budgets', return_value={'ordered_phases': []}),
+                  patch('spatial_action_comparison.engine_overlay', return_value=root),
+                  patch.object(queue_entry.subprocess, 'run'),
+                  patch.object(queue_entry.training, 'run', return_value=0),
+                  patch('spatial_short_run.build_report', return_value={'steady_window': {'complete': True}}),
+                  patch.object(queue_entry.time, 'time', return_value=100)):
+                self.assertEqual(queue_entry.run(args), 0)
+            self.assertEqual(args.comparison_deadline_unix, 100 + 2040 - 30)
+            report = training_entry.read_json(root/'spatial_short_run.json')
+            self.assertEqual((report['early_refill'], report['steady_seconds'], report['wall_limit_seconds']),
+                             ('limited', 1080, 2040))
 
     def test_manifest_mismatch_fails_before_training(self):
         with patch.dict(sys.modules, {'training_entry': training_entry}):

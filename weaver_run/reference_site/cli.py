@@ -185,7 +185,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
             argv += ['--policy-action-budget', str(budget)]
     if eval_workers_per_gpu != 1:
         argv += ['--eval-workers-per-gpu', str(eval_workers_per_gpu)]
-    from engine.spatial_short_run import STEADY_SECONDS, WARMUP_UPDATES
+    from engine.spatial_short_run import steady_seconds, WARMUP_UPDATES
     from engine.spatial_startup_probe import comparison_limit as wall_limit, validate_recipe
     if model_free_opt is not None:
         argv += ['--model-free-opt', model_free_opt]
@@ -193,7 +193,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         argv.append('--spatial-short-run')
     if spatial_startup_probe:
         argv.append('--spatial-startup-probe')
-    comparison_limit = wall_limit(spatial_short_run, spatial_startup_probe)
+    comparison_limit = wall_limit(spatial_short_run, spatial_startup_probe, early_refill)
     job=dict(name="WEAVER "+profile+" "+label,submission_id="weaver-run-"+label,
              cwd=str(source),argv=argv,manual=not spatial_comparison,timeout_seconds=comparison_limit if spatial_comparison else 0)
     record=dict(schema=2,profile=profile,label=label,root=str(root),source=str(source),
@@ -218,7 +218,7 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
             record['train_task_ids'] = pipeline['train_task_ids']
     if spatial_short_run:
         record.update(spatial_short_run=True, action_milestones=[], wall_limit_seconds=comparison_limit,
-                      warmup_updates=WARMUP_UPDATES, steady_seconds=STEADY_SECONDS,
+                      warmup_updates=WARMUP_UPDATES, steady_seconds=steady_seconds(early_refill),
                       training_precision='bf16_forward_fp8_backward' if fp8_bf16_forward else 'bf16')
     if model_free_opt is not None:
         record['model_free_opt'] = model_free_opt
@@ -451,6 +451,12 @@ def start(profile,label, *, source_commit=None, model_free=False, num_eval_worke
             return False
         if record.get('spatial_short_run', False) != spatial_short_run:
             return False
+        if spatial_short_run and early_refill != 'off':
+            from engine.spatial_short_run import steady_seconds
+            from engine.spatial_startup_probe import comparison_limit
+            if (record.get('steady_seconds') != steady_seconds(early_refill)
+                    or record.get('wall_limit_seconds') != comparison_limit(True, False, early_refill)):
+                return False
         if record.get('spatial_comparison', False) != spatial_comparison:
             return False
         if source_commit is not None and record.get("git_commit") != source_commit:
@@ -854,7 +860,8 @@ def main():
     p.add_argument("--train-task-ids", type=parse_task_ids, help="Three Spatial task IDs from the original 10-task namespace")
     p.add_argument("--policy-action-budget", type=int, help="Stop at this many executed policy actions")
     p.add_argument("--training-seed", type=int, help="Spatial training RNG root; evaluation and public policy initialization stay fixed")
-    p.add_argument("--spatial-short-run",action="store_true")
+    p.add_argument("--spatial-short-run",action="store_true",
+                   help="普通短测稳态 720 秒，硬上限 1680 秒。十任务 --early-refill shadow/limited 稳态 1080 秒，硬上限 2040 秒。")
     p.add_argument("--spatial-startup-probe",action="store_true",help="Replay the throughput recipe through its P2 publication")
     p.add_argument("--model-free-opt", choices=("throughput", "memory"),
                    help="Enable ModelFree optimizations; memory also recomputes selected MLP activations")

@@ -8,6 +8,43 @@ from spatial_short_run import measurement_due, build_report
 
 
 class ShortRunTest(unittest.TestCase):
+    def test_refill_windows_are_bound_to_the_requested_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            data=root/'formal_v3/training'
+            data.mkdir(parents=True)
+            ns=10**9
+            db=sqlite3.connect(data/'collection.sqlite')
+            db.execute("create table events(run_id,workload,kind,model_version,ts_ns,details_json)")
+            db.execute("create table system_samples(run_id,ts_ns,payload_json)")
+            for step in range(38):
+                t=(500+step*40)*ns
+                db.execute("insert into events values(?,null,?,?,?,?)",
+                           ('mine','weight_publication_committed',str(step),t,
+                            json.dumps({'kind':'policy','ack_completed_ns':t})))
+            db.commit();db.close()
+            (data/'batch_autotune.json').write_text(json.dumps({'decision':{'frozen':True},'policy_step':8}))
+            for name,step,reason in [('checkpoints_initial',0,'initial'),('checkpoints',37,'final')]:
+                folder=data/name;folder.mkdir()
+                (folder/'latest_weights.pt').write_bytes(bytes([step]))
+                (folder/'manifest.json').write_text(json.dumps(dict(reason=reason,steps={'policy':step},
+                    weights_bytes=1,metadata={'run_id':'mine'})))
+            for mode in ('shadow','limited'):
+                receipt=dict(run_id='mine',last_synchronized_epochs=8,short_measurement={},early_refill=mode)
+                self.assertFalse(measurement_due(receipt,data,1540*ns))
+                self.assertFalse(measurement_due(receipt,data,1900*ns-1))
+                self.assertTrue(measurement_due(receipt,data,1900*ns))
+                self.assertEqual(receipt['short_measurement']['steady_seconds'],1080)
+                window=build_report(root,receipt)['steady_window']
+                self.assertEqual(window['last_policy_step_inclusive'],35)
+                self.assertEqual(window['elapsed_seconds'],1080)
+                self.assertTrue(window['complete'])
+                receipt['short_measurement']['steady_seconds']=720
+                with self.assertRaises(ValueError):
+                    measurement_due(receipt,data,1900*ns)
+                with self.assertRaises(ValueError):
+                    build_report(root,receipt)
+
     def test_idle_autotune_and_p8_warmup_are_excluded_and_checkpoints_survive(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

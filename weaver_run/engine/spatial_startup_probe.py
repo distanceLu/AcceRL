@@ -4,9 +4,9 @@ import json
 import math
 
 if __package__:
-    from .spatial_short_run import HARD_LIMIT_SECONDS, connect, publication_rows, weights
+    from .spatial_short_run import HARD_LIMIT_SECONDS, STEADY_SECONDS, steady_seconds, connect, publication_rows, weights
 else:
-    from spatial_short_run import HARD_LIMIT_SECONDS, connect, publication_rows, weights
+    from spatial_short_run import HARD_LIMIT_SECONDS, STEADY_SECONDS, steady_seconds, connect, publication_rows, weights
 
 STARTUP_LIMIT = 660
 STARTUP_SAVE_RESERVE = 120
@@ -19,12 +19,13 @@ RECIPE = dict(model_free=True, model_free_opt="throughput", batch_autotune=True,
               no_micro_cache_trim=True, rollout_inventory_gate=True, real_episodes_per_minute=0)
 
 
-def comparison_limit(short_run, startup):
+def comparison_limit(short_run, startup, early_refill='off'):
     if startup:
-        if not short_run:
+        if not short_run or early_refill != 'off':
             raise ValueError("Startup probe requires the Spatial short-run pipeline")
         return STARTUP_LIMIT
-    return HARD_LIMIT_SECONDS if short_run else 86400
+    # Preserve the same warmup and checkpoint allowance for both window lengths.
+    return HARD_LIMIT_SECONDS + (steady_seconds(early_refill) - STEADY_SECONDS) if short_run else 86400
 
 
 def validate_recipe(record):

@@ -185,12 +185,18 @@ def run(args):
     if comparison:
         sys.path.insert(0, str(args.source))
         from spatial_startup_probe import comparison_limit as wall_limit, validate_recipe
-        comparison_limit = wall_limit(short_run, startup)
+        comparison_limit = wall_limit(short_run, startup, early_refill)
         budgets.update(expected_queue_manual=False, expected_queue_timeout_seconds=comparison_limit)
         record = training.read_json(args.root / 'experiment.json')
         if (not record.get('spatial_comparison') or record.get('spatial_short_run', False) != short_run
                 or record.get('spatial_startup_probe',False) != startup or record.get('wall_limit_seconds') != comparison_limit):
             raise ValueError('Missing pinned Spatial comparison experiment')
+        if short_run and early_refill != 'off':
+            from spatial_short_run import steady_seconds, WARMUP_UPDATES
+            if (record.get('steady_seconds') != steady_seconds(early_refill)
+                    or record.get('warmup_updates') != WARMUP_UPDATES
+                    or record['job']['timeout_seconds'] != comparison_limit):
+                raise ValueError('Spatial refill timing differs from the admitted experiment')
         if startup:
             validate_recipe(record)
         sys.path.insert(0, str(args.source))
@@ -261,6 +267,9 @@ def run(args):
         return 0
     if short_run:
         from spatial_short_run import build_report
+        if early_refill != 'off' and (receipt.get('early_refill') != early_refill or
+                receipt['short_measurement'].get('steady_seconds') != record['steady_seconds']):
+            raise ValueError('Spatial refill measurement differs from the admitted experiment')
         report = build_report(args.root, receipt)
         report.update(precision=record['training_precision'], git_commit=record['git_commit'],
                       real_training_action_horizons_by_task=record['real_training_action_horizons_by_task'])
@@ -270,6 +279,8 @@ def run(args):
             report['trainer_yield_control'] = record['trainer_yield_control']
         if early_refill != 'off':
             report['early_refill'] = early_refill
+            report['steady_seconds'] = record['steady_seconds']
+            report['wall_limit_seconds'] = record['wall_limit_seconds']
         training.atomic_json(args.root/'spatial_short_run.json', report)
         receipt.update(state='succeeded', ordered_phases=['training', 'final_checkpoint_cpu_audit', 'short_run_report'],
                        evaluation_budget_seconds=0, evaluation={'skipped': True, 'reason':'separately_scheduled_frozen_panel'},
@@ -437,7 +448,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spatial-comparison', action='store_true')
     parser.add_argument('--training-seed', type=int)
-    parser.add_argument('--spatial-short-run', action='store_true')
+    parser.add_argument('--spatial-short-run', action='store_true',
+                        help='720s steady / 1680s wall. Ten-task --early-refill shadow/limited uses 1080s steady / 2040s wall.')
     parser.add_argument('--spatial-startup-probe', action='store_true')
     parser.add_argument('--model-free-opt', choices=('throughput', 'memory'))
     parser.add_argument('--skip-final-evaluation',action='store_true')

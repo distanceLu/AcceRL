@@ -8,11 +8,27 @@ from pathlib import Path
 
 HARD_LIMIT_SECONDS = 1680
 STEADY_SECONDS = 720
+REFILL_STEADY_SECONDS = 1080
 WARMUP_UPDATES = 8
 SAVE_RESERVE_SECONDS = 300
 SUBSET_DRAIN_SECONDS = 90
 SUBSET_DRAIN_REQUEST = 'short_subset_drain_request.json'
 SUBSET_DRAIN_ACK = 'short_subset_drained.json'
+
+
+def steady_seconds(early_refill='off'):
+    """The refill probes need time for the first in-run gate cycle after warmup."""
+    if early_refill not in ('off', 'shadow', 'limited'):
+        raise ValueError('Unknown Spatial early refill mode')
+    return STEADY_SECONDS if early_refill == 'off' else REFILL_STEADY_SECONDS
+
+
+def _window_seconds(receipt):
+    expected = steady_seconds(receipt.get('early_refill', 'off'))
+    window = receipt['short_measurement']
+    if window.get('steady_seconds', expected) != expected:
+        raise ValueError('Spatial measurement duration differs from the admitted refill mode')
+    return expected
 
 
 def subset_drain_pending(directory, receipt, task_ids, *, elapsed, interrupted):
@@ -56,6 +72,7 @@ def publication_rows(db, run_id):
 
 
 def measurement_due(receipt, directory, now_ns):
+    duration = _window_seconds(receipt)
     measurement = receipt['short_measurement']
     if 'start_ns' not in measurement:
         if not receipt.get('run_id') or receipt['last_synchronized_epochs'] < WARMUP_UPDATES:
@@ -73,8 +90,8 @@ def measurement_due(receipt, directory, now_ns):
             anchor = publication_rows(db, receipt['run_id']).get(step)
         if anchor is None:
             return False
-        measurement.update(start_ns=anchor, policy_step=step, steady_seconds=STEADY_SECONDS)
-    return now_ns >= measurement['start_ns'] + STEADY_SECONDS * 10**9
+        measurement.update(start_ns=anchor, policy_step=step, steady_seconds=duration)
+    return now_ns >= measurement['start_ns'] + duration * 10**9
 
 
 def weights(directory, run_id, reason):
@@ -95,6 +112,7 @@ def weights(directory, run_id, reason):
 
 
 def build_report(root, receipt):
+    duration = _window_seconds(receipt)
     data = root / 'formal_v3/training'
     run_id = receipt['run_id']
     initial = weights(data / 'checkpoints_initial', run_id, 'initial')
@@ -110,7 +128,7 @@ def build_report(root, receipt):
             return report
         start, first = window['start_ns'], window['policy_step']
         publications = publication_rows(db, run_id)
-        target = start + STEADY_SECONDS * 10**9
+        target = start + duration * 10**9
         last = next((s for s,t in publications.items() if t >= target), final['policy_step'])
         end = publications[last]
         report['steady_window'] = dict(first_policy_step_exclusive=first,last_policy_step_inclusive=last,
