@@ -634,6 +634,21 @@ def stop(record,job):
 
 
 def main():
+    if sys.argv[1:2] == ["green-probe"]:
+        parser = argparse.ArgumentParser(prog="./run.sh green-probe", allow_abbrev=False)
+        parser.add_argument("--id", dest="label", required=True)
+        parser.add_argument("--check-only", action="store_true", help="CPU admission and isolated queue check")
+        args = parser.parse_args(sys.argv[2:])
+        require((os.getuid(), socket.gethostname()) == (1004, "h20-xyff52ab-0001") and
+                HOME.resolve() == HOME and (HOME / ".owner").read_text() == "WEAVER server catalog v1\n",
+                "Unexpected probe server")
+        require(CHECKOUT == HOME / "code", "Use the maintained WEAVER/code checkout")
+        sys.path.insert(0, str(CHECKOUT))
+        from weaver_run.reference_site.green_probe_queue import submit
+        with (EXPERIMENTS / ".launch.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(json.dumps(submit(sys.modules[__name__], args.label, check_only=args.check_only), indent=2))
+        return
     if sys.argv[1:2] == ["replay-probe"]:
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected evaluation server')
