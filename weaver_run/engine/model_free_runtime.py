@@ -283,5 +283,11 @@ class ModelFreeRuntime:
         except ValidationInterrupted:
             pass
         self.check_workers()
-        self.ray.get(self.collector.stop_pipeline.remote(), timeout=30)
+        stopped = self.ray.get(self.collector.stop_pipeline.remote(), timeout=30)
+        if self.environment.get('ACCERL_EARLY_REFILL', 'off') != 'off':
+            budget = stopped['budget']
+            if not budget['stopped'] or budget['active_real'] or budget['early_refill']['outstanding']:
+                raise RuntimeError('Incomplete early refill shutdown')
+            self.experiment.event('early_refill_final', details=dict(
+                policy_step=policy_step, budget=dict(early_refill=budget['early_refill'])))
         return self.completion_fields()

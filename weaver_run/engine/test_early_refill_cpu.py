@@ -198,6 +198,33 @@ class EarlyRefill(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize('shadow', [(8, audit)], replay)
 
+    def test_terminal_log_includes_grants_after_last_report_and_counts_closures(self):
+        from weaver_run.reference_site.refill_audit import summarize
+        c = self.owner(max_real_in_flight=4)
+        self.closed(c, 9, stock=830)
+        before = c.pipeline_status(drain_refill_log=True)['budget']['early_refill']
+        a = c.acquire_real(0, POOL)
+        c.acquire_real(1, POOL)
+        self.closed(c, 10, stock=970, revision=2)
+        c.acquire_real(2, POOL)
+        c.set_paused(True)
+        c.finish_real_episode(a['token'], completion(a))
+        end = c.stop_pipeline()['budget']['early_refill']
+        self.assertEqual(end['outstanding'], 0)
+        self.assertFalse(before['events'])
+        gates = {1: dict(closed=True, policy_version=9, eligible_next=830, reason='published'),
+                 2: dict(closed=True, policy_version=10, eligible_next=970, reason='reserved')}
+        result = summarize('limited', [(9, before), (10, end)], {}, final=True, gates=gates)
+        self.assertEqual(result['grants'], 3)
+        self.assertEqual(result['counts']['cancelled'], 2)
+        self.assertEqual(result['versions_first_candidate_active'], 1)
+        self.assertEqual(result['closures_first_candidate_original_active'], 0)
+        self.assertEqual(len(result['first_candidate_by_closure']), 1)
+        self.assertEqual(result['reserved_candidate_versions'], 1)
+        self.assertEqual(result['candidate_events_by_source'], {'published': 2, 'reserved': 1})
+        with self.assertRaisesRegex(ValueError, 'Gate receipt'):
+            summarize('limited', [(10, end)], {}, final=True, gates={})
+
     def test_shadow_event_buffer_is_bounded_and_never_grants(self):
         c = self.owner('shadow')
         self.closed(c, 9)

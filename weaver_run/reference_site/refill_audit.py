@@ -18,10 +18,12 @@ def verify(condition, message):
         raise ValueError(message)
 
 
-def summarize(mode, snapshots, replay):
+def summarize(mode, snapshots, replay, *, final=False, gates=None):
     """Check each grant against the preceding decision. Retain incomplete observations explicitly."""
     verify(mode in ("shadow", "limited"), "No refill telemetry expected")
     candidates, granted, completions, counts = {}, {}, {}, Counter()
+    segments, sources, reserved_versions = {}, Counter(), set()
+    segment_ids_known = True
     sequence = 0
     prior = None
     last = None
@@ -34,12 +36,31 @@ def summarize(mode, snapshots, replay):
             verify(row["seq"] == sequence, "Noncontiguous event sequence")
             key, version = row["reason"], row["policy_version"]
             counts[key] += 1
+            if "active_refill" in row:
+                delta = int(key == "granted") - int(key in ("completed", "cancelled"))
+                verify(0 <= row["active_refill"] <= row["active_real"]
+                       and row["active_refill"] == len(granted)-len(completions)+delta,
+                       "Invalid outstanding refill count")
             if key == "candidate":
                 verify(row["closed"] and version >= 8 and row["gate_policy_version"] == version
                        and 0 <= row["eligible_next"] <= 1152
                        and row["active_real"] + row["pending_episode_count"] <= 2,
                        "Invalid candidate")
-                candidates.setdefault(version, dict(observed_step=step, **row))
+                candidate = dict(observed_step=step, **row)
+                if gates is not None:
+                    gate = gates.get(row["revision"])
+                    verify(gate and gate["closed"] and gate["policy_version"] == version
+                           and gate["eligible_next"] == row["eligible_next"], "Gate receipt mismatch")
+                    candidate["source"] = gate["reason"]
+                    sources[gate["reason"]] += 1
+                    if gate["reason"] == "reserved":
+                        reserved_versions.add(version)
+                candidates.setdefault(version, candidate)
+                if "gate_transitions" in row and "active_refill" in row:
+                    verify(row["gate_transitions"] % 2 == 1, "Expected a closed gate")
+                    segments.setdefault(row["gate_transitions"], candidate)
+                else:
+                    segment_ids_known = False
             elif key == "granted":
                 aid = row["allocation_id"]
                 verify(mode == "limited" and aid not in granted and aid is not None and row["closed"],
@@ -61,6 +82,7 @@ def summarize(mode, snapshots, replay):
         verify(current["grants"] == len(granted) and current["candidate_versions"] == len(candidates)
                and current["outstanding"] == len(granted) - len(completions), "Inconsistent counters")
     verify(last is not None, "No logged snapshots")
+    verify(not final or not last["outstanding"], "Unsettled grants at shutdown")
     per_version = Counter(x["granted_version"] for x in granted.values())
     verify(max(per_version.values(), default=0) <= 2, "Per-version cap exceeded")
     details = []
@@ -74,14 +96,22 @@ def summarize(mode, snapshots, replay):
                           finish_s=(settled["ts_ns"]-grant["granted_ns"])*1e-9)
             if sample:
                 start, first, total, used = sample
-                verify(total == record["action_steps"] and start >= grant["granted_ns"], "Replay mismatch")
+                verify(total == record["action_steps"] and grant["granted_ns"] <= start <= settled["ts_ns"]
+                       and 0 <= used <= total and (first is None) == (used == 0)
+                       and (first is None or first >= start), "Replay mismatch")
                 record.update(added_s=(start-grant["granted_ns"])*1e-9, used_actions=used,
                               first_use_s=None if first is None else (first-grant["granted_ns"])*1e-9)
             else:
                 record["replay_missing"] = True
         details.append(record)
     return dict(mode=mode, events=sequence, counts=dict(counts), candidate_versions=len(candidates),
-                candidates_before_zero=sum(x["active_real"]>0 for x in candidates.values()),
+                final_snapshot=final, versions_first_candidate_active=sum(
+                    x["active_real"] > 0 for x in candidates.values()),
+                first_candidate_by_closure=segments if segment_ids_known else None,
+                closures_first_candidate_original_active=sum(
+                    x["active_real"] > x["active_refill"] for x in segments.values()) if segment_ids_known else None,
+                candidate_events_by_source=dict(sources) if gates is not None else None,
+                reserved_candidate_versions=len(reserved_versions) if gates is not None else None,
                 first_candidate_by_version=candidates, grants=len(details), details=details,
                 outstanding_at_last_snapshot=last["outstanding"], max_per_version=max(per_version.values(), default=0))
 
@@ -97,9 +127,18 @@ def audit(root):
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
         snapshots = []
-        for (text,) in db.execute("SELECT details_json FROM events WHERE run_id=? AND workload IS NULL "
-                                  "AND kind='data_pipeline_status' ORDER BY ts_ns,id", (rid,)):
+        gates = {}
+        final = False
+        for kind,text in db.execute("SELECT kind,details_json FROM events WHERE run_id=? AND workload IS NULL "
+                "AND kind IN ('data_pipeline_status','early_refill_final','rollout_inventory_gate_decision') "
+                "ORDER BY ts_ns,id", (rid,)):
             data = json.loads(text)
+            if kind == "rollout_inventory_gate_decision":
+                verify(data["revision"] not in gates, "Duplicate gate revision")
+                gates[data["revision"]] = data
+                continue
+            verify(not final, "Another refill snapshot after shutdown")
+            final = kind == "early_refill_final"
             snapshots.append((data["policy_step"], data["budget"]["early_refill"]))
         replay = {}
         if mode == "limited":
@@ -108,7 +147,8 @@ def audit(root):
                 "json_extract(versions_json,'$.executed_actions') AS n FROM replay_samples "
                 "WHERE run_id=? AND replay='policy') SELECT episode_id,min(added_ns),min(first_used_ns),"
                 "sum(n),sum(CASE WHEN policy_uses>0 THEN n ELSE 0 END) FROM a GROUP BY episode_id", (rid,))}
-    return dict(run_id=rid, git_commit=experiment["git_commit"], **summarize(mode,snapshots,replay))
+    return dict(run_id=rid, git_commit=experiment["git_commit"],
+                **summarize(mode, snapshots, replay, final=final, gates=gates if final or gates else None))
 
 
 if __name__ == "__main__":

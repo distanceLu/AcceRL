@@ -185,7 +185,8 @@ class RealCollectionCoordinator:
             return
         version = self._versions[0] if self._versions else None
         if status is not None:
-            key = (version, self._gate_revision, len(self._leases), reason, self._refill['version_grants'])
+            key = (version, self._gate_revision, len(self._leases), len(self._granted_tokens),
+                   reason, self._refill['version_grants'])
             if key == self._last_poll_key:
                 return
             self._last_poll_key = key
@@ -198,6 +199,7 @@ class RealCollectionCoordinator:
         self._refill_events.append(dict(seq=self._refill_seq, ts_ns=time.time_ns(), reason=reason,
             policy_version=version, gate_policy_version=self._gate_policy, revision=self._gate_revision,
             closed=self._gate_closed_since is not None, eligible_next=self._gate_stock,
+            gate_transitions=self._gate_transitions, active_refill=len(self._granted_tokens),
             active_real=len(self._leases), pending_episode_count=0, **extra))
 
     def _settle_refill(self, token, reason, **details):
@@ -457,7 +459,8 @@ class RealCollectionCoordinator:
         if self.initial_state_scheduler is not None:
             self.initial_state_scheduler.flush()
         self.pipeline_stopped = True
-        return self.pipeline_status()
+        # Include settlements after the last periodic log in the existing stop reply.
+        return self.pipeline_status(drain_refill_log=self._early_refill != 'off')
 
     def set_fresh_replay_versions(self, policy, world=0):
         if type(policy) is not int or policy < 0 or type(world) is not int or world != 0:

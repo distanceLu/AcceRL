@@ -187,6 +187,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(fields['budget_status']['active_real'], 0)
         self.assertEqual(fields['model_free_success']['crossings']['99']['total_episodes_processed'], 1010)
 
+    def test_refill_final_uses_stop_reply_without_an_extra_poll(self):
+        runtime = self.runtime()
+        runtime.environment['ACCERL_EARLY_REFILL'] = 'limited'
+        ref = dict(outstanding=0, events=[dict(seq=5)])
+        runtime.collector.set_paused = Method(lambda value: self.assertTrue(value))
+        runtime.collector.stop_pipeline = Method(lambda: dict(budget=dict(
+            stopped=True, active_real=0, early_refill=ref)))
+        runtime.finish(9)
+        self.assertEqual(self.events, [(('early_refill_final',), dict(
+            details=dict(policy_step=9, budget=dict(early_refill=ref))))])
+        ref['outstanding'] = 1
+        with self.assertRaisesRegex(RuntimeError, 'Incomplete early refill'):
+            runtime.finish(10)
+
     def test_simultaneous_budget_and_rollout_crossing_prefers_rollout(self):
         runtime = self.runtime(exhausted=True)
         runtime.stats_actor.get_model_free_success = Method(lambda: rollout_snapshot(99))
