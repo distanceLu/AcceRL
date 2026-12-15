@@ -638,6 +638,8 @@ def main():
         p.add_argument('--id', dest='label', required=True)
         p.add_argument('--arms', help='Comma-separated arms to evaluate (default: P0 + all 8 480k endpoints)')
         p.add_argument('--trace-first-action', action='store_true', help='Fingerprint model and first action per episode')
+        p.add_argument('--eval-profile', choices=('native', 'no_cudnn_sdp'),
+                       help='Isolated frozen evaluation only. Record attention settings in every shard.')
         p.add_argument('--check-only', action='store_true', help='CPU admission and P0 base parity check only')
         opts = p.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
@@ -648,6 +650,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX)
             print(json.dumps(submit_unified(sys.modules[__name__], opts.label, arms_arg=opts.arms,
                                             trace_first_action=opts.trace_first_action,
+                                            eval_profile=opts.eval_profile,
                                             check_only_mode=opts.check_only), indent=2))
         return
     if sys.argv[1:2] == ["task0-distill"]:

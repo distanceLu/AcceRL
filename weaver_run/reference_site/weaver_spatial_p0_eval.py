@@ -153,7 +153,10 @@ def main():
     parser.add_argument("--probe-order", choices=("forward", "reverse"))
     parser.add_argument("--probe-profile", choices=("native", "workspace", "strict", "no_cudnn_sdp"))
     parser.add_argument("--probe-capture", type=Path)
+    parser.add_argument("--eval-profile", choices=("native", "no_cudnn_sdp"))
     args = parser.parse_args()
+    if args.eval_profile and (args.probe_order or not args.task_ids or not args.stage1c_reference):
+        parser.error("Use --eval-profile only on complete paired Spatial evaluations")
     if args.probe_capture is not None and not args.probe_order:
         parser.error("Fixed inputs are only valid for replay probes")
     if bool(args.probe_order) != bool(args.probe_profile) or (args.probe_order and (
@@ -193,7 +196,7 @@ def main():
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True)
-    if args.probe_profile == "no_cudnn_sdp":
+    if (args.probe_profile or args.eval_profile) == "no_cudnn_sdp":
         torch.backends.cuda.enable_cudnn_sdp(False)
     from environment_rendering import verify_environment_renderer
     from experiments.robot.libero.libero_utils import GenerateConfig
@@ -259,6 +262,14 @@ def main():
     )
     if args.trace_first_action:
         identity["first_action_trace_version"] = 1
+    if args.eval_profile:
+        identity["eval_backend"] = dict(profile=args.eval_profile,
+            cudnn_sdp=torch.backends.cuda.cudnn_sdp_enabled(),
+            flash_sdp=torch.backends.cuda.flash_sdp_enabled(),
+            math_sdp=torch.backends.cuda.math_sdp_enabled(),
+            efficient_sdp=torch.backends.cuda.mem_efficient_sdp_enabled(),
+            torch=str(torch.__version__), cuda=torch.version.cuda,
+            cublas_workspace=os.getenv("CUBLAS_WORKSPACE_CONFIG"))
     if args.stage1c_reference:
         identity.update(engine=engine, stage1c_shard=str(args.stage1c_reference),
                         stage1c_sha256=hashlib.sha256(args.stage1c_reference.read_bytes()).hexdigest(),

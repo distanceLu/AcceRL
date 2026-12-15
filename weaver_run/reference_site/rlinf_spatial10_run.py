@@ -442,7 +442,11 @@ def merge_eval_shards(shard_paths, modes):
                 "success_rate": round(succ / len(trows), 6) if trows else 0.0,
             }
         per_task[str(tid)] = tentry
+    profiles = [(identity or {}).get("eval_backend") for identity in identities]
+    if any(x != profiles[0] for x in profiles):
+        raise ValueError("Evaluation shard attention profiles disagree")
     return {
+        **({"eval_backend": profiles[0]} if profiles and profiles[0] else {}),
         "complete": True,
         "total_episodes": len(rows),
         "by_mode": by_mode,
@@ -819,7 +823,10 @@ def _isolated_engine_path(root):
 def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
                                greedy_only=False, deadline_unix=None, task_ids=None,
                                rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32, trace_first_action=False,
-                               replay_probe=None):
+                               replay_probe=None, eval_profile=None):
+    if eval_profile is not None and (eval_profile not in ("native", "no_cudnn_sdp")
+            or replay_probe is not None or not suite337 or not task_ids or greedy_only):
+        raise ValueError("Profile requires a full paired Spatial evaluation")
     if replay_probe is not None and (not suite337 or weights is None or not task_ids or trace_first_action):
         raise ValueError("Replay probes need the paired Spatial policy protocol")
     if weights is not None and rlinf_weights is not None:
@@ -890,6 +897,9 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
             env["PYTHONPATH"] = engine_path
         if trace_first_action:
             cmd.append("--trace-first-action")
+        if eval_profile is not None:
+            cmd += ["--eval-profile", eval_profile]
+            env.pop("CUBLAS_WORKSPACE_CONFIG", None)
         if replay_probe:
             order, profile, capture = replay_probe
             cmd += ["--probe-order", order, "--probe-profile", profile]
@@ -920,6 +930,11 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
     if replay_probe:
         return shard_paths  # Never mix diagnostic forwards with scored episodes.
     merged = merge_eval_shards(shard_paths, modes)
+    if eval_profile is not None:
+        backend = merged.get("eval_backend", {})
+        if (backend.get("profile") != eval_profile or backend.get("cublas_workspace") is not None
+                or (eval_profile == "no_cudnn_sdp" and backend.get("cudnn_sdp") is not False)):
+            raise ValueError("Incorrect frozen evaluation backend")
     if weights is not None or rlinf_weights is not None or task_ids is not None:
         wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes
                   and (task_ids is None or row["task_id"] in task_ids)}

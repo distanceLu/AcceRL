@@ -25,7 +25,37 @@ class ActionTraceTests(unittest.TestCase):
                     ev.submit(cli, "replay", **({"trace_first_action": True} if enabled else {}))
                 argv = cli.create.call_args.args[0]["argv"]
                 self.assertEqual("--trace-first-action" in argv, enabled)
+                self.assertNotIn("--eval-profile", argv)
+                self.assertNotIn("eval_profile", cli.json_write.call_args.args[1])
                 self.assertIs(cli.json_write.call_args.args[1]["trace_first_action"], enabled)
+
+    def test_profile_admission_is_explicit_and_rejects_existing_results(self):
+        from weaver_run.reference_site import unified_spatial_eval as ev
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Mock(EXPERIMENTS=Path(tmp), PYTHON="python")
+            cli.lookup.return_value = None
+            cli.prepare_runtime.return_value = Path(tmp)
+            cli.require.side_effect = lambda cond, msg: self.assertTrue(cond, msg)
+            cli.published.return_value = cli.revision.return_value = "a" * 40
+            opts = dict(trace_first_action=True, eval_profile="no_cudnn_sdp")
+            with patch.object(ev, "parse_arms", return_value=[{"name": "arm"}]), patch.object(
+                    ev, "check_only", return_value={"p0_base_parity": {}}):
+                dry = ev.submit(cli, "frozen", check_only_mode=True, **opts)
+                self.assertEqual(dry["eval_profile"], "no_cudnn_sdp")
+                cli.create.assert_not_called()
+                cli.published.assert_not_called()
+                ev.submit(cli, "frozen", **opts)
+                cli.published.assert_called_once_with(cli.CHECKOUT, push=True)
+                argv = cli.create.call_args.args[0]["argv"]
+                self.assertEqual(argv[-3:], ["--trace-first-action", "--eval-profile", "no_cudnn_sdp"])
+                self.assertEqual(cli.json_write.call_args.args[1]["eval_profile"], "no_cudnn_sdp")
+                with self.assertRaises(AssertionError):
+                    ev.submit(cli, "frozen", eval_profile="native")
+                cli.create.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "Invalid custom"):
+                ev.parse_arms("../arm=accerl:old")
+            with self.assertRaisesRegex(ValueError, "fresh"):
+                ev.run_unified_eval(Path(tmp), [{"name": "frozen"}], eval_profile="native")
 
     def test_bytes_include_shape_and_dtype(self):
         x = torch.arange(12).to(torch.bfloat16).view(4, 3).T

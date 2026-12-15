@@ -46,7 +46,9 @@ class AttentionTrace(TorchDispatchMode):
         kwargs = kwargs or {}
         result = func(*args, **kwargs)
         op = str(func)
-        if (op.startswith("aten._scaled_dot_product_") and "backward" not in op
+        if (op.startswith(("aten._scaled_dot_product_", "aten._cudnn_attention_forward.",
+                           "aten._flash_attention_forward.", "aten._efficient_attention_forward."))
+                and "backward" not in op
                 and len(args) >= 3 and all(torch.is_tensor(x) for x in args[:3])):
             geometry = tuple(args[0].shape)
             if geometry not in self.shapes:

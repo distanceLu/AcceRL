@@ -269,6 +269,23 @@ class UnifiedEvalSpecTests(unittest.TestCase):
                     receipt = json.loads((Path(tmp) / "gpu_binding.json").read_text())
                     self.assertEqual(receipt["cuda_visible_devices"], uuids)
 
+    def test_evaluation_profiles_cannot_mix_across_shards_or_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / str(i) for i in range(4)]
+            cfg = dict(profile="no_cudnn_sdp", cudnn_sdp=False)
+            item = dict(complete=True, rows=[], identity=dict(eval_backend=cfg))
+            for path in paths:
+                path.write_text(json.dumps(item))
+            self.assertEqual(unified.site.merge_eval_shards(paths, unified.MODES)["eval_backend"], cfg)
+            for identity in [{}, dict(eval_backend=dict(cfg, cudnn_sdp=True))]:
+                paths[-1].write_text(json.dumps(dict(item, identity=identity)))
+                with self.assertRaisesRegex(ValueError, "disagree"):
+                    unified.site.merge_eval_shards(paths, unified.MODES)
+            with self.assertRaisesRegex(ValueError, "full paired"):
+                unified.site._run_weaver_public_p0_host(root, suite337=True, task_ids=unified.TASKS,
+                    eval_profile="no_cudnn_sdp", replay_probe=("forward", "native", None))
+
     def test_resolve_arm_spec_and_repeatability(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

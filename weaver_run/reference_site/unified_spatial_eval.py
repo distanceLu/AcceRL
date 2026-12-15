@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from weaver_run.reference_site.weaver_spatial_p0_eval import spatial_freeze_vit
 
 TASKS = (5, 7, 8)
 MODES = ("greedy", "stochastic")
+EVAL_PROFILES = ("native", "no_cudnn_sdp")
 EXPERIMENTS_ROOT = Path("/mnt/data/lcx1/dong/WEAVER/experiments")
 
 DEFAULT_ARMS = (
@@ -103,7 +105,7 @@ def parse_arms(arms_arg: str | None, *, experiments_root: Path = EXPERIMENTS_ROO
         if "=" in token:
             alias, rest = token.split("=", 1)
             alias = alias.strip()
-            if not alias or ":" not in rest:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", alias) or ":" not in rest:
                 raise ValueError(f"Invalid custom unified-eval arm spec {token!r}; expected alias=accerl:label[@milestone] or alias=rlinf:label")
             kind, target = rest.split(":", 1)
             kind = kind.strip()
@@ -210,7 +212,13 @@ def verify_host_binding(root: Path) -> None:
 
 
 def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None,
-                     trace_first_action: bool = False) -> dict:
+                     trace_first_action: bool = False, eval_profile: str | None = None) -> dict:
+    if eval_profile is not None:
+        if (eval_profile not in EVAL_PROFILES or root.is_symlink()
+                or (root / "unified_eval_summary.json").exists()
+                or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", a["name"])
+                       or (root / a["name"]).exists() or (root / a["name"]).is_symlink() for a in arms)):
+            raise ValueError("Profile evaluation needs fresh arm directories")
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     verify_host_binding(root)
@@ -228,17 +236,21 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
     summary_path = root / "unified_eval_summary.json"
     if trace_first_action:
         report["first_action_trace_version"] = 1
+    if eval_profile is not None:
+        report["eval_profile"] = eval_profile
     site.base_run.write_result(summary_path, report)
 
     common_sig = None
     p0_scores = None
     for arm in arms:
         arm_dir = root / arm["name"]
-        arm_dir.mkdir(parents=True, exist_ok=True)
+        arm_dir.mkdir(parents=True, exist_ok=eval_profile is None)
         started = time.time()
         kwargs = dict(suite337=True, task_ids=TASKS, greedy_only=False, deadline_unix=deadline_unix)
         if trace_first_action:
             kwargs["trace_first_action"] = True
+        if eval_profile is not None:
+            kwargs["eval_profile"] = eval_profile
         if arm["kind"] == "accerl":
             kwargs.update(weights=Path(arm["weights"]), policy_step=arm["policy_step"])
         elif arm["kind"] == "rlinf":
@@ -257,6 +269,11 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
                     or audits[0]["policy_step"] != arm["policy_step"]):
                 raise ValueError(f"AcceRL shard load receipts disagree for {arm['name']}")
         full = json.loads((arm_dir / "public_p0_weaver_full.json").read_bytes())
+        if eval_profile is not None:
+            backend = summary.get("eval_backend", {})
+            if (backend.get("profile") != eval_profile or full.get("eval_backend") != backend
+                    or report.setdefault("eval_backend", backend) != backend):
+                raise ValueError("Inconsistent evaluation profile")
         if trace_first_action and not all(row.get("first_action", {}).get("model_sha256") for row in full["rows"]):
             raise ValueError(f"Missing first action trace for {arm['name']}")
         sig = _case_signature(full["rows"])
@@ -303,19 +320,25 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
 
 
 def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode: bool = False,
-           trace_first_action: bool = False) -> dict:
+           trace_first_action: bool = False, eval_profile: str | None = None) -> dict:
+    if eval_profile is not None and eval_profile not in EVAL_PROFILES:
+        raise ValueError("Unknown evaluation profile")
+    opt = {"eval_profile": eval_profile} if eval_profile is not None else {}
     cli_mod.require(bool(label and cli_mod.LABEL.fullmatch(label)), "Choose a valid --id label")
     commit = cli_mod.revision(cli_mod.CHECKOUT)
     arms = parse_arms(arms_arg)
     audit = check_only(arms, skip_base_parity=False)
     if check_only_mode:
-        return {"check_only": True, "git_commit": commit, "trace_first_action": trace_first_action, **audit}
+        return {"check_only": True, "git_commit": commit, "trace_first_action": trace_first_action, **opt, **audit}
 
-    cli_mod.published(cli_mod.CHECKOUT, commit)
+    root = cli_mod.EXPERIMENTS / label
+    sid = f"weaver-unified-eval-{label}"
+    cli_mod.require(cli_mod.lookup(sid) is None and not root.exists() and not root.is_symlink(),
+                    "Choose a fresh submission label and output directory")
+    cli_mod.require(cli_mod.published(cli_mod.CHECKOUT, push=True) == commit, "Published branch changed")
     cli_mod.ready(allow_waiting=True)
     runtime = cli_mod.prepare_runtime(commit, True)
-    root = cli_mod.EXPERIMENTS / label
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
     script = runtime / "weaver_run" / "reference_site" / "unified_spatial_eval.py"
     argv = [
         "/usr/bin/env", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1",
@@ -323,10 +346,8 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         "--output", str(root),
         *(["--arms", arms_arg] if arms_arg else []),
         *(["--trace-first-action"] if trace_first_action else []),
+        *(["--eval-profile", eval_profile] if eval_profile is not None else []),
     ]
-    sid = f"weaver-unified-eval-{label}"
-    existing = cli_mod.lookup(sid)
-    cli_mod.require(existing is None, f"Submission {sid} already exists in queue")
     timeout_s = max(3600, len(arms) * 1800)
     job = {
         "name": f"WEAVER unified-eval {label}",
@@ -342,10 +363,11 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         "git_commit": commit,
         "arms": [a["name"] for a in arms],
         "trace_first_action": trace_first_action,
+        **opt,
         "p0_base_parity": audit["p0_base_parity"],
         "submission": submitted,
     })
-    return {"label": label, "git_commit": commit, "output": str(root), "arms": [a["name"] for a in arms], "job": submitted}
+    return {"label": label, "git_commit": commit, "output": str(root), "arms": [a["name"] for a in arms], "job": submitted, **opt}
 
 
 def main():
@@ -354,14 +376,15 @@ def main():
     parser.add_argument("--arms", help="Comma-separated subset of arms to evaluate (default: P0 + all 8 480k endpoints)")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--trace-first-action", action="store_true")
+    parser.add_argument("--eval-profile", choices=EVAL_PROFILES)
     parser.add_argument("--deadline-seconds", type=int, default=14400)
     args = parser.parse_args()
     arms = parse_arms(args.arms)
     if args.check_only:
-        print(json.dumps(check_only(arms), indent=2))
+        print(json.dumps({**check_only(arms), **({"eval_profile": args.eval_profile} if args.eval_profile else {})}, indent=2))
         return
     run_unified_eval(args.output, arms, deadline_unix=time.time() + args.deadline_seconds,
-                     trace_first_action=args.trace_first_action)
+                     trace_first_action=args.trace_first_action, eval_profile=args.eval_profile)
 
 
 if __name__ == "__main__":
