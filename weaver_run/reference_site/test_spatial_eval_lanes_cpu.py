@@ -79,6 +79,28 @@ class LaneTests(unittest.TestCase):
             mutate(docs[1])
             check(docs)
 
+    def test_cross_width_comparison_checks_full_action_hash_even_with_constant_score(self):
+        from weaver_run.reference_site.compare_spatial_workers import compare_card
+        parent = self.parents[0]
+        gpu = ev.site.GPU_UUIDS[0]
+        docs = [worker(0, lane, parent, lane+11) for lane in range(2)]
+        for doc in docs:
+            doc['identity']['engine'] = dict(package=__file__)
+            for row in doc['rows']:
+                row['first_action'].update(dict.fromkeys(('qpos','qvel','raw_rgb','full_image','state',
+                    'pixel_values','input_ids','attention_mask','logits','tokens','actions'), 'fingerprint'))
+                row.update(action_chunks=1, action_tokens_sha256='a', steps=8,
+                           termination='done',episode_return=1.)
+        dual = lanes.combine(0, gpu, *parent, docs, [11,12])
+        single = copy.deepcopy(dual)
+        single['identity'].pop('eval_workers_per_gpu')
+        single.update(renderer=docs[0]['renderer'],trace_sessions=docs[0]['trace_sessions'])
+        self.assertEqual(compare_card(0, gpu, *parent, single, dual)['affected'], 0)
+        dual['rows'][3]['action_tokens_sha256'] = 'b'
+        result = compare_card(0, gpu, *parent, single, dual)
+        self.assertEqual(result['mismatches'], dict(action_tokens_sha256=1))
+        self.assertEqual(result['affected'], 1)
+
     def test_unified_host_all_eight_commands_keep_original_device_and_use_separate_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -51,9 +51,12 @@ class ActionTraceTests(unittest.TestCase):
                 self.assertEqual(cli.json_write.call_args.args[1]["eval_profile"], "no_cudnn_sdp")
                 with self.assertRaises(AssertionError):
                     ev.submit(cli, "frozen", eval_profile="native")
+                with self.assertRaises(AssertionError):
+                    ev.submit(cli, "frozen", check_only_mode=True, **opts)
                 cli.create.assert_called_once()
-            with self.assertRaisesRegex(ValueError, "Invalid custom"):
-                ev.parse_arms("../arm=accerl:old")
+            for alias in ("../arm", "submission.json", "gpu_binding.json", "unified_eval_summary.json"):
+                with self.assertRaisesRegex(ValueError, "Invalid custom"):
+                    ev.parse_arms(alias + "=accerl:old")
             with self.assertRaisesRegex(ValueError, "fresh"):
                 ev.run_unified_eval(Path(tmp), [{"name": "frozen"}], eval_profile="native")
 

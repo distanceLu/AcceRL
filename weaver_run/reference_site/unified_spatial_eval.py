@@ -30,6 +30,7 @@ from weaver_run.reference_site.weaver_spatial_p0_eval import spatial_freeze_vit
 TASKS = (5, 7, 8)
 MODES = ("greedy", "stochastic")
 EVAL_PROFILES = ("native", "no_cudnn_sdp")
+RESERVED_OUTPUT_NAMES = {"submission.json", "gpu_binding.json", "unified_eval_summary.json"}
 EXPERIMENTS_ROOT = Path("/mnt/data/lcx1/dong/WEAVER/experiments")
 
 DEFAULT_ARMS = (
@@ -105,7 +106,8 @@ def parse_arms(arms_arg: str | None, *, experiments_root: Path = EXPERIMENTS_ROO
         if "=" in token:
             alias, rest = token.split("=", 1)
             alias = alias.strip()
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", alias) or ":" not in rest:
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", alias)
+                    or alias in RESERVED_OUTPUT_NAMES or ":" not in rest):
                 raise ValueError(f"Invalid custom unified-eval arm spec {token!r}; expected alias=accerl:label[@milestone] or alias=rlinf:label")
             kind, target = rest.split(":", 1)
             kind = kind.strip()
@@ -226,7 +228,7 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
     if eval_profile is not None:
         if (eval_profile not in EVAL_PROFILES or root.is_symlink()
                 or (root / "unified_eval_summary.json").exists()
-                or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", a["name"])
+                or any(a["name"] in RESERVED_OUTPUT_NAMES or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", a["name"])
                        or (root / a["name"]).exists() or (root / a["name"]).is_symlink() for a in arms)):
             raise ValueError("Profile evaluation needs fresh arm directories")
     root = root.resolve()
@@ -344,16 +346,16 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
     commit = cli_mod.revision(cli_mod.CHECKOUT)
     arms = parse_arms(arms_arg)
     check_workers(arms, eval_workers_per_gpu, eval_profile, trace_first_action)
+    root = cli_mod.EXPERIMENTS / label
+    sid = f"weaver-unified-eval-{label}"
+    cli_mod.require(cli_mod.lookup(sid) is None and not root.exists() and not root.is_symlink(),
+                    "Choose a fresh submission label and output directory")
     if eval_profile is not None:
         opt["eval_workers_per_gpu"] = eval_workers_per_gpu
     audit = check_only(arms, skip_base_parity=False)
     if check_only_mode:
         return {"check_only": True, "git_commit": commit, "trace_first_action": trace_first_action, **opt, **audit}
 
-    root = cli_mod.EXPERIMENTS / label
-    sid = f"weaver-unified-eval-{label}"
-    cli_mod.require(cli_mod.lookup(sid) is None and not root.exists() and not root.is_symlink(),
-                    "Choose a fresh submission label and output directory")
     cli_mod.require(cli_mod.published(cli_mod.CHECKOUT, push=True) == commit, "Published branch changed")
     cli_mod.ready(allow_waiting=True)
     runtime = cli_mod.prepare_runtime(commit, True)
