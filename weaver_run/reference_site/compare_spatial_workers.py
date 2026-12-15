@@ -108,4 +108,3 @@ if __name__ == "__main__":
     print(json.dumps(report, indent=2))
     if not report["exact"]:
         raise SystemExit(2)
-

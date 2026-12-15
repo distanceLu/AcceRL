@@ -208,4 +208,3 @@ class LaneTests(unittest.TestCase):
                                  eval_workers_per_gpu=2,trace_first_action=True)
             self.assertEqual(result['eval_workers_per_gpu'],2)
             self.assertEqual(cli.create.call_args.args[0]['argv'][-2:],['--eval-workers-per-gpu','2'])
-

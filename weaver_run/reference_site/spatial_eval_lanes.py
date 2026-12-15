@@ -157,4 +157,3 @@ def run(root, reference, task_ids, gpus, make_command, write, deadline, width=2)
         write(target, data)
         shards.append(target)
     return shards
-
