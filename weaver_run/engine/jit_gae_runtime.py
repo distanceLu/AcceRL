@@ -215,8 +215,21 @@ def compute_trainer_yield_plan(inventory, *, enabled, num_micros, control=None,
       brief synchronized microstep yield so colocated rollout inference clears promptly.
     """
     if control is not None:
-        if enabled or control not in ('fixed', 'threshold') or num_micros != 6:
+        if enabled or control not in ('fixed', 'threshold', 'forecast', 'forecast-shadow') or num_micros != 6:
             raise ValueError('Trainer yield controls require six microsteps without the adaptive gate')
+        if control in ('forecast', 'forecast-shadow'):
+            from supply_progress import eligible, forecast, YIELD_SECONDS
+            p = inventory.get('supply_prediction') if isinstance(inventory, dict) else None
+            if (not p or p['mode'] != control or inventory['batch_size'] != 576
+                    or p['stock'] != inventory['eligible_next'] or p['slots'] != inventory['two_version_slots']
+                    or p['step'] != inventory['policy_version'] + 1):
+                raise ValueError('Missing or stale supply forecast for this reservation')
+            seconds = forecast(p['stock'], p['slots'], p['active'], p['chunks'], p['closed'])
+            candidate = eligible(p['step'], p['stock'], seconds)
+            act = candidate and control == 'forecast'
+            if p['predicted_s'] != seconds or p['candidate'] != candidate or p['yield_once'] != act:
+                raise ValueError('Supply forecast failed validation')
+            return (True, 1, YIELD_SECONDS) if act else (False, 0, 0.)
         if control == 'threshold':
             eligible_next = inventory.get('eligible_next') if isinstance(inventory, dict) else None
             if type(eligible_next) is not int or eligible_next < 0:
@@ -305,6 +318,10 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         yield_plan = compute_trainer_yield_plan(
             inventory, enabled=trainer_yield_gate, num_micros=len(bundles),
             default_batch_size=batch_size, control=yield_control)
+        if yield_control in ('forecast', 'forecast-shadow'):
+            if (inventory['supply_prediction']['token'] != metadata['fresh_reservation_token']
+                    or inventory['policy_version'] != version):
+                raise ValueError('Supply reservation differs from the training draw')
         masks = np.stack([obs['_fresh_action_mask'] for obs in observations])
         if (masks.dtype != np.bool_ or masks.shape != actions_np.shape
                 or old_logits_np.shape[:-1] != actions_np.shape
@@ -361,7 +378,7 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         ema.beta, ema.scale_floor, ('optimizer_window','ema_zscore','ema_rms').index(config.advantage_norm),
         ('trainer_separate','fused').index(config.jit_gae_mode), owner.capture_policy_metadata['fresh_versions'][1],
         config.policy_sampling == 'imagined_trajectories', fast, allow_distributed_deferred,
-        ('off', 'adaptive', 'fixed', 'threshold').index(yield_mode), yield_micro_count,
+        ('off', 'adaptive', 'fixed', 'threshold', 'forecast-shadow', 'forecast').index(yield_mode), yield_micro_count,
         int(round(yield_per_micro_s * 1_000_000))])
     _same_state(torch.cat((torch.stack((ema.mean, ema.variance)), recipe_state)))
     counters = dict(context_only_states=0, prepass_selected_and_context_states=0,
@@ -404,6 +421,11 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
     deferred_failed = torch.zeros((), dtype=torch.int32, device=device) if deferred_vote else None
     deferred_error = None
     last_bundle = len(bundles) - 1
+    if yield_control in ('forecast', 'forecast-shadow'):
+        from supply_progress import YIELD_BOUNDARY
+        only_boundary = YIELD_BOUNDARY
+    else:
+        only_boundary = None
     trainer_yield_total_s = 0.0
     trainer_yield_drain_s = 0.0
     trainer_yield_actual_count = 0
@@ -526,7 +548,8 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
             counters['selected_grad_states'] += micro
             counters['selected_grad_forward_calls'] += 1
             del loss,advantage,target,metric
-            if yield_per_micro_s > 0.0 and number < last_bundle:
+            if (yield_per_micro_s > 0.0 and number < last_bundle
+                    and (only_boundary is None or number == only_boundary)):
                 y_start = time.monotonic()
                 if torch.device(device).type == 'cuda':
                     # Drain all process-local streams (compute + ZeRO/FSDP reduction/prefetch streams)
@@ -595,6 +618,8 @@ def _run(owner, observations, actions_np, old_logits_np, *, micro_begin, micro_e
         engine_communicates_during_backward=engine_comm_in_backward,
         trainer_yield_gate_enabled=bool(trainer_yield_gate),
         trainer_yield_mode=yield_mode,
+        **({'supply_prediction': admission_inv['supply_prediction'], 'yield_boundary': only_boundary}
+           if only_boundary is not None else {}),
         trainer_yield_threshold=CONTROL_YIELD_THRESHOLD if yield_control == 'threshold' else None,
         trainer_yield_per_micro_s=yield_per_micro_s,
         trainer_yield_planned_s=yield_micro_count * yield_per_micro_s,

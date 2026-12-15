@@ -333,8 +333,13 @@ def profile_rpc(owner, workload, actor, method, *args, **kwargs):
                 "caller_role": _role(owner), "caller_id": str(getattr(owner, "wid", getattr(owner, "rank", 0))),
                 "episode_id": getattr(owner, "capture_episode_id", getattr(owner, "current_episode_id", None)),
                 "method": method, **context}
+    stamped = {}
+    if (workload == "policy_infer" and method == "request" and metadata.get("workflow") == "real_rollout"
+            and os.environ.get("ACCERL_SUPPLY_PROGRESS_PAGE")):
+        from supply_progress import current
+        stamped["ts_ns"] = current().request(metadata["episode_id"])
     writer.event("request_submit", workload=workload, request_id=request_id,
-                 submitted_ns=submitted, details=metadata)
+                 submitted_ns=submitted, details=metadata, **stamped)
     if method == "request":
         kwargs["telemetry_meta"] = metadata
     try:

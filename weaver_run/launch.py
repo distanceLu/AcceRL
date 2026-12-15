@@ -341,6 +341,9 @@ def add_rollout_arguments(parser):
                                const='fixed', help='With m24 and rollout inventory gating, yield 87.5 ms at each of the five interior boundaries.')
     yield_options.add_argument('--trainer-yield-threshold', dest='trainer_yield_control', action='store_const',
                                const='threshold', help='Same as --trainer-yield-fixed only when eligible_next < 480.')
+    for mode in ('forecast', 'forecast-shadow'):
+        yield_options.add_argument('--trainer-yield-' + mode, dest='trainer_yield_control', action='store_const',
+                                   const=mode, help='T5/T7/T8 supply forecast, one bounded yield or shadow only.')
     parser.add_argument('--policy-lr-decay-steps', type=int, default=None,
                         help='Override cosine decay horizon (in optimizer updates) for policy_lr in model-free training.')
     parser.add_argument('--policy-lr-min-ratio', type=float, default=None,
@@ -427,7 +430,12 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(type(trainer_yield_gate) is bool, 'trainer_yield_gate must be bool')
     require(not trainer_yield_gate or (model_free and trajectory_jit),
             '--trainer-yield-gate requires --model-free and --trajectory-jit')
-    require(trainer_yield_control in (None, 'fixed', 'threshold'), 'Invalid trainer yield control')
+    require(trainer_yield_control in (None, 'fixed', 'threshold', 'forecast', 'forecast-shadow'),
+            'Invalid trainer yield control')
+    require(trainer_yield_control not in ('forecast', 'forecast-shadow') or
+            (benchmark == 'libero_spatial' and all_spatial_tasks and real_workers == 12
+             and real_sampling == 'uniform_blocks' and trajectory_jit),
+            'Forecast requires the 12-worker Spatial uniform-block recipe')
     require(trainer_yield_control is None or (
         not trainer_yield_gate and rollout_inventory_gate and jit_train_micro == 24),
         'Trainer yield controls require --rollout-inventory-gate --jit-train-micro 24 without --trainer-yield-gate')

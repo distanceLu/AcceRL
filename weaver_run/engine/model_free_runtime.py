@@ -114,7 +114,15 @@ class ModelFreeRuntime:
                 # 校准期间采集还在继续。若刚达标，归还已预留的这一批。
                     reason = self.boundary_reason(policy_step)
                     if reason is None:
-                        self.experiment.event('model_free_update_admitted', details={
+                        stamp = {}
+                        progress = {}
+                        if self.environment.get('ACCERL_SUPPLY_PROGRESS_PAGE'):
+                            from supply_progress import current
+                            supply = current().admit(admission['reservation_token'], policy_step+1)
+                            stamp['ts_ns'] = supply['t0_ns']
+                            progress['supply_progress'] = supply
+                        self.experiment.event('model_free_update_admitted', **stamp, details={
+                            **progress,
                             'policy_step': policy_step + 1, **admission,
                             'not_ready_polls': not_ready_polls, 'shortage_wait_seconds': shortage_wait})
                         dispatch = True

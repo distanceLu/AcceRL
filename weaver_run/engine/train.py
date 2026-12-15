@@ -737,6 +737,11 @@ class ReplayBufferActor:
         self.trajectory_jit = os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
         self.real_sampling = os.environ.get('ACCERL_REAL_SAMPLING', 'chunks')
         self.rollout_gate_collector = None
+        self.supply_progress = None
+        if os.environ.get('ACCERL_SUPPLY_PROGRESS_PAGE'):
+            from supply_progress import current
+            self.supply_progress = current()
+            self.supply_mode = os.environ['ACCERL_TRAINER_YIELD_CONTROL']
 
     def configure_rollout_inventory_gate(self, collector, batch_size, early_refill='off'):
         if early_refill not in ('off', 'shadow', 'limited') or (early_refill != 'off' and batch_size != 576):
@@ -769,7 +774,8 @@ class ReplayBufferActor:
             # 工作者只查本地租约状态，库存变化异步通知，不在动作路径上做 RPC。
             extra = (stock['policy_version'], stock['eligible_next']) if refill else ()
             self.rollout_gate_collector.set_rollout_gate.remote(self.rollout_gate_revision, closed, *extra)
-            self.telemetry.event('rollout_inventory_gate_decision', details=dict(stock,
+            stamp = {'ts_ns': self.supply_progress.gate(closed)} if self.supply_progress else {}
+            self.telemetry.event('rollout_inventory_gate_decision', **stamp, details=dict(stock,
                 closed=closed, changed=changed, revision=self.rollout_gate_revision,
                 reason=reason, batch_size=batch, close_at=2*batch, open_at=5*batch//4))
 
@@ -891,7 +897,9 @@ class ReplayBufferActor:
         self.fresh_admitted_chunks[segment.source] += segment.count
         if hasattr(self,'cost_admitted_chunks'):
             self.cost_admitted_chunks[segment.source] += segment.count
-        self.telemetry.event('fresh_segment_added', actual_batch=segment.count,
+        stamp = ({'ts_ns': self.supply_progress.added(segment.episode_id, segment.count)}
+                 if self.supply_progress else {})
+        self.telemetry.event('fresh_segment_added', actual_batch=segment.count, **stamp,
             details={'segment_id':segment.segment_id,'source':segment.source,
                 **({'episode_id': segment.episode_id} if self.trajectory_jit else {}),
                 'reward_source':segment.reward_source,'ordered_observations':segment.count+1})
@@ -1112,6 +1120,10 @@ class ReplayBufferActor:
                     # Reuse the post-reservation inventory. No extra replay query or driver RPC.
                     supply = {key: admission_inventory[key] for key in
                               ('eligible_next', 'two_version_slots', 'policy_version', 'batch_size')}
+                    if self.supply_progress:
+                        decision = self.supply_progress.decide(token, admission_inventory, self.supply_mode)
+                        admission_inventory['supply_prediction'] = decision
+                        supply['prediction'] = decision
                     self.telemetry.event('trajectory_jit_placement', actual_batch=len(sample_ids),
                         details=dict(**placement, reservation_id=ledger['reservation_id'],
                                      supply_shadow_v1=dict(supply, fresh_reservation_token=token),
@@ -4859,8 +4871,12 @@ def main(args):
     if backend == 'egl' and not four_layout:
         raise ValueError('EGL rendering requires the explicit four-card Policy replica layout')
     render_bindings = discover_render_bindings(bindings, backend=backend) if not args.validate_only else []
+    from supply_progress import configure as configure_supply
+    configure_supply(os.environ, pipeline_config, args.benchmark, real_sampling, validating=args.validate_only)
     topology = ray_init_options(bindings, args.gpu_layout, active_kinds=active_kinds,
                                inference_kinds=inference_kinds) if fixed_layout else {"num_gpus": len(args.cuda_visible_devices.split(","))}
+    if 'ACCERL_SUPPLY_PROGRESS_PAGE' in os.environ:
+        topology['runtime_env']['env_vars']['ACCERL_SUPPLY_PROGRESS_PAGE'] = os.environ['ACCERL_SUPPLY_PROGRESS_PAGE']
     object_store_size_gb = 328
     object_store_memory_bytes = int(object_store_size_gb * 1024 * 1024 * 1024)
     print("[Ray memory budget] " + json.dumps(validate_object_store_budget(object_store_memory_bytes)), flush=True)

@@ -37,6 +37,25 @@ class EarlyRefillQueueTests(unittest.TestCase):
             env = training_entry.launch_environment(root, launch.ENGINE, {'ACCERL_EARLY_REFILL': 'limited'})
             self.assertNotIn('ACCERL_EARLY_REFILL', env)
 
+    def test_forecast_is_bound_to_three_tasks_and_propagated(self):
+        parser = argparse.ArgumentParser()
+        launch.add_rollout_arguments(parser)
+        for mode in ('forecast-shadow','forecast'):
+            flag = '--trainer-yield-' + mode
+            self.assertEqual(parser.parse_args([flag]).trainer_yield_control,mode)
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                opts = dict(jit_train_micro=24, trainer_yield_control=mode, training_seed=137)
+                with self.assertRaises(ValueError):
+                    self.make(root,**opts)
+                with self.assertRaises(ValueError):
+                    self.make(root,train_task_ids=(1,2,3),**opts)
+                record = self.make(root,train_task_ids=(5,7,8),**opts)
+                self.assertEqual(record['trainer_yield_control'],mode)
+                self.assertEqual(record['steady_seconds'],720)
+                self.assertIn(flag,record['job']['argv'])
+                self.assertEqual(record['pipeline']['train_task_ids'],[5,7,8])
+
     def test_opt_in_round_trip(self):
         parser = argparse.ArgumentParser()
         launch.add_rollout_arguments(parser)

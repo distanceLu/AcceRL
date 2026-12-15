@@ -127,6 +127,10 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         require(model_free and trajectory_jit and model_free_opt in ('throughput', 'memory'),
                 "ModelFree optimization requires trajectory JIT and a supported optimization mode")
     require(not spatial_short_run or spatial_comparison, "--spatial-short-run requires --spatial-comparison")
+    if trainer_yield_control in ('forecast', 'forecast-shadow'):
+        require(spatial_comparison and not spatial_startup_probe and list(train_task_ids or ()) == [5, 7, 8]
+                and real_workers == 12 and real_sampling == 'uniform_blocks',
+                'Forecast control requires the T5/T7/T8 Spatial comparison with 12 uniform-block workers')
     require(early_refill == 'off' or (spatial_comparison and train_task_ids is None and not spatial_startup_probe),
             '--early-refill requires a full-task Spatial comparison outside the fixed startup probe')
     from engine.spatial_action_comparison import ACTION_BUDGET, action_milestones
