@@ -211,8 +211,18 @@ def verify_host_binding(root: Path) -> None:
     })
 
 
+def check_workers(arms, workers, profile, trace):
+    if type(workers) is not int or workers not in (1, 2):
+        raise ValueError("Choose 1 or 2 evaluators per GPU")
+    if workers == 2 and (profile != "no_cudnn_sdp" or not trace or not arms
+                         or any(arm["kind"] != "accerl" for arm in arms)):
+        raise ValueError("Two workers require traced no_cudnn_sdp AcceRL evaluations")
+
+
 def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None,
-                     trace_first_action: bool = False, eval_profile: str | None = None) -> dict:
+                     trace_first_action: bool = False, eval_profile: str | None = None,
+                     eval_workers_per_gpu: int = 1) -> dict:
+    check_workers(arms, eval_workers_per_gpu, eval_profile, trace_first_action)
     if eval_profile is not None:
         if (eval_profile not in EVAL_PROFILES or root.is_symlink()
                 or (root / "unified_eval_summary.json").exists()
@@ -238,6 +248,7 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
         report["first_action_trace_version"] = 1
     if eval_profile is not None:
         report["eval_profile"] = eval_profile
+        report["eval_workers_per_gpu"] = eval_workers_per_gpu
     site.base_run.write_result(summary_path, report)
 
     common_sig = None
@@ -251,6 +262,7 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
             kwargs["trace_first_action"] = True
         if eval_profile is not None:
             kwargs["eval_profile"] = eval_profile
+            kwargs["eval_workers_per_gpu"] = eval_workers_per_gpu
         if arm["kind"] == "accerl":
             kwargs.update(weights=Path(arm["weights"]), policy_step=arm["policy_step"])
         elif arm["kind"] == "rlinf":
@@ -271,6 +283,9 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
         full = json.loads((arm_dir / "public_p0_weaver_full.json").read_bytes())
         if eval_profile is not None:
             backend = summary.get("eval_backend", {})
+            if (summary.get("eval_workers_per_gpu", 1) != eval_workers_per_gpu
+                    or full.get("eval_workers_per_gpu", 1) != eval_workers_per_gpu):
+                raise ValueError("Unexpected number of workers per GPU")
             if (backend.get("profile") != eval_profile or full.get("eval_backend") != backend
                     or report.setdefault("eval_backend", backend) != backend):
                 raise ValueError("Inconsistent evaluation profile")
@@ -320,13 +335,17 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
 
 
 def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode: bool = False,
-           trace_first_action: bool = False, eval_profile: str | None = None) -> dict:
+           trace_first_action: bool = False, eval_profile: str | None = None,
+           eval_workers_per_gpu: int = 1) -> dict:
     if eval_profile is not None and eval_profile not in EVAL_PROFILES:
         raise ValueError("Unknown evaluation profile")
     opt = {"eval_profile": eval_profile} if eval_profile is not None else {}
     cli_mod.require(bool(label and cli_mod.LABEL.fullmatch(label)), "Choose a valid --id label")
     commit = cli_mod.revision(cli_mod.CHECKOUT)
     arms = parse_arms(arms_arg)
+    check_workers(arms, eval_workers_per_gpu, eval_profile, trace_first_action)
+    if eval_profile is not None:
+        opt["eval_workers_per_gpu"] = eval_workers_per_gpu
     audit = check_only(arms, skip_base_parity=False)
     if check_only_mode:
         return {"check_only": True, "git_commit": commit, "trace_first_action": trace_first_action, **opt, **audit}
@@ -347,6 +366,7 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         *(["--arms", arms_arg] if arms_arg else []),
         *(["--trace-first-action"] if trace_first_action else []),
         *(["--eval-profile", eval_profile] if eval_profile is not None else []),
+        *(["--eval-workers-per-gpu", "2"] if eval_workers_per_gpu == 2 else []),
     ]
     timeout_s = max(3600, len(arms) * 1800)
     job = {
@@ -377,14 +397,18 @@ def main():
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--trace-first-action", action="store_true")
     parser.add_argument("--eval-profile", choices=EVAL_PROFILES)
+    parser.add_argument("--eval-workers-per-gpu", type=int, choices=(1, 2), default=1)
     parser.add_argument("--deadline-seconds", type=int, default=14400)
     args = parser.parse_args()
     arms = parse_arms(args.arms)
+    check_workers(arms, args.eval_workers_per_gpu, args.eval_profile, args.trace_first_action)
     if args.check_only:
-        print(json.dumps({**check_only(arms), **({"eval_profile": args.eval_profile} if args.eval_profile else {})}, indent=2))
+        extra = dict(eval_profile=args.eval_profile, eval_workers_per_gpu=args.eval_workers_per_gpu)
+        print(json.dumps({**check_only(arms), **(extra if args.eval_profile else {})}, indent=2))
         return
     run_unified_eval(args.output, arms, deadline_unix=time.time() + args.deadline_seconds,
-                     trace_first_action=args.trace_first_action, eval_profile=args.eval_profile)
+                     trace_first_action=args.trace_first_action, eval_profile=args.eval_profile,
+                     eval_workers_per_gpu=args.eval_workers_per_gpu)
 
 
 if __name__ == "__main__":

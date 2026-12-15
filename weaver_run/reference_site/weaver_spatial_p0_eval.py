@@ -154,7 +154,11 @@ def main():
     parser.add_argument("--probe-profile", choices=("native", "workspace", "strict", "no_cudnn_sdp"))
     parser.add_argument("--probe-capture", type=Path)
     parser.add_argument("--eval-profile", choices=("native", "no_cudnn_sdp"))
+    parser.add_argument("--shard-lane", type=int, choices=(0, 1))
     args = parser.parse_args()
+    if args.shard_lane is not None and (args.eval_profile != "no_cudnn_sdp" or not args.weights or
+            not args.trace_first_action or args.modes != ["greedy", "stochastic"] or args.output.exists()):
+        parser.error("Each lane needs fresh paired AcceRL results, tracing and no_cudnn_sdp")
     if args.eval_profile and (args.probe_order or not args.task_ids or not args.stage1c_reference):
         parser.error("Use --eval-profile only on complete paired Spatial evaluations")
     if args.probe_capture is not None and not args.probe_order:
@@ -246,6 +250,9 @@ def main():
         if cases != [{key:row[key] for key in case} for case,row in zip(cases,old)] or len(cases) != len(old):
             raise ValueError("Generated cases differ from the ordered historical seeds or IDs")
         reference_hashes = {row["pair_id"]:row["initial_state_hash"] for row in old}
+    if args.shard_lane is not None:
+        from weaver_run.reference_site.spatial_eval_lanes import split
+        cases, reference_hashes, lane = split(cases, reference_hashes, args.shard_lane)
     if not ckpt_dir.is_dir():
         raise FileNotFoundError(f"Pretrained checkpoint missing: {ckpt_dir}")
     identity = dict(
@@ -262,6 +269,8 @@ def main():
     )
     if args.trace_first_action:
         identity["first_action_trace_version"] = 1
+    if args.shard_lane is not None:
+        identity["lane"] = lane
     if args.eval_profile:
         identity["eval_backend"] = dict(profile=args.eval_profile,
             cudnn_sdp=torch.backends.cuda.cudnn_sdp_enabled(),
