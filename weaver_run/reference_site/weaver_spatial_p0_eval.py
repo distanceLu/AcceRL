@@ -151,7 +151,7 @@ def main():
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--trace-first-action", action="store_true")
     parser.add_argument("--probe-order", choices=("forward", "reverse"))
-    parser.add_argument("--probe-profile", choices=("native", "workspace", "strict"))
+    parser.add_argument("--probe-profile", choices=("native", "workspace", "strict", "no_cudnn_sdp"))
     parser.add_argument("--probe-capture", type=Path)
     args = parser.parse_args()
     if args.probe_capture is not None and not args.probe_order:
@@ -193,6 +193,8 @@ def main():
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True)
+    if args.probe_profile == "no_cudnn_sdp":
+        torch.backends.cuda.enable_cudnn_sdp(False)
     from environment_rendering import verify_environment_renderer
     from experiments.robot.libero.libero_utils import GenerateConfig
     from initial_state_env import initial_state_pool_metadata

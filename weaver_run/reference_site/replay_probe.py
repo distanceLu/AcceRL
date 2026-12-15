@@ -9,13 +9,13 @@ from pathlib import Path
 
 from weaver_run.reference_site import unified_spatial_eval as ev
 
-PROFILES = ("native", "workspace", "strict")
+PROFILES = ("native", "workspace", "strict", "no_cudnn_sdp")
 
 
 def parse_profiles(spec):
     names = spec.split(",")
     if len(names) != len(set(names)) or any(k not in PROFILES for k in names):
-        raise argparse.ArgumentTypeError("Choose unique profiles: native,workspace,strict")
+        raise argparse.ArgumentTypeError("Choose unique profiles: " + ",".join(PROFILES))
     return names
 
 

@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from weaver_run.reference_site.first_action_trace import array_sha256
-from weaver_run.reference_site.replay_layers import LayerTrace, compare_layers
+from weaver_run.reference_site.replay_layers import LayerTrace, compare_layers, AttentionTrace
 
 
 class Towers(nn.Module):
@@ -161,6 +161,25 @@ class ReplayLayersTests(unittest.TestCase):
                     self.fail("installation should fail")
         self.assertEqual(hook_count(model), 1)
         preexisting.remove()
+
+    def test_dispatch_observer_records_one_call_per_geometry_and_cleans_up(self):
+        trace = LayerTrace(Policy())
+        x = torch.randn(1, 2, 4, 8)
+        fn = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default
+        reference = fn(x, x, x)[0]
+        with AttentionTrace(trace):
+            y = fn(x, x, x)[0]
+            fn(x, x, x)
+            fn(x[:, :, :2], x, x)
+        self.assertTrue(torch.equal(reference, y))
+        records = trace.summary()
+        self.assertEqual(len(records), 8)
+        self.assertEqual(records["sdpa.1.query"]["sha256"], array_sha256(x))
+        self.assertEqual(records["sdpa.1.out"]["sha256"], array_sha256(y))
+        self.assertEqual(records["sdpa.1.out"]["aten_op"], str(fn))
+        json.dumps(records, allow_nan=False)
+        fn(x[:, :, :1], x, x)
+        self.assertEqual(len(trace.summary()), 8)
 
     def test_same_trace_can_be_used_in_separate_contexts(self):
         model = Policy().eval()

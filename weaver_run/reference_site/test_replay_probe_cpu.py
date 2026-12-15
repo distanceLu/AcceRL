@@ -169,6 +169,7 @@ class ProbeTests(TestCase):
                     rp.submit_probe(cli, args)
 
     def test_input_contract(self):
+        self.assertEqual(rp.parse_profiles("native,no_cudnn_sdp"), ["native", "no_cudnn_sdp"])
         args = rp.options(["--id", "a", "--source", "x"], worker=False)
         self.assertEqual([p for _, p in rp.schedule(args.profiles, args.launches)],
                          ["forward", "reverse", "reverse", "forward"])
