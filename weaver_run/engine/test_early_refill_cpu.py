@@ -160,3 +160,59 @@ class EarlyRefill(unittest.TestCase):
         self.assertIsNotNone(c.acquire_real(1, POOL))
         self.assertEqual(self.record(c)['grants'], 1)
         self.assertFalse(c.pipeline_status()['budget']['rollout_gate_closed'])
+
+    def test_decision_log_records_first_poll_without_flood_and_matches_allocation(self):
+        from weaver_run.reference_site.refill_audit import summarize
+        c = self.owner()
+        self.closed(c, 8, stock=1170)
+        for _ in range(100):
+            self.assertIsNone(c.acquire_real(0, POOL))
+        c.set_rollout_gate(2, True, 8, 900)
+        lease = c.acquire_real(0, POOL)
+        self.assertEqual(c.acquire_real(0, POOL), lease)
+        self.assertNotIn('events', self.record(c))
+        audit = c.pipeline_status(drain_refill_log=True)['budget']['early_refill']
+        rows = audit['events']
+        self.assertEqual([x['reason'] for x in rows], ['high_stock', 'candidate', 'granted'])
+        self.assertEqual([x['seq'] for x in rows], [1, 2, 3])
+        self.assertEqual(rows[2]['allocation_id'], lease['initial_state']['allocation_id'])
+        self.assertLessEqual(rows[1]['ts_ns'], rows[2]['ts_ns'])
+        self.assertEqual(rows[0]['eligible_next'], 1170)
+        self.assertEqual(rows[1]['active_real'], 0)
+        self.assertGreater(rows[1]['env_steps_left'], 0)
+        self.assertEqual(c.pipeline_status(drain_refill_log=True)['budget']['early_refill']['events'], [])
+        c.finish_real_episode(lease['token'], completion(lease))
+        c.set_rollout_gate(3, False, 8, 650)
+        completion_audit = c.pipeline_status(drain_refill_log=True)['budget']['early_refill']
+        rows = completion_audit['events']
+        self.assertEqual([x['reason'] for x in rows], ['completed'])
+        self.assertEqual(rows[0]['allocation_id'], lease['initial_state']['allocation_id'])
+        start = rows[0]['granted_ns']
+        replay = {rows[0]['episode_id']: (start+50, start+90, rows[0]['action_steps'], 2)}
+        result = summarize('limited', [(8, audit), (9, completion_audit)], replay)
+        self.assertEqual(result['max_per_version'], 1)
+        self.assertEqual(result['details'][0]['used_actions'], 2)
+        self.assertEqual(result['outstanding_at_last_snapshot'], 0)
+        with self.assertRaises(ValueError):
+            summarize('limited', [(9, completion_audit)], replay)
+        with self.assertRaises(ValueError):
+            summarize('shadow', [(8, audit)], replay)
+
+    def test_shadow_event_buffer_is_bounded_and_never_grants(self):
+        c = self.owner('shadow')
+        self.closed(c, 9)
+        for revision in range(2, 302):
+            c.set_rollout_gate(revision, True, 9, 900)
+            self.assertIsNone(c.acquire_real(0, POOL))
+        data = c.pipeline_status(drain_refill_log=True)['budget']['early_refill']
+        self.assertEqual(data['grants'], 0)
+        self.assertEqual(data['candidate_versions'], 1)
+        self.assertEqual(len(data['events']), 128)
+        self.assertEqual(data['dropped_events'], 172)
+        self.assertEqual(data['events'][-1]['seq'], 300)
+        self.assertEqual(data['events'][-1]['reason'], 'candidate')
+        from weaver_run.reference_site.refill_audit import summarize
+        with self.assertRaisesRegex(ValueError, 'Lost'):
+            summarize('shadow', [(9, data)], {})
+        off = self.owner('off')
+        self.assertNotIn('early_refill', off.pipeline_status(drain_refill_log=True)['budget'])

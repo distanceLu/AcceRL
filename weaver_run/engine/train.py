@@ -5970,7 +5970,8 @@ def main(args):
                 writer.add_scalar('Eval/_Global/Average_Return', eval_avg_return, global_step)
             writer.add_scalar('Eval/_Global/Average_Episode_Length', eval_avg_ep_len, global_step)
 
-            pipeline_status = ray.get(producer_coordinators[0].pipeline_status.remote())
+            report_refill = {'drain_refill_log': True} if early_refill != 'off' else {}
+            pipeline_status = ray.get(producer_coordinators[0].pipeline_status.remote(**report_refill))
             experiment.event("data_pipeline_status", details={"policy_step": global_step, **pipeline_status})
             for section, fields in pipeline_status.items():
                 if isinstance(fields, dict):

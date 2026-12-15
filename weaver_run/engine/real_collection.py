@@ -7,6 +7,7 @@ replay, windows, or imagination inventory is created by this coordinator.
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import deque
 import json
 import math
 import os
@@ -71,6 +72,10 @@ class RealCollectionCoordinator:
         self._gate_policy = self._gate_stock = None
         self._refill = dict(mode=early_refill, candidate_versions=0, grants=0, version_grants=0,
                             last_candidate=None, last_grant=None)
+        self._refill_events = deque(maxlen=128)
+        self._refill_seq = self._refill_dropped = 0
+        self._last_poll_key = None
+        self._granted_tokens = {}
         self._episode_interval = 60. / self._episode_rate if self._episode_rate else 0.
         self._next_episode_at = float('-inf')
         self._rate_deferred_polls = 0
@@ -174,21 +179,54 @@ class RealCollectionCoordinator:
         self._initial_state_owner(training_pool)
         return self.initial_state_checkpoint()
 
+    def _record_refill(self, reason, status=None, **extra) -> None:
+        """One entry per changed decision input, plus each admitted lease and its outcome."""
+        if self._early_refill == 'off':
+            return
+        version = self._versions[0] if self._versions else None
+        if status is not None:
+            key = (version, self._gate_revision, len(self._leases), reason, self._refill['version_grants'])
+            if key == self._last_poll_key:
+                return
+            self._last_poll_key = key
+            extra.update(env_steps_left=status.get('available_env_steps'),
+                         policy_actions_done=status.get('known_action_steps'),
+                         policy_action_budget=status.get('policy_action_budget'))
+        self._refill_seq += 1
+        if len(self._refill_events) == self._refill_events.maxlen:
+            self._refill_dropped += 1
+        self._refill_events.append(dict(seq=self._refill_seq, ts_ns=time.time_ns(), reason=reason,
+            policy_version=version, gate_policy_version=self._gate_policy, revision=self._gate_revision,
+            closed=self._gate_closed_since is not None, eligible_next=self._gate_stock,
+            active_real=len(self._leases), pending_episode_count=0, **extra))
+
+    def _settle_refill(self, token, reason, **details):
+        entry = self._granted_tokens.pop(token, None)
+        if entry is not None:
+            self._record_refill(reason, **entry, **details)
+
     def _refill_candidate(self, status):
         # Only the serialized lease owner can observe the live count. The model-free
         # coordinator has no pending episode queue. Include any recovered reservations.
-        if (self._early_refill == 'off' or not self._versions or self._versions[0] < 8
-                or self._gate_policy != self._versions[0] or self._gate_stock is None
-                or self._gate_stock > 1152 or self._refill['version_grants'] >= 2
-                or max(len(self._leases), status.get('episodes_inflight', 0)) > 2
-                or status.get('recovery_required_tokens')):
+        if self._early_refill == 'off' or not self._versions or self._versions[0] < 8:
             return None
+        if self._gate_policy != self._versions[0] or self._gate_stock is None:
+            return self._record_refill('stale_snapshot', status)
+        if self._gate_stock > 1152:
+            return self._record_refill('high_stock', status)
+        if self._refill['version_grants'] >= 2:
+            return self._record_refill('version_cap', status)
+        if max(len(self._leases), status.get('episodes_inflight', 0)) > 2:
+            return self._record_refill('inflight', status)
+        if status.get('recovery_required_tokens'):
+            return self._record_refill('recovery', status)
         if status and status['available_env_steps'] <= self.initial_state_pool['reset_steps']:
-            return None
+            return self._record_refill('env_budget', status)
         if 'policy_action_budget' in status:
             reserved = sum(x['initial_state']['max_action_steps'] for x in self._leases.values())
             if status['known_action_steps'] + reserved >= status['policy_action_budget']:
-                return None
+                return self._record_refill('action_budget', status)
+        self._record_refill('candidate', status)
         candidate = dict(policy_version=self._gate_policy, revision=self._gate_revision,
                          eligible_next=self._gate_stock, active_real=len(self._leases),
                          pending_episode_count=0)
@@ -252,6 +290,10 @@ class RealCollectionCoordinator:
             self._refill['grants'] += 1
             self._refill['version_grants'] += 1
             self._refill['last_grant'] = grant
+            evidence = dict(allocation_id=(initial_state or {}).get('allocation_id'),
+                            granted_version=grant['policy_version'], granted_ns=time.time_ns())
+            self._granted_tokens[lease['token']] = evidence
+            self._record_refill('granted', **evidence)
         if self._episode_interval:
             self._next_episode_at = lease['acquired_at'] + self._episode_interval
             self._rate_idle_budget = None
@@ -315,6 +357,8 @@ class RealCollectionCoordinator:
                 termination_reason=metadata['termination_reason'],
                 policy_versions=metadata.get('policy_versions', []), **task_metadata)
         del self._leases[token]
+        self._settle_refill(token, 'completed', episode_id=episode_id,
+                            action_steps=metadata.get('action_steps'))
         self._completed_ids.add(episode_id)
         self._counts['real_completed'] += 1
         return {'episode_id': episode_id}
@@ -326,6 +370,7 @@ class RealCollectionCoordinator:
         if assigned is not None:
             self.initial_state_scheduler.cancel(assigned['token'], reason='producer_failure')
         del self._leases[token]
+        self._settle_refill(token, 'cancelled')
         self._counts['real_cancelled'] += 1
         return self.pipeline_status()
 
@@ -336,7 +381,7 @@ class RealCollectionCoordinator:
                     pool=deepcopy(self.initial_state_pool),
                     scheduler=self.initial_state_scheduler.snapshot() if self.initial_state_scheduler else None)
 
-    def pipeline_status(self):
+    def pipeline_status(self, *, drain_refill_log=False):
         self._check_leases()
         states = self.initial_state_scheduler.status() if self.initial_state_scheduler else {}
         extra = {}
@@ -344,6 +389,11 @@ class RealCollectionCoordinator:
             extra['early_refill'] = dict(deepcopy(self._refill),
                 current_version=self._versions[0] if self._versions else None,
                 gate_policy_version=self._gate_policy, eligible_next=self._gate_stock)
+            if drain_refill_log:
+                extra['early_refill'].update(events=list(self._refill_events),
+                                             dropped_events=self._refill_dropped,
+                                             outstanding=len(self._granted_tokens))
+                self._refill_events.clear()
         return dict(budget=dict(config=self.pipeline_config.to_dict(),
                     active_real=len(self._leases), active_imagine=0,
                     reserved_frame_bytes=0, pending_episode_count=0, pending_seed_count=0,
