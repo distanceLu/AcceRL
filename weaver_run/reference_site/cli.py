@@ -640,7 +640,7 @@ def main():
         p.add_argument('--trace-first-action', action='store_true', help='Fingerprint model and first action per episode')
         p.add_argument('--eval-profile', choices=('native', 'no_cudnn_sdp'),
                        help='Isolated frozen evaluation only. Record attention settings in every shard.')
-        p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2), default=1)
+        p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 6), default=1)
         p.add_argument('--check-only', action='store_true', help='CPU admission and P0 base parity check only')
         opts = p.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and

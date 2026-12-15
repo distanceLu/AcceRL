@@ -214,11 +214,11 @@ def verify_host_binding(root: Path) -> None:
 
 
 def check_workers(arms, workers, profile, trace):
-    if type(workers) is not int or workers not in (1, 2):
-        raise ValueError("Choose 1 or 2 evaluators per GPU")
-    if workers == 2 and (profile != "no_cudnn_sdp" or not trace or not arms
+    if type(workers) is not int or workers not in (1, 2, 4, 6):
+        raise ValueError("Choose 1, 2, 4 or 6 evaluators per GPU")
+    if workers > 1 and (profile != "no_cudnn_sdp" or not trace or not arms
                          or any(arm["kind"] != "accerl" for arm in arms)):
-        raise ValueError("Two workers require traced no_cudnn_sdp AcceRL evaluations")
+        raise ValueError("Parallel workers require traced no_cudnn_sdp AcceRL evaluations")
 
 
 def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | None = None,
@@ -368,7 +368,7 @@ def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode:
         *(["--arms", arms_arg] if arms_arg else []),
         *(["--trace-first-action"] if trace_first_action else []),
         *(["--eval-profile", eval_profile] if eval_profile is not None else []),
-        *(["--eval-workers-per-gpu", "2"] if eval_workers_per_gpu == 2 else []),
+        *(["--eval-workers-per-gpu", str(eval_workers_per_gpu)] if eval_workers_per_gpu > 1 else []),
     ]
     timeout_s = max(3600, len(arms) * 1800)
     job = {
@@ -399,7 +399,7 @@ def main():
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--trace-first-action", action="store_true")
     parser.add_argument("--eval-profile", choices=EVAL_PROFILES)
-    parser.add_argument("--eval-workers-per-gpu", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--eval-workers-per-gpu", type=int, choices=(1, 2, 4, 6), default=1)
     parser.add_argument("--deadline-seconds", type=int, default=14400)
     args = parser.parse_args()
     arms = parse_arms(args.arms)

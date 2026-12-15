@@ -1,4 +1,4 @@
-"""Read-only 1 vs 2 worker comparison, using a finished unified evaluation arm on each side.
+"""Read-only single vs parallel comparison, using a finished unified evaluation arm on each side.
 
 python -B -m weaver_run.reference_site.compare_spatial_workers SINGLE_ARM_DIR DUAL_ARM_DIR
 """
@@ -27,7 +27,8 @@ def compare_card(i, gpu, cases, hashes, single, dual):
     check = lanes.check
     check(single["gpu"] == dual["gpu"] == gpu and single["complete"] and dual["complete"]
           and single["identity"].get("eval_workers_per_gpu", 1) == 1
-          and dual["identity"]["eval_workers_per_gpu"] == 2, "Wrong width or device")
+          and dual["identity"]["eval_workers_per_gpu"] == len(dual["workers"]) in (2, 4, 6),
+          "Wrong width or device")
     ident = standard_identity(single)
     check(ident == standard_identity(dual) and single["load_audit"] == dual["load_audit"]
           and ident["cases_sha256"] == digest(cases) and ident["paired_state_hashes_sha256"] == digest(hashes),
@@ -35,8 +36,8 @@ def compare_card(i, gpu, cases, hashes, single, dual):
     render = single["renderer"]
     check(render["backend"] == "egl" and render["requested"]["uuid"] == gpu
           and render["cuda_visible_devices"] == gpu and render["requested"]["pci"] == render["actual"]["pci"]
-          and render["requested"] == dual["workers"][0]["renderer"]["requested"]
-          and render["requested"] == dual["workers"][1]["renderer"]["requested"], "Rendering devices differ")
+          and all(render["requested"] == w["renderer"]["requested"] for w in dual["workers"]),
+          "Rendering devices differ")
     check(len(single["trace_sessions"]) == 1 and all(w["trace_session"] == single["trace_sessions"][0]
           for w in dual["workers"]), "Different loaded model or trace session")
     mismatches = Counter()
@@ -71,28 +72,31 @@ def arm_seconds(path, width):
 
 def compare(single, dual):
     one = arm_seconds(single, 1)
-    two = arm_seconds(dual, 2)
+    width = read(dual.parent / "unified_eval_summary.json")["eval_workers_per_gpu"]
+    lanes.check(type(width) is int and width in (2,4,6), "Wrong parallel width")
+    parallel = arm_seconds(dual, width)
     parents = lanes.original_shards(ev.site._stage1c_reference(all_cases=True), ev.TASKS)
     results = []
     pids = set()
     work = []
     for i,(cases, hashes) in enumerate(parents):
         file = f"public_p0_weaver_shard{i}.json"
-        raw = [read(dual / lanes.worker_name(i,j) / file) for j in (0, 1)]
+        raw = [read(dual / lanes.worker_name(i,j) / file) for j in range(width)]
         ids = [d["renderer"]["pid"] for d in raw]
         pids.update(ids)
         gpu = ev.site.GPU_UUIDS[i]
         merged = lanes.combine(i, gpu, cases, hashes, raw, ids)
-        lanes.check(merged == read(dual / file), "Saved card does not match its two raw workers")
+        lanes.check(merged == read(dual / file), "Saved card does not match its raw workers")
         results.append(compare_card(i, gpu, cases, hashes, read(single/file), merged))
         for lane,doc in enumerate(raw):
             work.append(dict(shard=i, lane=lane, n=len(doc["rows"]),
                         actions=sum(r["steps"] for r in doc["rows"]),
                         action_blocks=sum(r["action_chunks"] for r in doc["rows"])))
-    lanes.check(len(pids) == 8 and sum(d["cases"] for d in results) == 300, "Worker or coverage mismatch")
+    lanes.check(len(pids) == 4*width and sum(d["cases"] for d in results) == 300, "Worker or coverage mismatch")
     passed = not any(d["affected"] for d in results)
-    return dict(exact=passed, cards=results, work=work, one_seconds=one, two_seconds=two,
-                episodes_per_minute=[18000/one,18000/two], verified_speedup=one/two if passed else None)
+    return dict(exact=passed, cards=results, work=work, one_seconds=one, parallel_seconds=parallel,
+                workers_per_gpu=width, episodes_per_minute=[18000/one,18000/parallel],
+                verified_speedup=one/parallel if passed else None)
 
 
 if __name__ == "__main__":

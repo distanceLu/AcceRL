@@ -824,10 +824,10 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
                                greedy_only=False, deadline_unix=None, task_ids=None,
                                rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32, trace_first_action=False,
                                replay_probe=None, eval_profile=None, eval_workers_per_gpu=1):
-    if type(eval_workers_per_gpu) is not int or eval_workers_per_gpu not in (1, 2) or (
-            eval_workers_per_gpu == 2 and (eval_profile != "no_cudnn_sdp" or not trace_first_action
+    if type(eval_workers_per_gpu) is not int or eval_workers_per_gpu not in (1, 2, 4, 6) or (
+            eval_workers_per_gpu > 1 and (eval_profile != "no_cudnn_sdp" or not trace_first_action
             or weights is None or replay_probe is not None)):
-        raise ValueError("Two workers require traced no_cudnn_sdp AcceRL evaluations")
+        raise ValueError("Parallel workers require traced no_cudnn_sdp AcceRL evaluations")
     if eval_profile is not None and (eval_profile not in ("native", "no_cudnn_sdp")
             or replay_probe is not None or not suite337 or not task_ids or greedy_only):
         raise ValueError("Profile requires a full paired Spatial evaluation")
@@ -913,7 +913,7 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
             env.pop("CUBLAS_WORKSPACE_CONFIG", None)
         if lane is not None:
             env["ACCERL_RENDER_WORKER"] = work.name
-            cmd += ["--shard-lane", str(lane)]
+            cmd += ["--shard-lane", str(lane), "--lane-count", str(eval_workers_per_gpu)]
         if replay_probe:
             order, profile, capture = replay_probe
             cmd += ["--probe-order", order, "--probe-profile", profile]
@@ -941,18 +941,19 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
         subprocess.run(cmd, env=env, check=True, timeout=timeout)
         return out_path
 
-    if eval_workers_per_gpu == 2:
+    if eval_workers_per_gpu > 1:
         from weaver_run.reference_site import spatial_eval_lanes
         shard_paths = spatial_eval_lanes.run(root, reference, task_ids, GPU_UUIDS, run_shard,
-                                             base_run.write_result, deadline_unix or time.time() + 7200)
+                                             base_run.write_result, deadline_unix or time.time() + 7200,
+                                             eval_workers_per_gpu)
     else:
         with ThreadPoolExecutor(max_workers=4) as pool:
             shard_paths = list(pool.map(run_shard, reference or range(4)))
     if replay_probe:
         return shard_paths  # Never mix diagnostic forwards with scored episodes.
     merged = merge_eval_shards(shard_paths, modes)
-    if eval_workers_per_gpu == 2:
-        merged.update(eval_workers_per_gpu=2, evaluator_processes=8)
+    if eval_workers_per_gpu > 1:
+        merged.update(eval_workers_per_gpu=eval_workers_per_gpu, evaluator_processes=4*eval_workers_per_gpu)
     if eval_profile is not None:
         backend = merged.get("eval_backend", {})
         if (backend.get("profile") != eval_profile or backend.get("cublas_workspace") is not None

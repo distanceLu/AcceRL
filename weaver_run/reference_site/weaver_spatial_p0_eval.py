@@ -154,8 +154,12 @@ def main():
     parser.add_argument("--probe-profile", choices=("native", "workspace", "strict", "no_cudnn_sdp"))
     parser.add_argument("--probe-capture", type=Path)
     parser.add_argument("--eval-profile", choices=("native", "no_cudnn_sdp"))
-    parser.add_argument("--shard-lane", type=int, choices=(0, 1))
+    parser.add_argument("--shard-lane", type=int, choices=range(6))
+    parser.add_argument("--lane-count", type=int, choices=(2, 4, 6))
     args = parser.parse_args()
+    if ((args.shard_lane is None) != (args.lane_count is None)
+            or args.shard_lane is not None and args.shard_lane >= args.lane_count):
+        parser.error("Provide matching lane number and lane count")
     if args.shard_lane is not None and (args.eval_profile != "no_cudnn_sdp" or not args.weights or
             not args.trace_first_action or args.modes != ["greedy", "stochastic"] or args.output.exists()):
         parser.error("Each lane needs fresh paired AcceRL results, tracing and no_cudnn_sdp")
@@ -252,7 +256,7 @@ def main():
         reference_hashes = {row["pair_id"]:row["initial_state_hash"] for row in old}
     if args.shard_lane is not None:
         from weaver_run.reference_site.spatial_eval_lanes import split
-        cases, reference_hashes, lane = split(cases, reference_hashes, args.shard_lane)
+        cases, reference_hashes, lane = split(cases, reference_hashes, args.shard_lane, args.lane_count)
     if not ckpt_dir.is_dir():
         raise FileNotFoundError(f"Pretrained checkpoint missing: {ckpt_dir}")
     identity = dict(

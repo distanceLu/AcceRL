@@ -20,8 +20,8 @@ def panel():
     return {i: all_rows[i::4] for i in range(4)}
 
 
-def worker(i, lane, parent, pid):
-    cases, hashes, descriptor = lanes.split(*parent, lane)
+def worker(i, lane, parent, pid, width=2):
+    cases, hashes, descriptor = lanes.split(*parent, lane, width)
     gpu = ev.site.GPU_UUIDS[i]
     return dict(complete=True, gpu=gpu, identity=dict(shard_index=i, num_shards=4, inference_batch_size=1,
                 first_action_trace_version=1, eval_backend=dict(profile="no_cudnn_sdp", cudnn_sdp=False),
@@ -79,6 +79,22 @@ class LaneTests(unittest.TestCase):
             mutate(docs[1])
             check(docs)
 
+    def test_wider_reassembly_and_out_of_range_lanes(self):
+        for width in (4, 6):
+            ev.check_workers([dict(kind='accerl')],width,'no_cudnn_sdp',True)
+            for i,parent in enumerate(self.parents):
+                ids = list(range(10, 10+width))
+                docs = [worker(i,j,parent,ids[j],width) for j in range(width)]
+                full = lanes.combine(i,ev.site.GPU_UUIDS[i],*parent,docs,ids)
+                self.assertEqual(full['identity']['eval_workers_per_gpu'],width)
+                self.assertEqual([r['pair_id'] for r in full['rows']], [r['pair_id'] for r in parent[0]])
+                with self.assertRaises(ValueError):
+                    lanes.split(*parent,width,width)
+                with self.assertRaises(ValueError):
+                    lanes.combine(i,ev.site.GPU_UUIDS[i],*parent,docs[:2],ids[:2])
+                with self.assertRaises(ValueError):
+                    lanes.split(*parent,1,3)
+
     def test_cross_width_comparison_checks_full_action_hash_even_with_constant_score(self):
         from weaver_run.reference_site.compare_spatial_workers import compare_card
         parent = self.parents[0]
@@ -117,6 +133,7 @@ class LaneTests(unittest.TestCase):
                     self.assertEqual(Path(env["ACCERL_EXPERIMENT_ROOT"]), path.parent)
                     self.assertEqual(cmd[cmd.index('--shard-index')+1], str(i))
                     self.assertEqual(cmd[cmd.index('--shard-lane')+1], str(lane))
+                    self.assertEqual(cmd[cmd.index('--lane-count')+1], '2')
                     self.assertEqual(cmd[cmd.index('--num-shards')+1], '4')
                     self.assertEqual(cmd[cmd.index('--eval-profile')+1], 'no_cudnn_sdp')
                     self.assertIn('--trace-first-action',cmd)

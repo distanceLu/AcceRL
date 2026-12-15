@@ -1,4 +1,4 @@
-"""Optional two-process execution of the original four Spatial shards.
+"""Optional parallel execution of the original four Spatial shards.
 
 A lane is one independent evaluator. Group both decoders for one state, never
 redistribute across devices, and reconstruct the exact case order on the host.
@@ -22,9 +22,10 @@ def worker_name(card, lane):
     return f"eval-{card + 4 * lane}"
 
 
-def split(cases, hashes, lane):
+def split(cases, hashes, lane, width=2):
     from frozen_policy_eval import digest
-    check(type(lane) is int and lane in (0, 1), "Invalid evaluation lane")
+    check(type(width) is int and width in (2, 4, 6) and type(lane) is int and 0 <= lane < width,
+          "Invalid evaluation lane")
     index = {}
     positions = []
     check(len(cases) == len(hashes) and {c['pair_id'] for c in cases} == set(hashes),
@@ -34,13 +35,13 @@ def split(cases, hashes, lane):
         group, modes = index.setdefault(key, (len(index), set()))
         check(c['mode'] not in modes, "Repeated mode in state group")
         modes.add(c['mode'])
-        if group % 2 == lane:
+        if group % width == lane:
             positions.append(i)
     check(positions and all(m == {'greedy', 'stochastic'} for _, m in index.values()),
           "Each state must have both decoders")
     selected = [cases[i] for i in positions]
     subset = {x['pair_id']: hashes[x['pair_id']] for x in selected}
-    descriptor = dict(index=lane, count=2, positions=positions, parent_cases=digest(cases),
+    descriptor = dict(index=lane, count=width, positions=positions, parent_cases=digest(cases),
                       parent_states=digest(hashes))
     return selected, subset, descriptor
 
@@ -90,14 +91,15 @@ def supervise(commands, deadline):
 
 
 def combine(card, gpu, cases, hashes, docs, pids):
-    """Validate both workers against the independent Stage 1C plan before merging."""
+    """Validate all workers against the independent Stage 1C plan before merging."""
     from frozen_policy_eval import digest
-    check(len(docs) == len(pids) == len(set(pids)) == 2, "Expected two distinct evaluator processes")
+    width = len(docs)
+    check(width in (2, 4, 6) and width == len(pids) == len(set(pids)), "Expected distinct evaluators")
     rows = [None] * len(cases)
     common = None
     workers = []
     for lane, (doc, pid) in enumerate(zip(docs, pids)):
-        subset, states, expected = split(cases, hashes, lane)
+        subset, states, expected = split(cases, hashes, lane, width)
         ident = dict(doc['identity'])
         check(doc['complete'] and doc['gpu'] == gpu and ident['shard_index'] == card and
               ident['num_shards'] == 4 and ident['inference_batch_size'] == 1 and
@@ -132,21 +134,22 @@ def combine(card, gpu, cases, hashes, docs, pids):
     identity, load, trace = common
     by_mode, per_task = summarize_rows(rows, ['greedy', 'stochastic'])
     return dict(complete=True, gpu=gpu, identity=dict(identity, cases_sha256=digest(cases),
-                paired_state_hashes_sha256=digest(hashes), eval_workers_per_gpu=2),
+                paired_state_hashes_sha256=digest(hashes), eval_workers_per_gpu=width),
                 load_audit=load, workers=workers, model_sha256=trace['model_sha256'],
                 rows=rows, by_mode=by_mode, per_task=per_task)
 
 
-def run(root, reference, task_ids, gpus, make_command, write, deadline):
+def run(root, reference, task_ids, gpus, make_command, write, deadline, width=2):
+    check(type(width) is int and width in (2, 4, 6), "Invalid evaluator count")
     parents = original_shards(reference, task_ids)
-    commands = {(i, lane): make_command(i, lane) for lane in range(2) for i in range(4)}
+    commands = {(i, lane): make_command(i, lane) for lane in range(width) for i in range(4)}
     pids = supervise(commands, deadline)
-    check(len(set(pids.values())) == 8, "Expected eight evaluator processes")
+    check(len(set(pids.values())) == 4 * width, "Incorrect evaluator count")
     shards = []
     merged = []
     for i, (cases, hashes) in enumerate(parents):
-        docs = [json.loads(Path(commands[i, j][2]).read_bytes()) for j in range(2)]
-        merged.append(combine(i, gpus[i], cases, hashes, docs, [pids[i, 0], pids[i, 1]]))
+        docs = [json.loads(Path(commands[i, j][2]).read_bytes()) for j in range(width)]
+        merged.append(combine(i, gpus[i], cases, hashes, docs, [pids[i,j] for j in range(width)]))
     check(len({d['model_sha256'] for d in merged}) == 1 and
           all(d['load_audit'] == merged[0]['load_audit'] for d in merged), "Cross-card weights differ")
     for i, data in enumerate(merged):
