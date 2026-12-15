@@ -150,7 +150,16 @@ def main():
     parser.add_argument("--rlinf-lora-alpha", type=int, default=32)
     parser.add_argument("--policy-step", type=int, default=0)
     parser.add_argument("--trace-first-action", action="store_true")
+    parser.add_argument("--probe-order", choices=("forward", "reverse"))
+    parser.add_argument("--probe-profile", choices=("native", "workspace", "strict"))
+    parser.add_argument("--probe-capture", type=Path)
     args = parser.parse_args()
+    if args.probe_capture is not None and not args.probe_order:
+        parser.error("Fixed inputs are only valid for replay probes")
+    if bool(args.probe_order) != bool(args.probe_profile) or (args.probe_order and (
+            args.trace_first_action or not args.weights or not args.task_ids or
+            args.output.name != f"probe_shard{args.shard_index}.json" or args.output.exists())):
+        parser.error("Probe needs a fresh paired-policy diagnostic directory and a profile")
     if args.weights is not None and args.rlinf_full_weights is not None:
         parser.error("Supply at most one of --weights or --rlinf-full-weights")
     has_trained = (args.weights is not None) or (args.rlinf_full_weights is not None)
@@ -180,6 +189,10 @@ def main():
 
     import numpy as np
     import torch
+    if args.probe_profile == "strict":
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
     from environment_rendering import verify_environment_renderer
     from experiments.robot.libero.libero_utils import GenerateConfig
     from initial_state_env import initial_state_pool_metadata
@@ -333,6 +346,11 @@ def main():
             result["load_audit"] = load_audit
     if cfg.unnorm_key not in model.vla.norm_stats:
         raise ValueError(f"Pretrained base model lacks norm_stats for {cfg.unnorm_key!r}")
+
+    if args.probe_order:
+        from weaver_run.reference_site.replay_forward import run_probe_shard
+        return run_probe_shard(args, model, cfg, dtype, cases, reference_hashes, result,
+                               LiberoEnvWrapper, prepare_one_obs, verify_environment_renderer, atomic_json)
 
     if args.trace_first_action:
         from weaver_run.reference_site.first_action_trace import model_sha256, trace_first_action

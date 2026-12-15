@@ -624,6 +624,15 @@ def stop(record,job):
 
 
 def main():
+    if sys.argv[1:2] == ["replay-probe"]:
+        require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
+                (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected evaluation server')
+        sys.path.insert(0, str(CHECKOUT))
+        from weaver_run.reference_site.replay_probe import submit_probe
+        with (EXPERIMENTS / '.launch.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(json.dumps(submit_probe(sys.modules[__name__], sys.argv[2:]), indent=2))
+        return
     if sys.argv[1:2] == ["unified-eval"]:
         p = argparse.ArgumentParser(prog='./run.sh unified-eval', description='Unified 4-GPU frozen evaluation across AcceRL & RLinf checkpoints')
         p.add_argument('--id', dest='label', required=True)

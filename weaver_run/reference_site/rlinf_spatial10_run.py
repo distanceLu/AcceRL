@@ -818,7 +818,10 @@ def _isolated_engine_path(root):
 
 def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=None, policy_step=None,
                                greedy_only=False, deadline_unix=None, task_ids=None,
-                               rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32, trace_first_action=False):
+                               rlinf_weights=None, rlinf_lora_rank=32, rlinf_lora_alpha=32, trace_first_action=False,
+                               replay_probe=None):
+    if replay_probe is not None and (not suite337 or weights is None or not task_ids or trace_first_action):
+        raise ValueError("Replay probes need the paired Spatial policy protocol")
     if weights is not None and rlinf_weights is not None:
         raise ValueError("Supply at most one of weights or rlinf_weights")
     if task_ids is not None:
@@ -843,7 +846,8 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
 
     def run_shard(shard_idx):
         gpu_uuid = GPU_UUIDS[shard_idx]
-        out_path = root / f"public_p0_weaver_shard{shard_idx}.json"
+        reference_name = f"public_p0_weaver_shard{shard_idx}.json"
+        out_path = root / (f"probe_shard{shard_idx}.json" if replay_probe else reference_name)
         shader_cache = root / "rendering" / "cache" / f"weaver-p0-shard{shard_idx}"
         shader_cache.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -879,13 +883,22 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
         )
         if reference:
             if not greedy_only or task_ids is not None:
-                cmd += ["--stage1c-reference", str(STAGE1C_ROOT / out_path.name)]
+                cmd += ["--stage1c-reference", str(STAGE1C_ROOT / reference_name)]
             if task_ids is not None:
                 cmd += ["--task-ids", ",".join(map(str, task_ids))]
             cmd += ["--mujoco-337-package", str(MUJOCO_337)]
             env["PYTHONPATH"] = engine_path
         if trace_first_action:
             cmd.append("--trace-first-action")
+        if replay_probe:
+            order, profile, capture = replay_probe
+            cmd += ["--probe-order", order, "--probe-profile", profile]
+            if capture is not None:
+                cmd += ["--probe-capture", str(capture)]
+            if profile in ("workspace", "strict"):
+                env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+            else:
+                env.pop("CUBLAS_WORKSPACE_CONFIG", None)
         if weights is not None:
             cmd += ["--weights", str(weights), "--policy-step", str(policy_step)]
         elif rlinf_weights is not None:
@@ -904,6 +917,8 @@ def _run_weaver_public_p0_host(root, *, task5=False, suite337=False, weights=Non
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         shard_paths = list(pool.map(run_shard, reference or range(4)))
+    if replay_probe:
+        return shard_paths  # Never mix diagnostic forwards with scored episodes.
     merged = merge_eval_shards(shard_paths, modes)
     if weights is not None or rlinf_weights is not None or task_ids is not None:
         wanted = {row["pair_id"]: row for shard in reference.values() for row in shard if row["mode"] in modes
