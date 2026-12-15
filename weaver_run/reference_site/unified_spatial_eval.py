@@ -213,6 +213,16 @@ def verify_host_binding(root: Path) -> None:
     })
 
 
+def select_workers(arms, workers, profile, trace):
+    """Apply the measured H20 setting only to the isolated, verified AcceRL protocol."""
+    if workers is None:
+        paired = (profile == "no_cudnn_sdp" and trace and arms
+                  and all(arm.get("kind") == "accerl" for arm in arms))
+        workers = 6 if paired else 1
+    check_workers(arms, workers, profile, trace)
+    return workers
+
+
 def check_workers(arms, workers, profile, trace):
     if type(workers) is not int or workers not in (1, 2, 4, 6):
         raise ValueError("Choose 1, 2, 4 or 6 evaluators per GPU")
@@ -338,14 +348,14 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
 
 def submit(cli_mod, label: str, *, arms_arg: str | None = None, check_only_mode: bool = False,
            trace_first_action: bool = False, eval_profile: str | None = None,
-           eval_workers_per_gpu: int = 1) -> dict:
+           eval_workers_per_gpu: int | None = None) -> dict:
     if eval_profile is not None and eval_profile not in EVAL_PROFILES:
         raise ValueError("Unknown evaluation profile")
     opt = {"eval_profile": eval_profile} if eval_profile is not None else {}
     cli_mod.require(bool(label and cli_mod.LABEL.fullmatch(label)), "Choose a valid --id label")
     commit = cli_mod.revision(cli_mod.CHECKOUT)
     arms = parse_arms(arms_arg)
-    check_workers(arms, eval_workers_per_gpu, eval_profile, trace_first_action)
+    eval_workers_per_gpu = select_workers(arms, eval_workers_per_gpu, eval_profile, trace_first_action)
     root = cli_mod.EXPERIMENTS / label
     sid = f"weaver-unified-eval-{label}"
     cli_mod.require(cli_mod.lookup(sid) is None and not root.exists() and not root.is_symlink(),

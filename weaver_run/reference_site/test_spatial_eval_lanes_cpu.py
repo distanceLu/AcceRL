@@ -169,6 +169,28 @@ class LaneTests(unittest.TestCase):
         a.wait.assert_called_once()
         b.wait.assert_called_once()
 
+    def test_tuned_worker_count_is_scoped_and_pinned_at_submission(self):
+        arms = [dict(name='a41',kind='accerl')]
+        for profile, trace, explicit, expected in [
+                (None, True, None, 1), ('native', True, None, 1),
+                ('no_cudnn_sdp', False, None, 1), ('no_cudnn_sdp', True, None, 6),
+                ('no_cudnn_sdp', True, 1, 1), ('no_cudnn_sdp', True, 2, 2)]:
+            self.assertEqual(ev.select_workers(arms,explicit,profile,trace),expected)
+        self.assertEqual(ev.select_workers(arms+[dict(kind='rlinf')],None,'no_cudnn_sdp',True),1)
+        with tempfile.TemporaryDirectory() as tmp:
+            cli=Mock(EXPERIMENTS=Path(tmp),PYTHON='python')
+            cli.lookup.return_value=None
+            cli.revision.return_value=cli.published.return_value='e'*40
+            cli.prepare_runtime.return_value=Path(tmp)
+            with patch.object(ev,'parse_arms',return_value=arms), patch.object(
+                    ev,'check_only',return_value=dict(p0_base_parity={})):
+                opts=dict(arms_arg='a41=accerl:test',eval_profile='no_cudnn_sdp',trace_first_action=True)
+                dry=ev.submit(cli,'profile',check_only_mode=True,**opts)
+                result=ev.submit(cli,'profile',**opts)
+            self.assertEqual(dry['eval_workers_per_gpu'],6)
+            self.assertEqual(result['eval_workers_per_gpu'],6)
+            self.assertEqual(cli.create.call_args.args[0]['argv'][-2:],['--eval-workers-per-gpu','6'])
+
     def test_admission_and_submit(self):
         arms=[dict(name='a41',kind='accerl')]
         for width, profile, trace in [(3,'native',False),(True,None,True),(2,None,True),
