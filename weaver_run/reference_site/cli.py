@@ -642,7 +642,7 @@ def main():
         require((os.getuid(), socket.gethostname()) == (1004, "h20-xyff52ab-0001") and
                 HOME.resolve() == HOME and (HOME / ".owner").read_text() == "WEAVER server catalog v1\n",
                 "Unexpected probe server")
-        require(CHECKOUT == HOME / "code", "Use the maintained WEAVER/code checkout")
+        require(CHECKOUT == (HOME / "code").resolve(strict=True), "Use the maintained WEAVER/code checkout")
         sys.path.insert(0, str(CHECKOUT))
         from weaver_run.reference_site.green_probe_queue import submit
         with (EXPERIMENTS / ".launch.lock").open("a") as lock:
