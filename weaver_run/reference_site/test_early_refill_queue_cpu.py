@@ -60,7 +60,7 @@ class EarlyRefillQueueTests(unittest.TestCase):
         parser = argparse.ArgumentParser()
         launch.add_rollout_arguments(parser)
         self.assertEqual(parser.parse_args([]).early_refill, 'off')
-        for mode in ('shadow', 'limited'):
+        for mode in ('shadow', 'limited', 'first-two'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 record = self.make(root, early_refill=mode, training_seed=41)
@@ -98,7 +98,7 @@ class EarlyRefillQueueTests(unittest.TestCase):
             root = Path(folder)
             plain = self.make(root)
             self.assertEqual((plain['steady_seconds'], plain['wall_limit_seconds']), (720, 1680))
-            for mode in ('shadow', 'limited'):
+            for mode in ('shadow', 'limited', 'first-two'):
                 full = self.make(root, early_refill=mode, spatial_short_run=False)
                 self.assertEqual(full['job']['timeout_seconds'], 86400)
                 self.assertNotIn('steady_seconds', full)
@@ -118,7 +118,7 @@ class EarlyRefillQueueTests(unittest.TestCase):
                     queue_entry.run(args)
 
     def test_refill_short_timeout_and_initial_receipt(self):
-        for mode in ('shadow', 'limited'):
+        for mode in ('shadow', 'limited', 'first-two'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 args = types.SimpleNamespace(**RECIPE, root=root, source=launch.ENGINE,
@@ -186,7 +186,7 @@ class EarlyRefillQueueTests(unittest.TestCase):
                 '--real-sampling', 'uniform_blocks']
         inherited = dict(ACCERL_EARLY_REFILL='limited', ACCERL_FINAL_CHECKPOINT='ckpts',
                          ACCERL_PIPELINE_CONFIG='pipeline.json')
-        for mode in ('off', 'shadow', 'limited'):
+        for mode in ('off', 'shadow', 'limited', 'first-two'):
             extra = [] if mode == 'off' else ['--early-refill', mode]
             with (self.subTest(mode=mode), patch.dict(os.environ, inherited, clear=True),
                   patch.object(launch, 'settings', return_value={}),

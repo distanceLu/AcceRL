@@ -865,7 +865,7 @@ def main():
     p.add_argument("--policy-action-budget", type=int, help="Stop at this many executed policy actions")
     p.add_argument("--training-seed", type=int, help="Spatial training RNG root; evaluation and public policy initialization stay fixed")
     p.add_argument("--spatial-short-run",action="store_true",
-                   help="普通短测稳态 720 秒，硬上限 1680 秒。十任务 --early-refill shadow/limited 稳态 1080 秒，硬上限 2040 秒。")
+                   help="普通短测稳态 720 秒，硬上限 1680 秒。十任务 --early-refill shadow/limited/first-two 稳态 1080 秒，硬上限 2040 秒。")
     p.add_argument("--spatial-startup-probe",action="store_true",help="Replay the throughput recipe through its P2 publication")
     p.add_argument("--model-free-opt", choices=("throughput", "memory"),
                    help="Enable ModelFree optimizations; memory also recomputes selected MLP activations")

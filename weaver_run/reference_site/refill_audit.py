@@ -20,7 +20,7 @@ def verify(condition, message):
 
 def summarize(mode, snapshots, replay, *, final=False, gates=None):
     """Check each grant against the preceding decision. Retain incomplete observations explicitly."""
-    verify(mode in ("shadow", "limited"), "No refill telemetry expected")
+    verify(mode in ("shadow", "limited", "first-two"), "No refill telemetry expected")
     candidates, granted, completions, counts = {}, {}, {}, Counter()
     segments, sources, reserved_versions = {}, Counter(), set()
     segment_ids_known = True
@@ -59,15 +59,25 @@ def summarize(mode, snapshots, replay, *, final=False, gates=None):
                 if "gate_transitions" in row and "active_refill" in row:
                     verify(row["gate_transitions"] % 2 == 1, "Expected a closed gate")
                     segments.setdefault(row["gate_transitions"], candidate)
+                    if mode == "first-two":
+                        first = segments[row["gate_transitions"]]["policy_version"]
+                        verify(first <= version <= first+1, "Candidate outside two-version window")
                 else:
+                    verify(mode != "first-two", "Missing closure identity")
                     segment_ids_known = False
+            elif key == "window_expired":
+                first = segments.get(row["gate_transitions"], {}).get("policy_version")
+                verify(mode == "first-two" and row["closed"] and first is not None
+                       and first == row["first_eligible_version"] and version > first+1,
+                       "Unexpected expired window")
             elif key == "granted":
                 aid = row["allocation_id"]
-                verify(mode == "limited" and aid not in granted and aid is not None and row["closed"],
+                verify(mode in ("limited", "first-two") and aid not in granted and aid is not None and row["closed"],
                        "Unexpected grant or repeated allocation")
                 verify(prior and prior["reason"] == "candidate"
                        and prior["policy_version"] == version == row["granted_version"]
                        and prior["revision"] == row["revision"]
+                       and prior.get("gate_transitions") == row.get("gate_transitions")
                        and prior["active_real"] + 1 == row["active_real"], "Unpaired grant")
                 granted[aid] = row
             elif key in ("completed", "cancelled"):
@@ -85,6 +95,9 @@ def summarize(mode, snapshots, replay, *, final=False, gates=None):
     verify(not final or not last["outstanding"], "Unsettled grants at shutdown")
     per_version = Counter(x["granted_version"] for x in granted.values())
     verify(max(per_version.values(), default=0) <= 2, "Per-version cap exceeded")
+    per_closure = Counter(x.get("gate_transitions") for x in granted.values())
+    if mode == "first-two":
+        verify(max(per_closure.values(), default=0) <= 4, "Per-closure cap exceeded")
     details = []
     for aid, grant in granted.items():
         settled = completions.get(aid)
@@ -105,6 +118,7 @@ def summarize(mode, snapshots, replay, *, final=False, gates=None):
                 record["replay_missing"] = True
         details.append(record)
     return dict(mode=mode, events=sequence, counts=dict(counts), candidate_versions=len(candidates),
+                max_per_closure=max(per_closure.values(), default=0) if segment_ids_known else None,
                 final_snapshot=final, versions_first_candidate_active=sum(
                     x["active_real"] > 0 for x in candidates.values()),
                 first_candidate_by_closure=segments if segment_ids_known else None,
@@ -141,7 +155,7 @@ def audit(root):
             final = kind == "early_refill_final"
             snapshots.append((data["policy_step"], data["budget"]["early_refill"]))
         replay = {}
-        if mode == "limited":
+        if mode in ("limited", "first-two"):
             replay = {eid: (start, first, actions, used) for eid, start, first, actions, used in db.execute(
                 "WITH a AS (SELECT episode_id,added_ns,first_used_ns,policy_uses,"
                 "json_extract(versions_json,'$.executed_actions') AS n FROM replay_samples "

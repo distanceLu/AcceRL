@@ -18,7 +18,7 @@ SUBSET_DRAIN_ACK = 'short_subset_drained.json'
 
 def steady_seconds(early_refill='off'):
     """The refill probes need time for the first in-run gate cycle after warmup."""
-    if early_refill not in ('off', 'shadow', 'limited'):
+    if early_refill not in ('off', 'shadow', 'limited', 'first-two'):
         raise ValueError('Unknown Spatial early refill mode')
     return STEADY_SECONDS if early_refill == 'off' else REFILL_STEADY_SECONDS
 

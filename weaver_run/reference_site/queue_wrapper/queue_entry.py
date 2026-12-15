@@ -449,7 +449,7 @@ def main():
     parser.add_argument('--spatial-comparison', action='store_true')
     parser.add_argument('--training-seed', type=int)
     parser.add_argument('--spatial-short-run', action='store_true',
-                        help='720s steady / 1680s wall. Ten-task --early-refill shadow/limited uses 1080s steady / 2040s wall.')
+                        help='720s steady / 1680s wall. Ten-task --early-refill shadow/limited/first-two uses 1080s steady / 2040s wall.')
     parser.add_argument('--spatial-startup-probe', action='store_true')
     parser.add_argument('--model-free-opt', choices=('throughput', 'memory'))
     parser.add_argument('--skip-final-evaluation',action='store_true')

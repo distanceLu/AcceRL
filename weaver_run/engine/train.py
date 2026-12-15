@@ -744,7 +744,7 @@ class ReplayBufferActor:
             self.supply_mode = os.environ['ACCERL_TRAINER_YIELD_CONTROL']
 
     def configure_rollout_inventory_gate(self, collector, batch_size, early_refill='off'):
-        if early_refill not in ('off', 'shadow', 'limited') or (early_refill != 'off' and batch_size != 576):
+        if early_refill not in ('off', 'shadow', 'limited', 'first-two') or (early_refill != 'off' and batch_size != 576):
             raise ValueError('Early refill requires a 576-chunk global batch')
         self.early_refill = early_refill
         self.rollout_gate_collector = collector

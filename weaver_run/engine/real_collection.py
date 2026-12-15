@@ -40,14 +40,14 @@ def configured_early_refill(env, pipeline, benchmark):
     mode = env.get('ACCERL_EARLY_REFILL', 'off')
     if mode == 'off':
         return mode
-    if (mode not in ('shadow', 'limited') or not pipeline.model_free
+    if (mode not in ('shadow', 'limited', 'first-two') or not pipeline.model_free
             or not pipeline.initial_state_enabled or pipeline.initial_state_count != 500
             or benchmark != 'libero_spatial' or env.get('ACCERL_ALL_SPATIAL_TASKS') != '1'
             or pipeline.train_task_id is not None or pipeline.train_task_ids is not None
             or env.get('ACCERL_ROLLOUT_INVENTORY_GATE') != '1'
             or env.get('ACCERL_TRAINER_YIELD_GATE') == '1'
             or env.get('ACCERL_TRAINER_YIELD_CONTROL') not in (None, 'off')):
-        raise ValueError('Early refill requires shadow or limited mode on gated ten-task Spatial without trainer yield')
+        raise ValueError('Early refill requires gated ten-task Spatial without trainer yield')
     return mode
 
 
@@ -66,9 +66,10 @@ class RealCollectionCoordinator:
         self._gate_deferred_polls = 0
         self._gate_transitions = 0
         self._episode_rate = _episode_rate(real_episodes_per_minute)
-        if early_refill not in ('off', 'shadow', 'limited') or (self._episode_rate and early_refill != 'off'):
+        if early_refill not in ('off', 'shadow', 'limited', 'first-two') or (self._episode_rate and early_refill != 'off'):
             raise ValueError('Invalid early refill mode or incompatible fixed episode rate')
         self._early_refill = early_refill
+        self._first_eligible_version = None
         self._gate_policy = self._gate_stock = None
         self._refill = dict(mode=early_refill, candidate_versions=0, grants=0, version_grants=0,
                             last_candidate=None, last_grant=None)
@@ -228,6 +229,14 @@ class RealCollectionCoordinator:
             reserved = sum(x['initial_state']['max_action_steps'] for x in self._leases.values())
             if status['known_action_steps'] + reserved >= status['policy_action_budget']:
                 return self._record_refill('action_budget', status)
+        # A publication, reservation or arrival can change inventory repeatedly
+        # within one closure. Never restart the window on a revision or log flush.
+        if self._early_refill == 'first-two':
+            if self._first_eligible_version is None:
+                self._first_eligible_version = self._gate_policy
+            if self._gate_policy > self._first_eligible_version + 1:
+                return self._record_refill('window_expired', status,
+                                           first_eligible_version=self._first_eligible_version)
         self._record_refill('candidate', status)
         candidate = dict(policy_version=self._gate_policy, revision=self._gate_revision,
                          eligible_next=self._gate_stock, active_real=len(self._leases),
@@ -236,7 +245,7 @@ class RealCollectionCoordinator:
         if prior is None or prior['policy_version'] != self._gate_policy:
             self._refill['candidate_versions'] += 1
             self._refill['last_candidate'] = candidate
-        return candidate if self._early_refill == 'limited' else None
+        return candidate if self._early_refill in ('limited', 'first-two') else None
 
     def acquire_real(self, worker_id, initial_state_pool=None):
         if self.pipeline_stopped:
@@ -436,6 +445,7 @@ class RealCollectionCoordinator:
         if closed == (self._gate_closed_since is not None):
             return
         self._gate_transitions += 1
+        self._first_eligible_version = None
         now = time.monotonic()
         if closed:
             self._gate_closed_since = now

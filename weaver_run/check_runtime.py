@@ -177,7 +177,7 @@ def main():
     task_ids = list(range(10)) if all_spatial_tasks=='1' else [0]
     refill = os.environ.get('ACCERL_EARLY_REFILL', 'off')
     if refill != 'off' and not (
-            refill in ('shadow', 'limited') and all_spatial_tasks == '1' and benchmark_name == 'libero_spatial'
+            refill in ('shadow', 'limited', 'first-two') and all_spatial_tasks == '1' and benchmark_name == 'libero_spatial'
             and os.environ.get('ACCERL_POLICY_ACTION_BUDGET') and os.environ.get('ACCERL_TRAJECTORY_JIT') == '1'
             and os.environ.get('ACCERL_ROLLOUT_INVENTORY_GATE') == '1' and trainer_yield == '0' and control is None):
         raise ValueError('Early refill requires gated ten-task Spatial training without trainer yields')

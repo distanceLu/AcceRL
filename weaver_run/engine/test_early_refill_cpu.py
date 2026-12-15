@@ -225,6 +225,47 @@ class EarlyRefill(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Gate receipt'):
             summarize('limited', [(10, end)], {}, final=True, gates={})
 
+    def test_first_two_window_survives_revisions_and_logging_and_expires(self):
+        from weaver_run.reference_site.refill_audit import summarize
+        c = self.owner('first-two')
+        self.closed(c, 8, stock=1290)
+        self.assertIsNone(c.acquire_real(0, POOL))
+        logs = []
+        index = 0
+        for version in (9, 10, 11, 12):
+            self.closed(c,version,stock=910,revision=version)
+            for _ in range(3):
+                lease = c.acquire_real(0,POOL)
+                if lease:
+                    index += 1
+                    c.finish_real_episode(lease['token'],completion(lease,episode_id=f'first-{index}'))
+            logs.append((version,c.pipeline_status(drain_refill_log=True)['budget']['early_refill']))
+        self.assertEqual(index,4)
+        self.assertEqual(self.record(c)['candidate_versions'],2)
+        self.assertEqual(logs[-1][1]['events'][0]['reason'],'window_expired')
+        c.set_rollout_gate(13,False,12,600)
+        self.closed(c,13,stock=1030,revision=14)
+        self.assertIsNotNone(c.acquire_real(1,POOL))
+        logs.append((13,c.stop_pipeline()['budget']['early_refill']))
+        result = summarize('first-two',logs,{},final=True)
+        self.assertEqual(result['grants'],5)
+        self.assertEqual(result['max_per_closure'],4)
+        self.assertEqual(result['max_per_version'],2)
+        self.assertEqual(result['counts']['window_expired'],2)
+        logs[-2][1]['events'][0]['first_eligible_version'] = 12
+        with self.assertRaisesRegex(ValueError,'expired'):
+            summarize('first-two',logs,{},final=True)
+
+    def test_first_two_counts_consecutive_versions_not_only_low_inflight_versions(self):
+        c = self.owner('first-two')
+        self.closed(c,8)
+        self.assertIsNotNone(c.acquire_real(0,POOL))
+        self.closed(c,10,stock=942,revision=2)
+        self.assertIsNone(c.acquire_real(1,POOL))
+        self.assertEqual(self.record(c)['grants'],1)
+        self.assertEqual(self.record(c)['candidate_versions'],1)
+        c.stop_pipeline()
+
     def test_shadow_event_buffer_is_bounded_and_never_grants(self):
         c = self.owner('shadow')
         self.closed(c, 9)

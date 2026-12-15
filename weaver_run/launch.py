@@ -354,8 +354,9 @@ def add_rollout_arguments(parser):
                         help='Optional AdamW eps override for the 256-bin lm_head parameter group (e.g. 1e-5 to suppress tail drift).')
     parser.add_argument('--rollout-inventory-gate', action='store_true',
                         help='Limit new real rollouts by eligible replay inventory during eight-worker trajectory JIT.')
-    parser.add_argument('--early-refill', choices=('off', 'shadow', 'limited'), default='off',
-                        help='Record or apply early refill for a gated ten-task Spatial comparison without trainer yields.')
+    parser.add_argument('--early-refill', choices=('off', 'shadow', 'limited', 'first-two'), default='off',
+                        help='Gated ten-task Spatial. Shadow only logs. Limited permits two grants per version. '
+                             'First-two also restricts each closure to its first eligible version and the next.')
 
 
 def reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_policy):
@@ -469,7 +470,7 @@ def rollout_options(model_free, real_workers=4, no_micro_cache_trim=False, rollo
     require(not rollout_inventory_gate or (model_free and real_workers in (8, 12) and trajectory_jit and
                                           real_sampling in REAL_BLOCK_SAMPLING),
             'Rollout inventory gate requires eight- or twelve-worker model-free JIT with uniform_blocks or first_use_blocks')
-    require(early_refill in ('off', 'shadow', 'limited'), 'Unknown early refill mode')
+    require(early_refill in ('off', 'shadow', 'limited', 'first-two'), 'Unknown early refill mode')
     require(early_refill == 'off' or (rollout_inventory_gate and all_spatial_tasks and
             benchmark == 'libero_spatial' and not trainer_yield_gate and trainer_yield_control is None),
             '--early-refill requires gated ten-task LIBERO-Spatial training without trainer yields')
