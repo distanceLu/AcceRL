@@ -121,8 +121,13 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
     require(profile=="restore", "This branch manages the original training profile")
     if eval_workers_per_gpu is None:
         eval_workers_per_gpu = reference_default_eval_workers(benchmark, all_spatial_tasks, pretrained_policy)
-    require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4, 8),
-            "Expected 1, 2, 4 or 8 evaluation workers per GPU")
+    require(type(eval_workers_per_gpu) is int and eval_workers_per_gpu in (1, 2, 4, 6, 8),
+            "Unsupported evaluation worker count")
+    if eval_workers_per_gpu == 6:
+        require(spatial_comparison and not spatial_short_run and not spatial_startup_probe
+                and benchmark == 'libero_spatial' and tuple(train_task_ids or ()) == (5, 7, 8)
+                and evaluation_modes == 'greedy,stochastic',
+                "Six workers require full T5/T7/T8 Spatial training and paired frozen panels")
     if model_free_opt is not None:
         require(model_free and trajectory_jit and model_free_opt in ('throughput', 'memory'),
                 "ModelFree optimization requires trajectory JIT and a supported optimization mode")
@@ -228,6 +233,9 @@ def make_spec(profile, label, root, stage, checkout=RUNTIME, *, model_free=False
         record['model_free_opt'] = model_free_opt
     if eval_workers_per_gpu != 1:
         record['eval_workers_per_gpu'] = eval_workers_per_gpu
+    if eval_workers_per_gpu == 6:
+        record['milestone_eval'] = dict(profile='no_cudnn_sdp', trace_first_action=True,
+                                        modes=['greedy','stochastic'], workers_per_gpu=6)
     if evaluation_modes != 'greedy,stochastic':
         record['evaluation_modes'] = evaluation_modes
     if all_spatial_tasks:
@@ -895,8 +903,8 @@ def main():
     add_real_sampling_argument(p)
     p.add_argument("--source-commit", help="Replay a published ancestor of the maintained branch (start only)")
     p.add_argument("--evaluation-modes", choices=("greedy", "greedy,stochastic"), default="greedy,stochastic")
-    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8),
-                   help='每张卡的冻结终评进程数。新建全任务 LIBERO-10 trajall 实验默认 8，历史提交默认 1，重试沿用实验记录')
+    p.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 6, 8),
+                   help='每卡评测进程数。6 仅用于 T5/T7/T8 完整训练各档双模式 no_cudnn_sdp 评测。')
     add_fixed_validation_arguments(p)
     opts=p.parse_args()
     if opts.spatial_startup_probe:

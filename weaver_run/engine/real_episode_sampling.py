@@ -5,8 +5,9 @@ from collections import Counter
 RANKS = 4
 RANK_CHUNKS = 144
 GLOBAL_CHUNKS = RANKS * RANK_CHUNKS
-REAL_BLOCK_SAMPLING = ('uniform_blocks', 'first_use_blocks')
+REAL_BLOCK_SAMPLING = ('uniform_blocks', 'first_use_blocks', 'supply_blocks')
 REAL_SAMPLING = ('chunks', 'whole_episodes', *REAL_BLOCK_SAMPLING)
+SUPPLY_MAX_LAG = 8
 
 
 def _whole_rank(episodes, groups):
@@ -86,6 +87,65 @@ def _first_use_block(store, groups):
     return selected, dict(candidate_first_use_chunks=scores, selected_first_use_chunks=max(scores))
 
 
+def _supply_block(store, groups):
+    """Propose one young block, retaining two future batches of young capacity.
+
+    All counts are from the current eligible inventory. The look-ahead is
+    a feasibility test without arrivals, not a prediction of future draws.
+    Neither proposal consumes a lease until SegmentReplay.reserve returns.
+    """
+    if not store.config.replay_age_limits:
+        raise ValueError('Supply sampling requires bounded age and reuse')
+    version = store.versions[0]
+    limit = min(SUPPLY_MAX_LAG, store.config.max_policy_age)
+    ring = _shuffled_ring(store.rng, groups)
+    young = {}
+    for sid in ring:
+        sample = store.samples[sid]
+        origin = store.segments[sample['segment_id']].versions[sample['index']]['policy']
+        age = version - origin
+        if age <= limit:
+            young[sid] = age
+    selected = None
+    next_count = second_count = slots = None
+    reason = None
+    if len(young) == len(ring):
+        reason = 'all_young'
+    elif len(young) < GLOBAL_CHUNKS:
+        reason = 'young_batch_unavailable'
+    else:
+        candidate = _draw_block(store.rng, list(young))
+        proposed = set(candidate)
+        next_count = second_count = slots = 0
+        for sid, age in young.items():
+            sample = store.samples[sid]
+            remaining = (store.config.max_sample_uses - sample['uses']
+                         - sample['reserved'] - (sid in proposed))
+            if remaining > 0 and age + 1 <= limit:
+                next_count += 1
+                slots += 1
+                if age + 2 <= limit:
+                    second_count += 1
+                    slots += remaining >= 2
+        # The second set is a subset of the first. Each block can supply
+        # at most one position per update, even if it has >2 uses left.
+        if second_count >= GLOBAL_CHUNKS and slots >= 2 * GLOBAL_CHUNKS:
+            selected = candidate
+        else:
+            reason = 'young_reserve_insufficient'
+    if selected is None:
+        # Use the original eligible ring and a fresh uniform offset. Never
+        # condition the fallback offset on rejection or rewind the shared RNG.
+        selected = _draw_block(store.rng, ring)
+    audit = dict(supply_policy_version=version, supply_max_lag=limit,
+                 supply_young_eligible=len(young), supply_candidate_next=next_count,
+                 supply_candidate_second=second_count, supply_candidate_slots=slots,
+                 supply_selected_old=sum(sid not in young for sid in selected),
+                 selected_first_use_chunks=sum(store.samples[sid]['uses'] == 0 and
+                                               store.samples[sid]['reserved'] == 0 for sid in selected))
+    return selected, reason, audit
+
+
 def choose(store, count, mode):
     from fresh_policy_replay import FreshReplayNotReady
 
@@ -118,6 +178,8 @@ def choose(store, count, mode):
         selected, fallback = _whole_pack(store, complete, groups)
     elif mode == 'first_use_blocks':
         selected, block_details = _first_use_block(store, groups)
+    elif mode == 'supply_blocks':
+        selected, fallback, block_details = _supply_block(store, groups)
     if selected is None:
         selected = _uniform_block(store.rng, groups)
 

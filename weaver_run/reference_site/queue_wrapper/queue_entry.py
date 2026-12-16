@@ -163,6 +163,13 @@ def run(args):
     root_record = training.read_json(args.root / 'experiment.json') if (args.root / 'experiment.json').is_file() else {}
     training_seed = getattr(args, 'training_seed', None)
     task_ids = getattr(args, 'train_task_ids', None)
+    if workers_per_gpu == 6 or root_record.get('eval_workers_per_gpu') == 6 or 'milestone_eval' in root_record:
+        expected = dict(profile='no_cudnn_sdp', trace_first_action=True,
+                        modes=['greedy','stochastic'], workers_per_gpu=6)
+        if (not comparison or short_run or startup or tuple(task_ids or ()) != (5, 7, 8)
+                or workers_per_gpu != 6 or root_record.get('eval_workers_per_gpu') != 6
+                or root_record.get('milestone_eval') != expected):
+            raise ValueError('Invalid six-worker Spatial panel manifest')
     early_refill = getattr(args, 'early_refill', 'off')
     if (early_refill != root_record.get('early_refill', 'off') or
             (early_refill != 'off' and (not comparison or startup or task_ids is not None))):
@@ -459,7 +466,7 @@ def main():
     parser.add_argument('--post-stop-grace-seconds', type=int, default=1800)
     parser.add_argument('--native-gpu-preflight', action='store_true')
     parser.add_argument('--evaluation-seconds', type=int)
-    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument('--eval-workers-per-gpu', type=int, choices=(1, 2, 4, 6, 8), default=1)
     parser.add_argument('--evaluation-modes', choices=('greedy', 'greedy,stochastic'), default='greedy,stochastic')
     parser.add_argument('--evaluation-seed', type=int, default=20261026)
     parser.add_argument('--evaluation-repeats', type=int, default=1)

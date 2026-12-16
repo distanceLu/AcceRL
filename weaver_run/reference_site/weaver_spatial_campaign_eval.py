@@ -55,6 +55,36 @@ def run_p0(root, deadline):
                           by_mode=panel["by_mode"], per_task=panel["per_task"]))
 
 
+def evaluate_milestone(out, spec, tasks, deadline, weights, step, *, greedy_only):
+    fast = spec.get("eval_workers_per_gpu", 1) == 6
+    options = {}
+    if fast:
+        expected = dict(profile='no_cudnn_sdp', trace_first_action=True,
+                        modes=['greedy','stochastic'], workers_per_gpu=6)
+        if (spec.get("milestone_eval") != expected or tuple(tasks or ()) != (5, 7, 8)
+                or not spec.get("spatial_comparison") or spec.get("spatial_short_run")):
+            raise ValueError("Invalid six-worker milestone protocol")
+        options = dict(trace_first_action=True, eval_profile="no_cudnn_sdp", eval_workers_per_gpu=6)
+    result = _run_weaver_public_p0_host(out, suite337=True, weights=weights, policy_step=step,
+                                        greedy_only=greedy_only and not fast, task_ids=tasks,
+                                        deadline_unix=deadline, **options)
+    if fast:
+        raw = json.loads((out / "public_p0_weaver_full.json").read_bytes())
+        backend = raw.get("eval_backend", {})
+        audits = raw.get("load_audits", [])
+        if (not raw.get("complete") or raw.get('eval_workers_per_gpu') != 6
+                or raw.get("evaluator_processes") != 24
+                or backend.get("profile") != "no_cudnn_sdp" or backend.get("cudnn_sdp") is not False
+                or backend.get('cublas_workspace') is not None or result.get("eval_backend") != backend
+                or raw.get("by_mode") != result["by_mode"]
+                or set(result["by_mode"]) != {"greedy", "stochastic"}
+                or any(x["episodes"] != 150 for x in result["by_mode"].values())
+                or len(audits) != 4 or any(x != audits[0] or x["policy_step"] != step for x in audits)
+                or len(raw["rows"]) != 300 or not all(r.get("first_action", {}).get("model_sha256") for r in raw["rows"])):
+            raise ValueError("Invalid milestone backend, weights, workers or coverage")
+    return result
+
+
 def run(root, deadline):
     training = root / "formal_v3" / "training"
     report = root / "spatial_comparison.json"
@@ -74,6 +104,8 @@ def run(root, deadline):
     record = dict(complete=False, milestones=evidence, renderers=renderers, training_started_ns=receipt["started_ns"],
                   evaluation_started_unix=time.time(), wall_deadline_unix=deadline,
                   **({"stopped_early": True} if stopped_early else {}))
+    if spec.get("milestone_eval"):
+        record["milestone_eval"] = spec["milestone_eval"]
     base_run.write_result(report, record)
     for target in milestones:
         directory = training / "action_milestones" / str(target)
@@ -88,10 +120,8 @@ def run(root, deadline):
         out = root / ("frozen_actions_%d" % target)
         out.mkdir(exist_ok=True)
         started = time.time()
-        summary = _run_weaver_public_p0_host(out, suite337=True, weights=directory / "latest_weights.pt",
-                                             policy_step=measure["policy_step"], greedy_only=(stopped_early or target < budget),
-                                             task_ids=tasks,
-                                             deadline_unix=deadline)
+        summary = evaluate_milestone(out, spec, tasks, deadline, directory / "latest_weights.pt",
+                                     measure["policy_step"], greedy_only=(stopped_early or target < budget))
         evidence.append(dict(**measure, scores=summary["by_mode"], output=str(out), evaluation_seconds=time.time()-started))
         base_run.write_result(report, record)
     if stopped_early:
@@ -102,9 +132,8 @@ def run(root, deadline):
         out = root / f"frozen_stopped_step_{final_step}"
         out.mkdir(exist_ok=True)
         started = time.time()
-        summary = _run_weaver_public_p0_host(out, suite337=True, weights=final_dir / "latest_weights.pt",
-                                             policy_step=final_step, greedy_only=False,
-                                             task_ids=tasks, deadline_unix=deadline)
+        summary = evaluate_milestone(out, spec, tasks, deadline, final_dir / "latest_weights.pt",
+                                     final_step, greedy_only=False)
         evidence.append(dict(target_policy_actions=None, stopped_early=True, policy_step=final_step,
                              known_action_steps=budget_status.get("known_action_steps"),
                              known_reset_steps=budget_status.get("known_reset_steps"),
