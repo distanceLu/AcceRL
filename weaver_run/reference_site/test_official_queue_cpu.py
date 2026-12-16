@@ -63,6 +63,48 @@ class OfficialQueueTest(unittest.TestCase):
         self.assertFalse(self.cli.created)
         self.assertFalse(Path(answer["output"]).exists())
 
+    def test_official_chain_identity_and_timeout(self):
+        p = self.cli.EXPERIMENTS / "source1"
+        p.mkdir(parents=True)
+        (p / "experiment.json").write_text(json.dumps(dict(label="source1", mode="official-spatial-train1",
+                                                         rlinf_git_commit=RLINF_COMMIT)))
+        for mode, src, n, limit in [("official-spatial-resume", "source1", 6, 16),
+                                    ("official-spatial-resume", "public-sft", 5, 16),
+                                    ("official-spatial-checkpoint", "source1", 1, 3)]:
+            reply = self.response(mode, source_label=src, target_step=n)
+            with patch.object(self.cli, "cpu", return_value=reply):
+                self.admit(mode, "chain"+str(n), official_source=src, official_step=n)
+                job = self.cli.created[-1]
+                self.assertEqual(job["argv"][-4:], ["--source", src, "--step", str(n)])
+                self.assertEqual(job["timeout_seconds"], limit * 3600)
+                with self.assertRaises(ValueError):
+                    self.admit(mode, "chain"+str(n), official_source=src, official_step=n+1)
+
+    def test_official_chain_invalid_inputs(self):
+        resume = "official-spatial-resume"
+        for mode, source, step in [(GRPO,"public-sft",1),(resume,None,5),(resume,"../other",4),
+                                  (resume,"public-sft",0),("official-spatial-checkpoint","public-sft",1)]:
+            with self.assertRaises(ValueError):
+                self.admit(mode, official_source=source, official_step=step)
+        with patch.object(self.cli, "cpu", return_value=self.response(resume, source_label="public-sft", target_step=5)):
+            with self.assertRaises(ValueError):
+                self.admit(resume, official_source="public-sft", official_step=6)
+        self.assertFalse(self.cli.created)
+
+    def test_historical_arm_evaluation_only(self):
+        src = "261210_tri_grpo_sync41_480k"
+        p = self.cli.EXPERIMENTS / src
+        p.mkdir(parents=True)
+        (p / "experiment.json").write_text(json.dumps(dict(label=src, mode="sync512grpo",
+            git_commit="a467df425f55ced354edbcdc1c5094f3bad28f42", rlinf_git_commit=RLINF_COMMIT)))
+        mode = "official-spatial-checkpoint"
+        with patch.object(self.cli, "cpu", return_value=self.response(mode, source_label=src, target_step=61)):
+            self.admit(mode, "legacy", official_source=src, official_step=61)
+        for m, n in [(mode, 60), ("official-spatial-resume", 61)]:
+            with self.assertRaises(ValueError):
+                self.admit(m, "wrong", official_source=src, official_step=n)
+        self.assertEqual(len(self.cli.created), 1)
+
     def test_reject_wrong_checkpoint_preset_cuda_or_revision(self):
         for response in [self.response(SFT), self.response(GRPO, cuda_initialized=True),
                          self.response(GRPO, valid=False), self.response(GRPO, rlinf_git_commit="b" * 40)]:

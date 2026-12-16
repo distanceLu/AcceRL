@@ -1,0 +1,90 @@
+"""No CUDA, training, or queue writes."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from weaver_run.reference_site import rlinf_official_eval as ev
+from weaver_run.reference_site import rlinf_official_checkpoint_eval as c
+
+
+class CheckpointEvaluation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.source = dict(root=self.root, mode='official-spatial-resume', source_step=1,
+                           target_step=6, needs_recheck=False,
+                           report={'per_step': [{'step': n, 'checkpoint': {'tag': n}} for n in range(2, 7)]})
+        self.result = {'episodes':500, 'successes':278, 'by_task':[28]*9+[26]}
+        self.log = ("[INFO RLinf] {'eval/success_once': array(0.556, dtype=float32), "
+                    "'eval/episode_len': array(512., dtype=float32), 'eval/num_trajectories': 500}")
+        self.events = {'eval/success_once': [(0, .555999994)], 'eval/num_trajectories': [(0, 500.)],
+                       'eval/episode_len': [(0, 512.)]}
+
+    def test_pinned_sft_with_stock_checkpoint_load_for_both_decoders(self):
+        for mode, temperature in [('official-spatial-sft','0.0'),('official-spatial-grpo','1.6')]:
+            weights = self.root/'full_weights.pt'
+            args = dict(x.split('=',1) for x in ev.overrides(mode, self.root, checkpoint=weights))
+            self.assertEqual(args['runner.ckpt_path'], str(weights))
+            self.assertEqual(args['rollout.model.model_path'], str(ev.model_dir('official-spatial-sft')))
+            self.assertEqual(args['rollout.model.is_lora'], 'false')
+            self.assertEqual(args['rollout.sampling_params.temperature_eval'], temperature)
+            self.assertEqual(args['env.eval.total_num_envs'], '100')
+            self.assertEqual(args['env.eval.rollout_epoch'], '5')
+            self.assertNotIn('runner.ckpt_path', dict(x.split('=',1) for x in ev.overrides(mode,self.root)))
+
+    def test_all_trained_steps_and_no_inherited_or_foreign_step(self):
+        for n in range(2, 7):
+            self.assertEqual(c.saved_step(self.source, n), {'tag': n})
+        for n in (0, 1, 7, -1):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                c.saved_step(self.source, n)
+        self.source['report']['per_step'].append({'step':2, 'checkpoint':{'tag':None}})
+        with self.assertRaises(ValueError):
+            c.saved_step(self.source, 2)
+        first = dict(self.source, mode='official-spatial-train1', source_step=0, target_step=1,
+                     report={'checkpoint':{'tag':1}})
+        self.assertEqual(c.saved_step(first, 1), {'tag':1})
+        first.update(needs_recheck=True, report={})
+        self.assertIsNone(c.saved_step(first, 1))
+        with self.assertRaises(ValueError):
+            c.saved_step(dict(self.source, needs_recheck=True), 3)
+
+    def test_cpu_aggregates_must_agree_with_500_distinct_cases(self):
+        c.check_metrics(self.log, self.events, self.result)
+        for log in (self.log.replace('0.556','0.554'), self.log.replace('500','499'), self.log*2, ''):
+            with self.assertRaises(ValueError):
+                c.check_metrics(log, self.events, self.result)
+        for tag, rows in [('eval/success_once', [(0, .554)]), ('eval/success_once', []),
+                          ('eval/episode_len', [(0, 220.)]), ('eval/num_trajectories', [(0, 500.),(1, 500.)])]:
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                c.check_metrics(self.log, {**self.events,tag:rows}, self.result)
+        with self.assertRaises(ValueError):
+            c.check_metrics(self.log, self.events, dict(self.result, successes=279))
+
+    def test_strict_sft_layout_and_adam_step_histogram(self):
+        state = dict(full_weights='full_weights.pt', tensor_count=982, size=1234, changed_tensors=450,
+                     dcp_shards={'a':1}, optimizer_step_histogram={'12':982}, sha256='a'*64)
+        earlier = {k:v for k,v in state.items() if k not in ('changed_tensors','sha256')}
+        c.check_weights(state, earlier, 3)
+        c.check_weights(dict(state,optimizer_step_histogram={'4':982}), None, 1)
+        for error in [dict(optimizer_step_histogram={'4':982}), dict(changed_tensors=0),
+                      dict(size=123), dict(tensor_count=981),dict(sha256='b'*64)]:
+            with self.subTest(error=error), self.assertRaises(ValueError):
+                c.check_weights(dict(state,**error), state, 3)
+
+    def test_round_results_are_separate(self):
+        rounds = [dict(self.result, decoder='greedy'), dict(self.result, decoder='stochastic', successes=292)]
+        summary = c.summarize(rounds)
+        self.assertEqual(summary['greedy']['successes'],278)
+        self.assertEqual(summary['stochastic']['successes'],292)
+        self.assertEqual(summary['greedy']['episodes'],500)
+        with self.assertRaises(ValueError):
+            c.summarize(rounds[:1])
+        with self.assertRaises(ValueError):
+            c.summarize([rounds[0], rounds[0]])
+
+
+if __name__ == '__main__':
+    unittest.main()

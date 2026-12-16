@@ -1,0 +1,286 @@
+"""Bounded multi-iteration Spatial GRPO with native RLinf FSDP resume.
+
+The actor checkpoint restores model, optimizer, scheduler and actor RNG. A fresh
+environment process is not restored by upstream. Use a distinct environment
+seed range at a resume boundary and record that distinction in the receipt.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+FILE = Path(__file__).resolve()
+# The CPU evidence reader runs in the same clean namespace as the upstream
+# process. Import only the pure helpers, without adding AcceRL to PYTHONPATH.
+_spec = importlib.util.spec_from_file_location('official_train', FILE.with_name('rlinf_official_train.py'))
+t = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(t)
+require = t.require
+MODE = 'official-spatial-resume'
+COLD = 'public-sft'
+
+
+def read(path):
+    require(path.is_file() and not path.is_symlink(), 'missing or redirected '+path.name)
+    return json.loads(path.read_bytes())
+
+
+def directory(root, step):
+    return root/'train1/results'/t.NAME/'checkpoints'/f'global_step_{step}'
+
+
+def source_record(ev, label, *, allow_evidence_retry=False):
+    """Check a finished upstream training job's identities. Check the DCP separately."""
+    from weaver_run.reference_site import rlinf_task0_run as host
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', label) and label != COLD, 'invalid source label')
+    root = ev.HOME/'experiments'/label
+    require(root.resolve(strict=True) == root, 'redirected source output')
+    spec = read(root/'experiment.json')
+    sub = read(root/'submission.json')
+    report = read(root/'official_results.json')
+    mode = spec['mode']
+    a = spec['admission']
+    commit = spec['git_commit']
+    require(spec['profile'] == 'rlinf_spatial10' and mode in (t.MODE, MODE)
+            and spec['label'] == sub['label'] == label and spec['output'] == sub['output'] == str(root)
+            and spec['job']['submission_id'] == sub['submission_id'] == 'weaver-rlinf-sp10-'+label
+            and report['job_id'] == sub['job_id'] and report['job_id']
+            and re.fullmatch('[0-9a-f]{40}', commit) and report['git_commit'] == sub['git_commit'] == commit
+            and a['valid'] is True and a['cuda_initialized'] is False
+            and a['mode'] == sub['mode'] == report['mode'] == mode
+            and a['rlinf_git_commit'] == sub['rlinf_git_commit'] == spec['rlinf_git_commit']
+            == report['rlinf_git_commit'] == ev.COMMIT
+            and a['release'] == report['release'] and a['recipe'] == report['recipe']
+            and (a['release']['repo'], a['release']['revision']) == ev.MODELS[t.SFT][:2],
+            'source identity or admission mismatch')
+    host.check_card_order('\n'.join(read(root/'gpu_binding.json')['devices']))
+    done = report['complete'] is True and report['state'] == 'completed' and report['phase'] == 'done'
+    retry = (allow_evidence_retry and mode == t.MODE and report['complete'] is False
+             and report['state'] == 'failed' and report['phase'] == 'evidence')
+    require((done or retry) and report['train_started_ns'] < report['train_finished_ns'] <= report['finished_ns'],
+            'source training did not finish cleanly')
+    start, end = (0, 1) if mode == t.MODE else (a['source_step'], a['target_step'])
+    if mode == MODE:
+        require(start == report['source_step'] and end == report['target_step']
+                and a['source_label'] == report['source_label'] and report['env_seed'] == 4*start
+                and 1 <= end-start <= 6 and [x['step'] for x in report['per_step']] == list(range(start+1, end+1)),
+                'incomplete source chain')
+    if done:
+        require(report['checkpoint']['full_weights'] == str(directory(root,end)/'actor/model_state_dict/full_weights.pt'),
+                'wrong final checkpoint path')
+    return dict(mode=mode, root=root, job_id=report['job_id'], git_commit=commit, source_step=start,
+                target_step=end, report=report, needs_recheck=not done)
+
+
+def plan(label, target, record=None):
+    require((label == COLD) == (record is None), 'expected a completed source or public-sft')
+    start = record['target_step'] if record else 0
+    require(type(target) is int and type(start) is int and 0 <= start < target <= 1000
+            and 1 <= target-start <= 6, 'expected one to six new outer steps')
+    path = directory(record['root'], start) if record else None
+    if record:
+        require(record['root'].name == label and path.resolve(strict=True) == path, 'source step or path mismatch')
+    return dict(source_label=label, source_step=start, target_step=target,
+                resume_dir=str(path) if path else None, env_seed=4*start,
+                source_job_id=record['job_id'] if record else None,
+                source_commit=record['git_commit'] if record else None,
+                source_evidence_retry=bool(record and record['needs_recheck']),
+                environment_rng_restored=False, rollout_rng_restored=False)
+
+
+def arguments(work, model, p):
+    base = [x for x in t.overrides(work, model) if not x.startswith('runner.max_steps=')]
+    base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval=1'])
+    if p['resume_dir']:
+        base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
+    return base
+
+
+def checks(p):
+    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1)
+
+
+def inspect_step(folder, model, step, *, full):
+    from torch.distributed.checkpoint import FileSystemReader
+    actor = folder/'actor'
+    require(folder.resolve(strict=True) == folder and all(
+        (actor/sub).resolve(strict=True) == actor/sub for sub in ('dcp_checkpoint','model_state_dict')),
+        'checkpoint directories must be local to the training output')
+    dcp = actor/'dcp_checkpoint'
+    md = FileSystemReader(str(dcp)).read_metadata()
+    names = set(md.state_dict_metadata)
+    require('fsdp_checkpoint.rng' in names and any(x.startswith('fsdp_checkpoint.lr_schedulers.') for x in names)
+            and any(x.endswith('.exp_avg_sq') for x in names) and any(x.endswith('.exp_avg') for x in names),
+            'missing actor RNG, LR schedule or Adam moments')
+    saved = t.checkpoint(actor, model, metadata_only=not full)
+    saved.update(metadata_sha256=hashlib.sha256((dcp/'.metadata').read_bytes()).hexdigest(),
+                 verification='full' if full else 'metadata_and_counters')
+    check_updates(saved, step, full=full)
+    return saved
+
+
+def check_updates(saved, step, *, full):
+    require(saved['tensor_count'] > 0 and saved['optimizer_step_histogram'] ==
+            {str(step * 4):saved['tensor_count']}, 'Adam counters disagree at step '+str(step))
+    if full:
+        require(saved['changed_tensors'] > 0 and re.fullmatch('[0-9a-f]{64}', saved['sha256']),
+                'missing or unchanged actor weights')
+
+
+def admission(work, model, source, dist, commit, p):
+    import torch
+    status = t.cpu_guard(work, model, source, dist, commit, arguments=arguments(work,model,p), checks=checks(p))
+    status.update(p, mode=MODE)
+    if p['resume_dir']:
+        folder = Path(p['resume_dir'])
+        status['parent_checkpoint'] = inspect_step(folder, model, p['source_step'], full=p['source_evidence_retry'])
+    require(not torch.cuda.is_initialized(), 'checkpoint verification initialized CUDA')
+    return status
+
+
+def audit_parent(status, record):
+    if record is None:
+        require(status['source_label'] == COLD and status['source_step'] == 0
+                and status['resume_dir'] is None and 'parent_checkpoint' not in status, 'unexpected cold-start source')
+        return
+    saved = status['parent_checkpoint']
+    if record['needs_recheck']:
+        check_updates(saved, 1, full=True)
+        return
+    ref = record['report']['checkpoint']
+    require(all(saved[k] == ref[k] for k in ('full_weights','size','tensor_count','optimizer_step_histogram','dcp_shards'))
+            and ('metadata_sha256' not in ref or ref['metadata_sha256'] == saved['metadata_sha256']),
+            'source DCP metadata or counters changed after training')
+
+
+def per_step_metrics(events, geometry, start, end):
+    require([i for i,_ in events.get('time/step', [])] == list(range(start,end)), 'incorrect TensorBoard step sequence')
+    return {step:t.metrics({k:[(0,value) for i,value in rows if i == step-1]
+                            for k,rows in events.items()},geometry)
+            for step in range(start+1,end+1)}
+
+
+def verify(work, model, p):
+    import torch
+    from omegaconf import OmegaConf
+    logs = work/'results/tensorboard'
+    cfg = OmegaConf.load(logs/'config.yaml')
+    geometry = t.recipe(cfg, work, model, **checks(p))
+    start, end = p['source_step'], p['target_step']
+    metrics = per_step_metrics(t.read_events(logs), geometry, start, end)
+    paths = [directory(work.parent, step) for step in metrics]
+    require(set(paths[0].parent.glob('global_step_*')) == set(paths), 'unexpected checkpoint sequence')
+    steps = []
+    for step, path in zip(metrics, paths):
+        saved = inspect_step(path, model, step, full=step==end)
+        steps.append(dict(step=step, metrics=metrics[step], checkpoint=saved))
+    require(not torch.cuda.is_initialized(), 'CPU results check touched CUDA')
+    return dict(recipe=geometry, per_step=steps, checkpoint=steps[-1]['checkpoint'],
+                optimizer_updates_added=4*(end-start))
+
+
+def cpu_read(work, ev, host, p, *, finished=False):
+    prefix, env = t.namespace(work, False, ev, host)
+    code = ('import json,runpy,sys;from pathlib import Path;'
+            'f=runpy.run_path(sys.argv[1],run_name="inspect_job");'
+            'w,m,s,d=map(Path,sys.argv[2:6]);p=json.loads(sys.argv[7]);'
+            'r=f["verify"](w,m,p) if sys.argv[8]=="verify" else f["admission"](w,m,s,d,sys.argv[6],p);'
+            'print(json.dumps(r,allow_nan=False))')
+    args = [*prefix,'-c',code,str(FILE),str(work),str(ev.model_dir(t.SFT)),str(ev.SOURCE),str(ev.DIST),
+            ev.COMMIT,json.dumps(p),'verify' if finished else 'check']
+    out = subprocess.check_output(args, env=env, text=True, timeout=900 if finished else 600)
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def preflight(work, ev, host, p, record):
+    release = ev.verify_snapshot(t.SFT)
+    if record:
+        require(record['report']['release'] == release, 'mismatched source SFT')
+    status = cpu_read(work, ev, host, p)
+    audit_parent(status,record)
+    return dict(status, release=release)
+
+
+def run(root, ev, host, p, record):
+    spec, job_id = t.verify_lease(root,ev,host,mode=MODE,runner=FILE,
+                                  extra=['--source',p['source_label'],'--step',str(p['target_step'])])
+    deadline = time.monotonic()+spec['job']['timeout_seconds']-1080
+    work = root/'train1'
+    work.mkdir()
+    t.prepare(work,ev)
+    receipt = dict(p, complete=False, state='running', mode=MODE, job_id=job_id, git_commit=spec['git_commit'],
+                   rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
+    output = root/'official_results.json'
+    try:
+        host.write_result(output,receipt)
+        status = preflight(work,ev,host,p,record)
+        require(status == spec['admission'], 'source, release or training environment changed')
+        receipt.update(release=status['release'], recipe=status['recipe'], phase='binding',
+                       parent_checkpoint=status.get('parent_checkpoint'))
+        prefix,env = t.namespace(work,True,ev,host)
+        inventory = subprocess.check_output([*prefix,'-c',
+            'import subprocess;print(subprocess.check_output(["nvidia-smi","--query-gpu=index,uuid",'
+            '"--format=csv,noheader"],text=True).strip())'], env=env, timeout=60, text=True)
+        host.check_card_order(inventory)
+        host.write_result(root/'gpu_binding.json',dict(devices=inventory.splitlines()))
+        argv = [str(ev.SOURCE/'examples/embodiment/train_embodied_agent.py'),'--config-name',t.PRESET,
+                *arguments(work,ev.model_dir(t.SFT),p)]
+        host.write_result(work/'invocation.json',dict(argv=argv,pythonpath=env['PYTHONPATH'],commit=ev.COMMIT))
+        receipt.update(phase='training',train_started_ns=time.time_ns())
+        host.write_result(output,receipt)
+        with (work/'driver.log').open('xb') as log:
+            subprocess.run([*prefix,*argv],env=env,check=True,stdout=log,stderr=subprocess.STDOUT,
+                           timeout=max(1,deadline-time.monotonic()))
+        receipt.update(phase='evidence',train_finished_ns=time.time_ns())
+        host.write_result(output,receipt)
+        evidence = cpu_read(work,ev,host,p,finished=True)
+        require(evidence['recipe'] == status['recipe'], 'training configuration changed')
+        receipt.update(evidence)
+        if record:
+            parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
+            require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
+            receipt['resume_message_seen'] = 'Resuming training from checkpoint directory' in (
+                work/'driver.log').read_text(errors='replace')
+        receipt.update(complete=True,state='completed',phase='done')
+    except BaseException as exc:
+        receipt.update(state='failed',error=str(exc)[:500])
+        raise
+    finally:
+        receipt['finished_ns'] = time.time_ns()
+        host.write_result(output,receipt)
+    return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--mode',required=True,choices=(MODE,))
+    parser.add_argument('--output',required=True,type=Path)
+    parser.add_argument('--source',required=True)
+    parser.add_argument('--step',required=True,type=int)
+    parser.add_argument('--check-only',action='store_true')
+    args = parser.parse_args()
+    sys.path.insert(0,str(t.REPO))
+    from weaver_run.reference_site import rlinf_official_eval as ev, rlinf_task0_run as host
+    root = args.output.resolve()
+    require(root == args.output and root.parent == ev.HOME/'experiments' and root.name != args.source
+            and host.RLINF_COMMIT == ev.COMMIT, 'expected a separate original-site output')
+    record = None if args.source == COLD else source_record(ev,args.source,allow_evidence_retry=True)
+    p = plan(args.source,args.step,record)
+    if args.check_only:
+        with tempfile.TemporaryDirectory(dir=root.parent,prefix='.resume-check-') as scratch:
+            t.prepare(Path(scratch),ev)
+            result = preflight(Path(scratch),ev,host,p,record)
+    else:
+        result = run(root,ev,host,p,record)
+    print(json.dumps(result,allow_nan=False),flush=True)
+
+
+if __name__=='__main__':
+    main()

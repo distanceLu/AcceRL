@@ -42,12 +42,15 @@ def model_dir(mode):
     return BUNDLE/'models'/MODELS[mode][0].split('/')[1]
 
 
-def overrides(mode, work):
+def overrides(mode, work, *, checkpoint=None):
     sampled = mode == 'official-spatial-grpo'
+    base = mode if checkpoint is None else 'official-spatial-sft'
+    name = mode.replace('-', '_') if checkpoint is None else 'official_spatial_checkpoint'
     return [
         'runner.logger.log_path='+str(work/'results'),
-        'runner.logger.experiment_name='+mode.replace('-', '_'),
-        'rollout.model.model_path='+str(model_dir(mode)),
+        'runner.logger.experiment_name='+name,
+        *(['runner.ckpt_path='+str(checkpoint)] if checkpoint is not None else []),
+        'rollout.model.model_path='+str(model_dir(base)),
         'rollout.model.unnorm_key=libero_spatial_no_noops', 'rollout.model.is_lora=false',
         'rollout.sampling_params.do_sample='+('true' if sampled else 'false'),
         'rollout.sampling_params.temperature_eval='+('1.6' if sampled else '0.0'),
@@ -102,7 +105,7 @@ def verify_snapshot(mode):
     return dict(repo=repo, revision=rev, verified_files=len(files), verified_bytes=total)
 
 
-def cpu_guard(work, mode):
+def cpu_guard(work, mode, *, checkpoint=None):
     import torch
     import mujoco
     import rlinf
@@ -121,21 +124,8 @@ def cpu_guard(work, mode):
     require(Path(rlinf.__file__).resolve().is_relative_to(SOURCE)
             and Path(libero.__file__).resolve().is_relative_to(DIST), 'unexpected imports')
     with initialize_config_dir(version_base='1.1', config_dir=str(work/'config')):
-        cfg = compose(config_name='official_spatial', overrides=overrides(mode, work))
-    e, model, sp = cfg.env.eval, cfg.rollout.model, cfg.rollout.sampling_params
-    require(cfg.runner.only_eval and cfg.runner.task_type == 'embodied_eval' and not model.is_lora
-            and model.implement_version == 'rlinf' and model.model_type == 'openvla_oft'
-            and model.unnorm_key == 'libero_spatial_no_noops' and model.max_prompt_length == 128
-            and model.model_path == str(model_dir(mode)), 'wrong evaluation model')
-    require(e.task_suite_name == 'libero_spatial' and e.is_eval and e.seed == 0 and e.group_size == 1
-            and e.use_fixed_reset_state_ids and e.auto_reset and e.ignore_terminations
-            and not e.reset_gripper_open and e.get('num_steps_wait', 15) == 15
-            and e.max_steps_per_rollout_epoch == e.max_episode_steps == 512
-            and e.total_num_envs == 100 and e.rollout_epoch == 5 and not e.get('task_id_filter')
-            and not e.video_cfg.save_video, 'wrong evaluation protocol')
-    grpo = mode == 'official-spatial-grpo'
-    require(sp.temperature_eval == (1.6 if grpo else 0.0) and sp.do_sample == grpo and sp.top_p == 1.0
-            and sp.top_k == -1, 'sampling mode')
+        cfg = compose(config_name='official_spatial', overrides=overrides(mode, work, checkpoint=checkpoint))
+    check_recipe(cfg, mode, checkpoint=checkpoint)
     suite = get_benchmark_dict()['libero_spatial']()
     require(suite.n_tasks == 10 and all(len(suite.get_task_init_states(i)) == 50 for i in range(10)),
             'incorrect initial state pool')
@@ -146,9 +136,36 @@ def cpu_guard(work, mode):
     require(not torch.cuda.is_initialized(), 'CPU validation touched CUDA')
     result = dict(mode=mode, valid=True, rlinf_git_commit=COMMIT, cuda_initialized=False,
                   python=sys.version.split()[0], torch=str(torch.__version__), mujoco=libs[0],
-                  source=rlinf.__file__, libero=libero.__file__, sampling=OmegaConf.to_container(sp),
-                  task_count=10, per_task=50, envs=100, waves=5, runs=2 if grpo else 1)
+                  source=rlinf.__file__, libero=libero.__file__,
+                  sampling=OmegaConf.to_container(cfg.rollout.sampling_params),
+                  task_count=10, per_task=50, envs=100, waves=5, runs=2 if mode == 'official-spatial-grpo' else 1)
+    if checkpoint is not None:
+        return dict(result, runs=1, checkpoint=str(checkpoint))
     print(json.dumps(result), flush=True)
+
+
+def check_recipe(cfg, mode, *, checkpoint=None):
+    e, model, sp = cfg.env.eval, cfg.rollout.model, cfg.rollout.sampling_params
+    base = mode if checkpoint is None else 'official-spatial-sft'
+    if checkpoint is not None:
+        require(cfg.runner.ckpt_path == str(checkpoint) and cfg.runner.resume_dir is None
+                and cfg.rollout.rollout_backend == 'huggingface' and not model.add_value_head
+                and not model.use_proprio and not model.use_film and model.num_images_in_input == 1
+                and model.precision == 'bf16' and model.num_action_chunks == 8 and model.action_dim == 7
+                and e.specific_reset_id is None, 'wrong checkpoint or actor')
+    require(cfg.runner.only_eval and cfg.runner.task_type == 'embodied_eval' and not model.is_lora
+            and model.implement_version == 'rlinf' and model.model_type == 'openvla_oft'
+            and model.unnorm_key == 'libero_spatial_no_noops' and model.max_prompt_length == 128
+            and model.model_path == str(model_dir(base)), 'wrong evaluation model')
+    require(e.task_suite_name == 'libero_spatial' and e.is_eval and e.seed == 0 and e.group_size == 1
+            and e.use_fixed_reset_state_ids and e.auto_reset and e.ignore_terminations
+            and not e.reset_gripper_open and e.get('num_steps_wait', 15) == 15
+            and e.max_steps_per_rollout_epoch == e.max_episode_steps == 512
+            and e.total_num_envs == 100 and e.rollout_epoch == 5 and not e.get('task_id_filter')
+            and not e.video_cfg.save_video, 'wrong evaluation protocol')
+    grpo = mode == 'official-spatial-grpo'
+    require(sp.temperature_eval == (1.6 if grpo else 0.0) and sp.do_sample == grpo and sp.top_p == 1.0
+            and sp.top_k == -1, 'sampling mode')
 
 
 def tally(text):
@@ -180,7 +197,7 @@ def collect(work):
     return result
 
 
-def run_in_namespace(work, mode, *, gpu):
+def run_in_namespace(work, mode, *, gpu, checkpoint=None):
     from weaver_run.reference_site import rlinf_task0_run as host
     for d in ['home', 'tmp', 'cache', 'libero-config']:
         (work/d).mkdir()
@@ -197,6 +214,7 @@ def run_in_namespace(work, mode, *, gpu):
     prefix = [*host.namespace_argv(work, enable_gpu=gpu), str(host.VENV/'bin/python'), '-Bu']
     # Clean Python process in the same filesystem namespace. No AcceRL import or model hook.
     if not gpu:
+        require(checkpoint is None, 'checkpoint admission uses a separate CPU source audit')
         command = [*prefix, '-c', 'import runpy, sys;from pathlib import Path;'
                    'runpy.run_path(sys.argv[1],run_name="guard")["cpu_guard"](Path(sys.argv[2]),sys.argv[3])',
                    str(Path(__file__).resolve()), str(work), mode]
@@ -208,7 +226,7 @@ def run_in_namespace(work, mode, *, gpu):
     host.check_card_order(inventory)
     host.write_result(work/'gpu_binding.json', dict(devices=inventory.splitlines()))
     argv = [*prefix, str(ENTRY), '--config-path', str(config), '--config-name', 'official_spatial',
-            *overrides(mode, work)]
+            *overrides(mode, work, checkpoint=checkpoint)]
     host.write_result(work/'invocation.json', dict(entry=str(ENTRY), args=argv[len(prefix)+1:],
                                                   pythonpath=env['PYTHONPATH'], commit=COMMIT))
     with (work/'driver.log').open('xb') as log:

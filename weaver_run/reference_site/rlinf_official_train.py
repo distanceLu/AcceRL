@@ -34,19 +34,19 @@ def overrides(work, model):
             '+algorithm.log_group_success_metrics=true']
 
 
-def recipe(cfg, work, model):
+def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25):
     """Check both CPU Hydra composition and the trainer's saved TensorBoard config."""
     e, m, a, sp = cfg.env.train, cfg.actor.model, cfg.algorithm, cfg.rollout.sampling_params
     r, fs = cfg.runner, cfg.actor.fsdp_config
-    require(r.task_type == 'embodied' and not r.only_eval and r.max_steps == 1 and r.max_epochs >= 1
-            and r.resume_dir is None and r.ckpt_path is None and r.val_check_interval < 0 and r.save_interval == 25
+    require(r.task_type == 'embodied' and not r.only_eval and r.max_steps == target and r.max_epochs >= target
+            and r.resume_dir == resume and r.ckpt_path is None and r.val_check_interval < 0 and r.save_interval == interval
             and r.logger.experiment_name == NAME and r.logger.log_path == str(work/'results')
             and list(r.logger.logger_backends) == ['tensorboard'], 'runner budget or logging')
     require(cfg.cluster.num_nodes == 1 and dict(cfg.cluster.component_placement) in (
         {'actor,env,rollout': 'all'}, {'actor,env,rollout': '0-3'})
         and cfg.rollout.pipeline_stage_num == 1 and cfg.rollout.enable_offload and cfg.actor.enable_offload,
         'expected four colocated ranks per role with native offload')
-    require(e.task_suite_name == 'libero_spatial' and e.seed == 0 and e.use_fixed_reset_state_ids
+    require(e.task_suite_name == 'libero_spatial' and e.seed == env_seed and e.use_fixed_reset_state_ids
             and not e.is_eval and not e.get('task_id_filter') and e.specific_reset_id is None
             and not e.auto_reset and not e.ignore_terminations and not e.reset_gripper_open
             and e.get('num_steps_wait', 15) == 15 and e.total_num_envs == 64 and e.rollout_epoch == 16
@@ -76,7 +76,7 @@ def recipe(cfg, work, model):
                 optimizer_steps=slots//m.num_action_chunks//cfg.actor.global_batch_size)
 
 
-def cpu_guard(work, model, source, distro, commit):
+def cpu_guard(work, model, source, distro, commit, *, arguments=None, checks=None):
     import ipaddress
     import torch
     import libero
@@ -93,8 +93,8 @@ def cpu_guard(work, model, source, distro, commit):
             and Path(rlinf.__file__).resolve().is_relative_to(source) and Path(libero.__file__).resolve().is_relative_to(distro)
             and ipaddress.ip_address(get_node_ip_address()).is_loopback, 'unexpected imports or network')
     with initialize_config_dir(version_base='1.1', config_dir=str(source/'examples/embodiment/config')):
-        cfg = compose(config_name=PRESET, overrides=overrides(work, model))
-        plan = recipe(cfg, work, model)
+        cfg = compose(config_name=PRESET, overrides=overrides(work, model) if arguments is None else arguments)
+        plan = recipe(cfg, work, model, **(checks or {}))
     suite = get_benchmark_dict()['libero_spatial']()
     require(suite.n_tasks == 10 and all(len(suite.get_task_init_states(i)) == 50 for i in range(10)), 'initial states')
     libs = {s.split()[-1] for s in Path('/proc/self/maps').read_text().splitlines() if 'libmujoco.so.' in s}
@@ -169,7 +169,7 @@ def optimizer_steps(dcp, metadata, keys):
     return dict(dcp_shards=files, optimizer_step_histogram={str(k):v for k,v in sorted(counts.items())})
 
 
-def checkpoint(path, model):
+def checkpoint(path, model, *, metadata_only=False):
     import torch
     from torch.distributed.checkpoint import FileSystemReader
     from safetensors import safe_open
@@ -181,6 +181,12 @@ def checkpoint(path, model):
     state = torch.load(weights, map_location='cpu', weights_only=True, mmap=True)
     require(set(state) == set(index) and state, 'checkpoint keys differ from SFT release')
     receipt = optimizer_steps(dcp, meta, set(state))
+    if metadata_only:
+        for key, tensor in state.items():
+            info = meta.state_dict_metadata['fsdp_checkpoint.model.'+key]
+            require(tensor.shape == info.size and tensor.dtype == info.properties.dtype == torch.bfloat16,
+                    'incorrect weight layout '+key)
+        return dict(receipt, full_weights=str(weights), size=weights.stat().st_size, tensor_count=len(state))
     changed = 0
     for shard in sorted(set(index.values())):
         with safe_open(model/shard, framework='pt', device='cpu') as base:
@@ -252,18 +258,18 @@ def cpu_read(work, ev, host, *, finished=False):
     return json.loads(out.strip().splitlines()[-1])
 
 
-def verify_lease(root, ev, host):
+def verify_lease(root, ev, host, *, mode=MODE, runner=FILE, extra=()):
     from weaver_run.reference_site.dispatcher.worker import process_identity, same_process
     from weaver_run.reference_site.green_probe_queue import DATABASE, _matches
     spec = json.loads((root/'experiment.json').read_bytes())
     job = spec['job']
     job_id = os.environ.get('EXPERIMENT_QUEUE_JOB_ID')
-    require(spec['mode'] == MODE and spec['profile'] == 'rlinf_spatial10' and spec['label'] == root.name
+    require(spec['mode'] == mode and spec['profile'] == 'rlinf_spatial10' and spec['label'] == root.name
             and spec['output'] == str(root) and spec['rlinf_git_commit'] == ev.COMMIT
             and job['submission_id'] == 'weaver-rlinf-sp10-'+root.name and job['manual'] is False
             and Path.cwd() == REPO == ev.HOME/'library/rlinf-spatial10-code'/spec['git_commit']
             and job['cwd'] == str(REPO) and job['argv'][1:] == [
-                '-I','-B',str(FILE),'--mode',MODE,'--output',str(root)], 'unexpected job manifest')
+                '-I','-B',str(runner),'--mode',mode,'--output',str(root),*extra], 'unexpected job manifest')
     require(job_id and os.environ.get('CUDA_VISIBLE_DEVICES','').split(',') == list(host.GPU_UUIDS)
             and os.environ.get('EXPERIMENT_QUEUE_MANUAL') == '0'
             and os.environ.get('EXPERIMENT_QUEUE_TIMEOUT_SECONDS') == str(job['timeout_seconds']), 'GPU lease')

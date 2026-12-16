@@ -9,7 +9,9 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 PROFILE = "rlinf_spatial10"
 OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft")
 OFFICIAL_TRAIN_MODE = "official-spatial-train1"
-OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE)
+OFFICIAL_JOBS = {"official-spatial-resume": "rlinf_official_resume.py",
+                 "official-spatial-checkpoint": "rlinf_official_checkpoint_eval.py"}
+OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE, *OFFICIAL_JOBS)
 TIMEOUT_BY_MODE = {
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
@@ -22,6 +24,8 @@ TIMEOUT_BY_MODE = {
     "grpo-cross-eval": 4 * 60 * 60,
     **{mode: 3 * 60 * 60 for mode in OFFICIAL_EVAL_MODES},
     OFFICIAL_TRAIN_MODE: 4 * 60 * 60,
+    "official-spatial-resume": 16 * 60 * 60,
+    "official-spatial-checkpoint": 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
 }
@@ -78,9 +82,30 @@ def submit(
     weight_syncer=None,
     grpo_p0=False,
     grpo_wallclock_g16=False,
+    official_source=None,
+    official_step=None,
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    if mode in OFFICIAL_JOBS:
+        cli.require(isinstance(official_source, str) and cli.LABEL.fullmatch(official_source)
+                    and official_source != label and type(official_step) is int and official_step > 0,
+                    "Select an independent official source and a positive outer step")
+        if official_source == "public-sft":
+            cli.require(mode == "official-spatial-resume", "Public SFT is already available in its own evaluation mode")
+        else:
+            src = cli.EXPERIMENTS / official_source
+            cli.require(src.resolve() == src and (src / "experiment.json").is_file(), "Missing official source")
+            meta = json.loads((src / "experiment.json").read_bytes())
+            legacy = (mode == "official-spatial-checkpoint" and official_step == 61
+                      and official_source == "261210_tri_grpo_sync41_480k"
+                      and meta.get("mode") == "sync512grpo"
+                      and meta.get("git_commit") == "a467df425f55ced354edbcdc1c5094f3bad28f42")
+            cli.require((legacy or meta.get("mode") in (OFFICIAL_TRAIN_MODE, "official-spatial-resume"))
+                        and meta.get("label") == official_source and meta.get("rlinf_git_commit") == rlinf_commit,
+                        "Wrong official checkpoint identity")
+    else:
+        cli.require(official_step is None and official_source is None, "Source and step only for official checkpoint jobs")
     if mode == "grpo-cross-eval" or mode in OFFICIAL_MODES:
         cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir is not None, temperature_train is not None,
                              update_epoch is not None, staleness_threshold is not None, save_interval is not None,
@@ -160,7 +185,8 @@ def submit(
         save_interval = 1 if match_generated_actions else (70 if mode in TRAINING_MODES else 50)
     if match_generated_actions and save_interval != 1:
         raise ValueError("Generated-action checkpoint gating requires a callback every update")
-    settings = None
+    settings = (dict(source_label=official_source, target_step=official_step)
+                if mode in OFFICIAL_JOBS else None)
     if mode in TRAINING_MODES:
         cli.require(speed_sweep_dir is None, "Matched rollout comparisons use fixed four-GPU geometry")
         cli.require(target_env_steps > 0 and save_interval > 0, "Invalid budget or checkpoint interval")
@@ -323,6 +349,10 @@ def submit(
     elif mode == "grpo-cross-eval":
         runner = runtime / "weaver_run/reference_site/rlinf_grpo_cross_eval.py"
         argv = [cli.PYTHON, "-I", "-B", str(runner), "--output", str(root)]
+    elif mode in OFFICIAL_JOBS:
+        runner = runtime / "weaver_run/reference_site" / OFFICIAL_JOBS[mode]
+        argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root),
+                "--source", official_source, "--step", str(official_step)]
     elif mode in OFFICIAL_MODES:
         script = "rlinf_official_train.py" if mode == OFFICIAL_TRAIN_MODE else "rlinf_official_eval.py"
         runner = runtime / "weaver_run/reference_site" / script
@@ -333,6 +363,9 @@ def submit(
     admission = json.loads(output[-1])
     if mode in OFFICIAL_MODES:
         cli.require(admission.get("mode") == mode, "CPU admission selected a different official checkpoint")
+    if mode in OFFICIAL_JOBS:
+        cli.require(admission.get('source_label') == official_source and admission.get('target_step') == official_step,
+                    "Upstream source or outer step differs from the request")
     if task_ids is not None:
         cli.require(admission.get("task_ids") == list(task_ids) and admission.get("system_arm") == system_arm,
                     "CPU training admission does not match requested task filter or system arm")

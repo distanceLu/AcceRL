@@ -749,6 +749,8 @@ def main():
         sys.path.insert(0, str(CHECKOUT))
         from weaver_run.reference_site.rlinf_spatial10_queue import TIMEOUT_BY_MODE, submit
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
+        parser.add_argument('--source', dest='official_source', help='Upstream Spatial checkpoint source, or public-sft for fresh GRPO')
+        parser.add_argument('--step', dest='official_step', type=int, help='Absolute GRPO checkpoint or target outer step')
         parser.add_argument('--source-commit', help='Full experiment commit on the published maintenance branch')
         parser.add_argument('--task-ids', help='Three comma-separated LIBERO-Spatial IDs for training and frozen evaluation')
         from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
@@ -811,6 +813,7 @@ def main():
                 rlinf_commit=RLINF_COMMIT,
                 check_only=opts.check_only,
                 speed_sweep_dir=opts.speed_sweep_dir,
+                official_source=opts.official_source, official_step=opts.official_step,
                 lr=opts.lr,
                 value_lr=opts.value_lr,
                 critic_warmup_steps=opts.critic_warmup_steps,
