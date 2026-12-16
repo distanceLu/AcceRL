@@ -42,7 +42,9 @@ class OfficialEvaluation(unittest.TestCase):
             self.assertEqual(p.read_bytes(), before)
 
     def test_sampling_temperature_and_checkpoints(self):
-        for mode, temp, flag in [('official-spatial-grpo','1.6','true'),('official-spatial-sft','0.0','false')]:
+        self.assertEqual(e.MODELS[e.SFT_SAMPLE],e.MODELS['official-spatial-sft'])
+        for mode, temp, flag in [('official-spatial-grpo','1.6','true'),('official-spatial-sft','0.0','false'),
+                                 (e.SFT_SAMPLE,'1.6','true')]:
             opts = dict(x.split('=', 1) for x in e.overrides(mode, Path('scratch')))
             self.assertEqual(opts['rollout.sampling_params.temperature_eval'], temp)
             self.assertEqual(opts['rollout.sampling_params.do_sample'], flag)

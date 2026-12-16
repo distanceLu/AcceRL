@@ -29,7 +29,7 @@ class OfficialQueueTest(unittest.TestCase):
         return "CPU diagnostics\n" + json.dumps({**answer, **changes})
 
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
-        for mode in (GRPO, SFT, "official-spatial-train1"):
+        for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:
                 result = self.admit(mode, mode)
                 job = self.cli.created[-1]
@@ -50,8 +50,8 @@ class OfficialQueueTest(unittest.TestCase):
                 self.assertEqual(json.loads((root / "experiment.json").read_bytes())["admission"]["mode"], mode)
                 self.assertEqual(self.admit(mode, mode), result)
                 self.assertEqual(cpu.call_count, 1)
-        self.assertEqual(len(self.cli.created), 3)
-        self.assertEqual(self.cli.pushed, [True, False] * 3)
+        self.assertEqual(len(self.cli.created), 4)
+        self.assertEqual(self.cli.pushed, [True, False] * 4)
         with self.assertRaises(ValueError):
             self.admit(SFT, GRPO)
 

@@ -29,6 +29,10 @@ MODELS = {
                              '39e5240e879c80b6cda6b3a83763dad717f5c05d',
                              'f81e4e990275706d9d1a0febf63358d10ae0229d730797bd69d1d233f2601c4e'),
 }
+# Additional matched-temperature control for learning curves. The publication
+# baseline above remains greedy. Both use exactly the same checked SFT release.
+SFT_SAMPLE = 'official-spatial-sft-sample'
+MODELS[SFT_SAMPLE] = MODELS['official-spatial-sft']
 CASE = re.compile(r'\[libero eval\] task_id=(\d+), trial_id=(\d+), success=(True|False)')
 TASKS = {(t, i) for t in range(10) for i in range(50)}
 
@@ -43,7 +47,7 @@ def model_dir(mode):
 
 
 def overrides(mode, work, *, checkpoint=None):
-    sampled = mode == 'official-spatial-grpo'
+    sampled = mode in ('official-spatial-grpo', SFT_SAMPLE)
     base = mode if checkpoint is None else 'official-spatial-sft'
     name = mode.replace('-', '_') if checkpoint is None else 'official_spatial_checkpoint'
     return [
@@ -163,8 +167,8 @@ def check_recipe(cfg, mode, *, checkpoint=None):
             and e.max_steps_per_rollout_epoch == e.max_episode_steps == 512
             and e.total_num_envs == 100 and e.rollout_epoch == 5 and not e.get('task_id_filter')
             and not e.video_cfg.save_video, 'wrong evaluation protocol')
-    grpo = mode == 'official-spatial-grpo'
-    require(sp.temperature_eval == (1.6 if grpo else 0.0) and sp.do_sample == grpo and sp.top_p == 1.0
+    sampled = mode in ('official-spatial-grpo', SFT_SAMPLE)
+    require(sp.temperature_eval == (1.6 if sampled else 0.0) and sp.do_sample == sampled and sp.top_p == 1.0
             and sp.top_k == -1, 'sampling mode')
 
 

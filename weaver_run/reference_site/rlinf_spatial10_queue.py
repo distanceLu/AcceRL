@@ -7,7 +7,7 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 
 
 PROFILE = "rlinf_spatial10"
-OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft")
+OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft", "official-spatial-sft-sample")
 OFFICIAL_TRAIN_MODE = "official-spatial-train1"
 OFFICIAL_JOBS = {"official-spatial-resume": "rlinf_official_resume.py",
                  "official-spatial-checkpoint": "rlinf_official_checkpoint_eval.py"}
