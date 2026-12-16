@@ -7,6 +7,7 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 
 
 PROFILE = "rlinf_spatial10"
+OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft")
 TIMEOUT_BY_MODE = {
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
@@ -17,6 +18,7 @@ TIMEOUT_BY_MODE = {
     "suite-p0-mj337": 3 * 60 * 60,
     "rlinf-suite-p0-mj337": 3 * 60 * 60,
     "grpo-cross-eval": 4 * 60 * 60,
+    **{mode: 3 * 60 * 60 for mode in OFFICIAL_EVAL_MODES},
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
 }
@@ -76,11 +78,11 @@ def submit(
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
-    if mode == "grpo-cross-eval":
-        cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir, temperature_train is not None,
+    if mode == "grpo-cross-eval" or mode in OFFICIAL_EVAL_MODES:
+        cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir is not None, temperature_train is not None,
                              update_epoch is not None, staleness_threshold is not None, save_interval is not None,
                              target_env_steps != 1_000_000, eval_batch_size != 1, critic_warmup_steps != 10)),
-                    "The paired GRPO evaluation uses two fixed protocols and checkpoints")
+                    "This evaluation uses fixed protocols and checkpoints")
     if grpo_wallclock_g16:
         cli.require(mode == GRPO_MODE and evaluate_from is None and not final_eval_only and not grpo_p0,
                     "The GRPO wall-clock arm requires fresh training and all four timed evaluations")
@@ -318,10 +320,15 @@ def submit(
     elif mode == "grpo-cross-eval":
         runner = runtime / "weaver_run/reference_site/rlinf_grpo_cross_eval.py"
         argv = [cli.PYTHON, "-I", "-B", str(runner), "--output", str(root)]
+    elif mode in OFFICIAL_EVAL_MODES:
+        runner = runtime / "weaver_run/reference_site/rlinf_official_eval.py"
+        argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root)]
     output = cli.cpu([*argv, "--check-only"], cwd=runtime,
-                     timeout=1200 if mode == "fair-short-batch" else 300).strip().splitlines()
+                     timeout=1200 if mode in ("fair-short-batch", *OFFICIAL_EVAL_MODES) else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
+    if mode in OFFICIAL_EVAL_MODES:
+        cli.require(admission.get("mode") == mode, "CPU admission selected a different official checkpoint")
     if task_ids is not None:
         cli.require(admission.get("task_ids") == list(task_ids) and admission.get("system_arm") == system_arm,
                     "CPU training admission does not match requested task filter or system arm")

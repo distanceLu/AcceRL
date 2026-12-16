@@ -66,10 +66,15 @@ class WallclockGrpoTests(unittest.TestCase):
                     os.environ, ACCERL_GRPO_DISPATCHER_STARTED_NS=str(start_ns)):
                 matched.install_runner(SimpleNamespace(EmbodiedRunner=Runner), run.GRPO_MODE, 100, output)
                 r = Runner()
+                # Nonfinal checkpoint handling resolves the real logger path.
+                r.cfg = SimpleNamespace(runner=SimpleNamespace(logger=SimpleNamespace(
+                    log_path=str(output), experiment_name="clock_test")))
                 r.run()
             self.assertTrue(r.finished)
             rows = matched.read_boundaries(output, schedule, run.GRPO_MODE)
             self.assertEqual(r.saves, [2, 3, 4])
+            self.assertEqual([x.get("pruned_nonfinal_dcp") for x in rows], [False, False, None])
+            self.assertTrue(rows[-1]["retained_final_optimizer_state"])
             self.assertEqual([row["crossed_wall_minutes"] for row in rows], [[30], [60, 90], [120]])
             self.assertTrue(all(row["checkpoint_completed_ns"] >= row["update_completed_ns"] for row in rows))
 

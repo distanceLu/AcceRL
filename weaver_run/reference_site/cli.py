@@ -747,15 +747,14 @@ def main():
         return
     if sys.argv[1:2] == ['rlinf-spatial10']:
         sys.path.insert(0, str(CHECKOUT))
-        from weaver_run.reference_site.rlinf_spatial_modes import TRAINING_MODES
-        from weaver_run.reference_site.spatial_fair import FAIR_MODES
+        from weaver_run.reference_site.rlinf_spatial10_queue import TIMEOUT_BY_MODE, submit
         parser = argparse.ArgumentParser(prog='./run.sh rlinf-spatial10')
         parser.add_argument('--source-commit', help='Full experiment commit on the published maintenance branch')
         parser.add_argument('--task-ids', help='Three comma-separated LIBERO-Spatial IDs for training and frozen evaluation')
         from weaver_run.reference_site.rlinf_system_arms import SYSTEM_ARMS
         parser.add_argument('--system-arm', choices=SYSTEM_ARMS)
         parser.add_argument('--id', dest='label', required=True)
-        parser.add_argument('--mode', choices=('probe-ab-p0', 'task5-p0-mj337', 'suite-p0-mj337', 'rlinf-suite-p0-mj337', 'grpo-cross-eval', 'speed-sweep', 'train-1m', *TRAINING_MODES, *FAIR_MODES), required=True)
+        parser.add_argument('--mode', choices=tuple(TIMEOUT_BY_MODE), required=True)
         parser.add_argument('--check-only', action='store_true')
         parser.add_argument('--speed-sweep-dir', type=Path)
         parser.add_argument('--lr', type=float)
@@ -802,7 +801,6 @@ def main():
         opts = parser.parse_args(sys.argv[2:])
         require((os.getuid(), socket.gethostname()) == (1004, 'h20-xyff52ab-0001') and
                 (HOME / '.owner').read_text() == 'WEAVER server catalog v1\n', 'Unexpected RLinf training server')
-        from weaver_run.reference_site.rlinf_spatial10_queue import submit
         from weaver_run.reference_site.rlinf_spatial10_run import RLINF_COMMIT
         with (EXPERIMENTS / '.launch.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
