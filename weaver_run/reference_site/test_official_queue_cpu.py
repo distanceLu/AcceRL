@@ -29,18 +29,20 @@ class OfficialQueueTest(unittest.TestCase):
         return "CPU diagnostics\n" + json.dumps({**answer, **changes})
 
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
-        for mode in (GRPO, SFT):
+        for mode in (GRPO, SFT, "official-spatial-train1"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:
                 result = self.admit(mode, mode)
                 job = self.cli.created[-1]
                 runtime = self.cli.HOME / "library" / "rlinf-spatial10-code" / ("a" * 40)
-                evaluator = runtime / "weaver_run/reference_site/rlinf_official_eval.py"
+                is_train = mode == "official-spatial-train1"
+                script = "rlinf_official_train.py" if is_train else "rlinf_official_eval.py"
+                evaluator = runtime / "weaver_run/reference_site" / script
                 root = self.cli.EXPERIMENTS / mode
                 expected = [self.cli.PYTHON, "-I", "-B", str(evaluator), "--mode", mode, "--output", str(root)]
                 cpu.assert_called_once_with([*expected, "--check-only"], cwd=runtime, timeout=1200)
                 self.assertEqual(job["argv"], expected)
                 self.assertEqual(job["cwd"], str(runtime))
-                self.assertEqual(job["timeout_seconds"], 10800)
+                self.assertEqual(job["timeout_seconds"], 14400 if is_train else 10800)
                 self.assertEqual(result["mode"], mode)
                 self.assertEqual(result["git_commit"], "a" * 40)
                 self.assertEqual(result["rlinf_git_commit"], RLINF_COMMIT)
@@ -48,8 +50,8 @@ class OfficialQueueTest(unittest.TestCase):
                 self.assertEqual(json.loads((root / "experiment.json").read_bytes())["admission"]["mode"], mode)
                 self.assertEqual(self.admit(mode, mode), result)
                 self.assertEqual(cpu.call_count, 1)
-        self.assertEqual(len(self.cli.created), 2)
-        self.assertEqual(self.cli.pushed, [True, False] * 2)
+        self.assertEqual(len(self.cli.created), 3)
+        self.assertEqual(self.cli.pushed, [True, False] * 3)
         with self.assertRaises(ValueError):
             self.admit(SFT, GRPO)
 
