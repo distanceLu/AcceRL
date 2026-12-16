@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from weaver_run.reference_site import rlinf_official_eval as ev
@@ -84,6 +85,43 @@ class CheckpointEvaluation(unittest.TestCase):
             c.summarize(rounds[:1])
         with self.assertRaises(ValueError):
             c.summarize([rounds[0], rounds[0]])
+
+    def test_queue_wrapper_writes_separate_cases_and_checks_admission(self):
+        weights = self.root/'actor.pt'
+        weights.write_bytes(b'test')
+        check = dict(source_commit='a'*40, source_job_id='source', source_mode='official-spatial-train1',
+                     source_evidence_retry=False, weights=str(weights), weights_sha256='f'*64,
+                     release={}, checkpoint={}, loader_sha256=c.HF_SHA)
+        spec = dict(git_commit='e'*40, job={'timeout_seconds':10800}, admission=check)
+        host = SimpleNamespace(write_result=lambda p, r: p.write_text(json.dumps(r)))
+        seen = []
+
+        def invoke(folder, mode, *, gpu, checkpoint):
+            self.assertEqual(checkpoint, weights)
+            self.assertTrue(gpu)
+            seen.append(mode)
+            (folder/'driver.log').write_text(self.log)
+            return dict(self.result, sources=['driver'])
+
+        with patch.object(c.t,'verify_lease',return_value=(spec,'run')), \
+                patch.object(c,'admission',return_value=check), \
+                patch.object(c.ev,'run_in_namespace',side_effect=invoke), \
+                patch.object(c,'cpu_read',return_value=self.events):
+            result = c.run(self.root,'source',1,host)
+            self.assertTrue(result['complete'])
+            self.assertEqual(seen, list(c.DECODERS.values()))
+            for decoder in c.DECODERS:
+                self.assertTrue((self.root/decoder/'cases.json').is_file())
+                self.assertEqual(result['by_mode'][decoder]['tri_successes'],84)
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                c.run(self.root,'source',1,host)
+            other = self.root/'new'
+            other.mkdir()
+            spec['admission'] = dict(check, weights_sha256='b'*64)
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                c.run(other,'source',1,host)
+            self.assertEqual(json.loads((other/'official_results.json').read_bytes())['state'],'failed')
+            self.assertEqual(len(seen),2)
 
 
 if __name__ == '__main__':
