@@ -92,6 +92,7 @@ def run_system_training(root, arm, cmd, env):
         if list(cmd[:len(private)]) != private:
             raise ValueError("Unexpected training sandbox prefix")
         cmd = [*shared, *cmd[len(private):]]
+        env["ACCERL_MPS_LAUNCH_ROOT"] = str(root)
         if arm in ASYM_MPS_ARMS:
             env.update(
                 CUDA_MPS_PIPE_DIRECTORY=shared_env["CUDA_MPS_PIPE_DIRECTORY"],
@@ -110,13 +111,15 @@ def run_system_training(root, arm, cmd, env):
     with subprocess.Popen(cmd, env=env) as proc:
         try:
             while uses_mps and proc.poll() is None:
-                owned, devices = short.candidate_clients(root, server, auth=auth, retries=retries)
+                proof = {}
+                owned, devices = short.candidate_clients(root, server, auth=auth, retries=retries, proof=proof)
                 pids = lambda role: {json.loads(p.read_bytes())["pid"] for p in directory.glob(f"system-{role}-*.json")}
                 actors, rollouts = pids("actor"), pids("rollout")
                 coverage = short.role_coverage(devices, actors, rollouts)
                 if coverage["complete"]:
                     launch_cap = ROLLOUT_CLIENT_CAP if arm in ASYM_MPS_ARMS else CLIENT_CAP
-                    short.record_workers(root, "mps_active_workers.json", coverage, owned, ipc, server, launch_cap)
+                    short.record_workers(root, "mps_active_workers.json", coverage, owned, ipc, server,
+                                         launch_cap, proof=proof)
                     verified = True
                     break
                 if len(actors) == len(rollouts) == 4:
@@ -141,6 +144,8 @@ def run_system_training(root, arm, cmd, env):
         raise RuntimeError("Missing or changed host MPS identity")
     rows = verify_role_receipts(directory, arm, short.sp.GPU_UUIDS)
     receipt = dict(arm=arm, shape=system_shape(arm), gpu_roles=rows, mps_verified=verified)
+    if uses_mps:
+        receipt["mps_control_retries"] = retries
     if arm in ROLLOUT_GATE_ARMS:
         decisions = [json.loads(line) for p in directory.glob("gate-rollout-*.jsonl") for line in p.read_text().splitlines()]
         if {r["rank"] for r in decisions} != set(range(4)):

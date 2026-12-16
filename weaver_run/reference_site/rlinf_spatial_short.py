@@ -171,35 +171,102 @@ def clients_by_device(snapshot, server, owned, gpu_uuids, roles=None):
     return records
 
 
-def candidate_clients(root, server, *, probe=False, auth=None, retries=None, roles=None):
-    """Match active host MPS clients to this candidate and their CUDA device."""
+_SNAPSHOT_DELAYS = (0, .1, .25, .5, 1, 2, 3)
+
+
+def _registered(server, auth, retries):
+    if auth["server"]["pid"] != server or mps_agent.mps_authorization(MPS_AUTH) != auth:
+        raise ValueError("Authorized MPS identity changed while observing clients")
+    ids = set(map(int, control(f"get_client_list {server}", auth, retries).split()))
+    if any(pid <= 0 for pid in ids):
+        raise ValueError("Invalid MPS client PID")
+    return ids
+
+
+def _birth(pid):
+    identity = mps_agent.identity(pid)
+    if not identity or identity["state"] in ("Z", "X"):
+        raise ProcessLookupError(f"MPS client {pid} is exiting or unavailable")
+    if identity["uid"] != os.getuid():
+        raise ValueError(f"Unexpected UID for MPS client {pid}")
+    return identity["birth_ticks"]
+
+
+def _client_snapshot(root, server, probe, auth, retries):
+    """Discard the entire snapshot on /proc races. Never retain unrelated environment data."""
     marker = (f"ACCERL_SHORT_PROBE={root}" if probe else
               f"ACCERL_ROLLOUT_COUNTER_DIR={root / 'rollout_counters'}").encode()
-    if auth is None:
-        auth = mps_agent.mps_authorization(MPS_AUTH)
-    if auth["server"]["pid"] != server:
-        raise ValueError("Unexpected MPS server identity")
-    if retries is None:
-        retries = []
-    live = control(f"get_client_list {server}", auth, retries)
-    owned = {}
-    for pid in map(int, live.split()):
+    launcher = f"ACCERL_MPS_LAUNCH_ROOT={root}".encode()
+    live = _registered(server, auth, retries)
+    owned, births, proof = {}, {}, {}
+    roles = {"actor": set(), "rollout": set()}
+    for pid in sorted(live):
+        births[pid] = _birth(pid)
         proc = Path("/proc") / str(pid)
-        try:
-            if marker not in (proc / "environ").read_bytes().split(b"\0"):
+        entries = (proc / "environ").read_bytes().split(b"\0")
+        if entries == [b""]:
+            raise ProcessLookupError(f"MPS client {pid} returned an empty environment")
+        if marker not in entries:
+            # The inside launcher verifies GPU order before starting the role workers.
+            if not probe and launcher in entries:
                 continue
-            nspid = next(line.split()[-1] for line in (proc / "status").read_text().splitlines()
-                         if line.startswith("NSpid:"))
-            owned[pid] = int(nspid)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
+            raise ValueError(f"Unidentified MPS client {pid} on leased GPUs")
+        nspid = next((line.split()[-1] for line in (proc / "status").read_text().splitlines()
+                      if line.startswith("NSpid:")), None)
+        if not nspid or not nspid.isdigit() or int(nspid) <= 0:
+            raise ValueError(f"Missing PID namespace identity for MPS client {pid}")
+        owned[pid] = int(nspid)
+        proof[pid] = (os.readlink(proc / "ns/pid"), tuple(
+            e for e in entries if e.startswith((b"CUDA_MPS_PIPE_DIRECTORY=", b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="))))
     records = set()
     if owned and not probe:
         # NVML attributes peer memory mappings to multiple cards. The MPS server
         # reports the registered context's device in its own ps DEVICE column.
         snapshot = control(f"ps -p {server}", auth, retries)
         records = clients_by_device(snapshot, server, owned, sp.GPU_UUIDS, roles)
-    return owned, records
+    if live and (_registered(server, auth, retries) != live or
+                 any(_birth(pid) != birth for pid, birth in births.items())):
+        raise ProcessLookupError("MPS client set or process identity changed during observation")
+    return owned, records, roles, proof
+
+
+def candidate_clients(root, server, *, probe=False, auth=None, retries=None, roles=None, proof=None):
+    """Only publish role and worker data from a single stable registration snapshot."""
+    if auth is None:
+        auth = mps_agent.mps_authorization(MPS_AUTH)
+    if retries is None:
+        retries = []
+    for attempt, delay in enumerate(_SNAPSHOT_DELAYS, 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            owned, records, found, metadata = _client_snapshot(root, server, probe, auth, retries)
+        except (PermissionError, FileNotFoundError, ProcessLookupError) as exc:
+            retries.append(dict(command="client_snapshot", attempt=attempt, time_ns=time.time_ns(),
+                                error=type(exc).__name__))
+            if attempt == len(_SNAPSHOT_DELAYS):
+                raise RuntimeError(f"Cannot verify MPS clients after {attempt} snapshots: {exc}") from exc
+            continue
+        if roles is not None:
+            for name, pids in found.items():
+                roles[name].update(pids)
+        if proof is not None:
+            proof.clear()
+            proof.update(metadata)
+        return owned, records
+
+
+def _await_probe_exit(owned, auth, retries):
+    """The sandbox has exited, but the server can still report its old client PID."""
+    for delay in _SNAPSHOT_DELAYS:
+        if delay:
+            time.sleep(delay)
+        live = _registered(auth["server"]["pid"], auth, retries)
+        if live - owned.keys():
+            raise ValueError("Unexpected MPS client during probe release")
+        if not live:
+            return
+    raise RuntimeError("MPS probe still registered after sandbox exit")
 
 
 def sandbox(root, *, gpu, ipc="private"):
@@ -232,17 +299,21 @@ def probe_ipc(root, auth, retries):
     for ipc in ("pipe-only", "shared-shm"):
         ns, env = sandbox(root, gpu=True, ipc=ipc)
         env["ACCERL_SHORT_PROBE"] = str(root)
+        owned = {}
         with subprocess.Popen([*ns, str(sp.VENV / "bin/python"), "-Bu", "-c", code], env=env) as child:
             deadline = time.monotonic() + 18
             try:
                 while child.poll() is None and time.monotonic() < deadline:
                     owned, _ = candidate_clients(root, auth["server"]["pid"], probe=True, auth=auth, retries=retries)
                     if owned:
-                        return ipc
+                        break
                     time.sleep(1)
             finally:
                 if child.poll() is None:
                     child.terminate()
+        if owned:
+            _await_probe_exit(owned, auth, retries)
+            return ipc
     raise RuntimeError("GPU 4 context did not attach to the authorized MPS server in either mount configuration")
 
 
@@ -273,15 +344,15 @@ def worker_mps_settings(entries, expected_cap=100):
     return dict(client_cap_pct=expected_cap, authorized_pipe_matches=True)
 
 
-def record_workers(root, filename, coverage, owned, ipc, server, expected_cap=100):
+def record_workers(root, filename, coverage, owned, ipc, server, expected_cap=100, *, proof):
     """Persist the first complete simultaneous registration, retaining only the two MPS settings."""
     rows = []
     for gpu, roles in coverage["by_gpu_host_pids"].items():
         for role, (pid,) in roles.items():
-            proc = Path("/proc") / str(pid)
-            settings = worker_mps_settings((proc / "environ").read_bytes().split(b"\0"), expected_cap)
+            namespace, entries = proof[pid]
+            settings = worker_mps_settings(entries, expected_cap)
             rows.append(dict(gpu_index=int(gpu), role=role, host_pid=pid, namespace_pid=owned[pid],
-                             pid_namespace=os.readlink(proc / "ns/pid"), **settings))
+                             pid_namespace=namespace, **settings))
     receipt = dict(time_ns=time.time_ns(), server=server, ipc=ipc, authorized_pipe=mps_agent.PIPE,
                    host_pid_namespace=os.readlink("/proc/self/ns/pid"), workers=rows, **coverage)
     sp.base_run.write_result(root / filename, receipt)
@@ -306,6 +377,8 @@ def train(root, spec):
             raise ValueError("Authorized MPS server cap changed")
         ipc = probe_ipc(root, auth, retries) if spec["mps"] == "on" else "private"
         ns, env = sandbox(root, gpu=True, ipc=ipc)
+        if spec["mps"] == "on":
+            env["ACCERL_MPS_LAUNCH_ROOT"] = str(root)
         command = [*ns, str(sp.VENV / "bin/python"), "-Bu", str(Path(sp.__file__).resolve()),
                    "--output", str(root), "--inside", "train-rlinf", "--mode", spec["mode"]]
         for override in spec["overrides"]:
@@ -324,7 +397,8 @@ def train(root, spec):
                         child.wait()
                         break
                     roles = {"actor": set(), "rollout": set()}
-                    owned, devices = candidate_clients(root, server, auth=auth, retries=retries, roles=roles)
+                    proof = {}
+                    owned, devices = candidate_clients(root, server, auth=auth, retries=retries, roles=roles, proof=proof)
                     seen.update(owned)
                     records.update(devices)
                     if seen and spec["mps"] == "off":
@@ -332,11 +406,13 @@ def train(root, spec):
                     if spec["mps"] == "on":
                         named = role_coverage(devices, roles["actor"], roles["rollout"])
                         if named["complete"] and registration is None:
-                            registration = record_workers(root, "mps_registered_workers.json", named, owned, ipc, server)
+                            registration = record_workers(root, "mps_registered_workers.json", named, owned, ipc,
+                                                          server, proof=proof)
                         actors, rollouts = worker_pids(directory)
                         current = role_coverage(devices, actors, rollouts)
                         if current["complete"] and simultaneous is None:
-                            simultaneous = record_workers(root, "mps_active_workers.json", current, owned, ipc, server)
+                            simultaneous = record_workers(root, "mps_active_workers.json", current, owned, ipc,
+                                                          server, proof=proof)
                         result["mps_observation"] = dict(ipc=ipc, server=server,
                                                          registration=registration, simultaneous=simultaneous,
                                                          observed_client_pids=sorted(seen), **current)

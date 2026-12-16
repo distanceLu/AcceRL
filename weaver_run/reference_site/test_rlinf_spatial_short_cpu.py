@@ -139,11 +139,12 @@ class SpatialShortTests(unittest.TestCase):
         coverage = short.role_coverage(records, actors, rollout)
         env = ("UNRELATED=private\0CUDA_MPS_PIPE_DIRECTORY=" + short.mps_agent.PIPE +
                "\0CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100\0").encode()
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "read_bytes", return_value=env), \
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "read_bytes", side_effect=AssertionError), \
                 patch.object(short.os, "readlink", return_value="pid:[99]"):
             path = Path(tmp)
             short.record_workers(path, "mps_active_workers.json", coverage,
-                                 {host: local for host, local, uuid in records}, "pipe-only", 123)
+                                 {host: local for host, local, uuid in records}, "pipe-only", 123,
+                                 proof={host: ("pid:[99]", env.split(b"\0")) for host, _, _ in records})
             text = (path / "mps_active_workers.json").read_text()
             self.assertEqual(len(json.loads(text)["workers"]), 8)
             self.assertNotIn("private", text)
@@ -157,6 +158,105 @@ class SpatialShortTests(unittest.TestCase):
             self.assertEqual(short.candidate_clients(Path("/unused"), 9, probe=True, auth=auth, retries=retries),
                              ({}, set()))
             self.assertEqual(len(retries), 1)
+
+    def test_probe_release_waits_for_unregister_and_rejects_foreign_pid(self):
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short.time, "sleep"), patch.object(short, "control", side_effect=["7", "7", ""]) as q:
+            short._await_probe_exit({7: 1}, auth, [])
+            self.assertEqual(q.call_count, 3)
+        with patch.object(short, "_registered", return_value={7}), patch.object(short.time, "sleep"), \
+             self.assertRaisesRegex(RuntimeError, "still registered"):
+            short._await_probe_exit({7: 1}, auth, [])
+        with patch.object(short, "_registered", return_value={11}), self.assertRaisesRegex(ValueError, "Unexpected"):
+            short._await_probe_exit({7: 1}, auth, [])
+
+    def test_permission_retry_refreshes_the_entire_snapshot(self):
+        auth = {"server": {"pid": 9}}
+        marker = f"ACCERL_ROLLOUT_COUNTER_DIR={Path('/data/job') / 'rollout_counters'}\0".encode()
+        row = f"17 10 9 {short.sp.GPU_UUIDS[0]} 22 ray::EmbodiedFSDPActor.f"
+        roles = {"actor": set(), "rollout": set()}
+        retries, proof = [], {}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short, "control", side_effect=["11 15", "17", row, "17"]) as q, \
+             patch.object(short, "_birth", return_value=44), \
+             patch.object(Path, "read_bytes", side_effect=[marker, PermissionError("denied"),
+                                                           marker+b"UNRELATED=private\0CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=90"]), \
+             patch.object(Path, "read_text", side_effect=["NSpid:\t11\t3", "NSpid:\t17\t8"]), \
+             patch.object(short.os, "readlink", return_value="pid:[1]"), patch.object(short.time, "sleep"):
+            owned, devices = short.candidate_clients(Path("/data/job"), 9, auth=auth, retries=retries,
+                                                      roles=roles, proof=proof)
+        self.assertEqual(owned, {17: 8})
+        self.assertEqual(devices, {(17, 8, short.sp.GPU_UUIDS[0])})
+        self.assertEqual(roles, {"actor": {8}, "rollout": set()})
+        self.assertEqual(proof, {17: ("pid:[1]", (b"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=90",))})
+        self.assertEqual(retries[0]["error"], "PermissionError")
+        self.assertEqual(q.call_count, 4)
+
+    def test_persistent_permission_denial_cannot_validate_an_empty_server(self):
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short, "control", return_value="11") as q, \
+             patch.object(short, "_birth", return_value=44), \
+             patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+             patch.object(short.time, "sleep"), self.assertRaisesRegex(RuntimeError, "Cannot verify MPS") as exc:
+            short.candidate_clients(Path("/data/job"), 9, auth=auth)
+        self.assertIsInstance(exc.exception.__cause__, PermissionError)
+        self.assertEqual(q.call_count, len(short._SNAPSHOT_DELAYS))
+
+    def test_permission_error_cannot_mask_daemon_replacement(self):
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", side_effect=[auth, {}]), \
+             patch.object(short, "control", return_value="11"), patch.object(short, "_birth", return_value=44), \
+             patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+             patch.object(short.time, "sleep"), self.assertRaisesRegex(ValueError, "identity changed"):
+            short.candidate_clients(Path("/data/job"), 9, auth=auth)
+
+    def test_foreign_client_never_becomes_a_worker(self):
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short, "control", return_value="11"), patch.object(short, "_birth", return_value=44), \
+             patch.object(Path, "read_bytes", return_value=b"ACCERL_MPS_LAUNCH_ROOT=/other\0"), \
+             self.assertRaisesRegex(ValueError, "Unidentified"):
+            short.candidate_clients(Path("/data/job"), 9, auth=auth)
+
+    def test_reused_pid_discards_role_evidence(self):
+        root = Path("/probe")
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short, "control", side_effect=["11", "11", ""]), \
+             patch.object(short, "_birth", side_effect=[1,2]), \
+             patch.object(Path, "read_bytes", return_value=f"ACCERL_SHORT_PROBE={root}".encode()), \
+             patch.object(Path, "read_text", return_value="NSpid:\t11\t3"), \
+             patch.object(short.os, "readlink", return_value="pid:[1]"), patch.object(short.time, "sleep"):
+            self.assertEqual(short.candidate_clients(root, 9, probe=True, auth=auth), ({}, set()))
+
+    def test_exit_with_empty_environment_requires_confirmed_removal(self):
+        auth = {"server": {"pid": 9}}
+        with patch.object(short.mps_agent, "mps_authorization", return_value=auth), \
+             patch.object(short, "control", side_effect=["11", ""]) as query, \
+             patch.object(short, "_birth", return_value=44), patch.object(short.time, "sleep"), \
+             patch.object(Path, "read_bytes", return_value=b""):
+            self.assertEqual(short.candidate_clients(Path("/job"), 9, auth=auth), ({}, set()))
+            self.assertEqual(query.call_count, 2)
+
+    def test_probe_releases_sandbox_before_registration_wait(self):
+        from unittest.mock import MagicMock
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.poll.return_value = None
+        auth = {"server": {"pid": 9}}
+        def confirm_reaped(owned, observed, retries):
+            self.assertEqual(owned, {77: 1})
+            self.assertEqual(observed, auth)
+            proc.terminate.assert_called_once()
+            proc.__exit__.assert_called_once()
+        with patch.object(short.subprocess, "Popen", return_value=proc), \
+             patch.object(short, "candidate_clients", return_value=({77: 1}, set())), \
+             patch.object(short, "sandbox", return_value=(["sandbox"], {})), \
+             patch.object(short, "_await_probe_exit", side_effect=confirm_reaped) as verify:
+            self.assertEqual(short.probe_ipc(Path("/job"), auth, []), "pipe-only")
+            verify.assert_called_once()
 
     def test_worker_receipts_require_image_transform_and_four_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
