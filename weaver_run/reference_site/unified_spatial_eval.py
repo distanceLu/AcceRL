@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "weaver_run" / "engine"))
 
 from weaver_run.reference_site import rlinf_spatial10_run as site
+from weaver_run.reference_site.rlinf_spatial_eval import LOCAL_TOKEN_HASH
 from weaver_run.reference_site.rlinf_weight_bridge import verify_rlinf_p0_base_parity
 from weaver_run.reference_site.weaver_spatial_p0_eval import spatial_freeze_vit
 
@@ -145,7 +146,7 @@ def _case_signature(rows: list[dict]) -> dict:
     return sig
 
 
-def _repeatability_vs_original(current_rows: list[dict], original_full_path: str | None) -> dict | None:
+def _repeatability_vs_original(current_rows: list[dict], original_full_path: str | None, *, kind: str) -> dict | None:
     if not original_full_path or not Path(original_full_path).is_file():
         return None
     orig_rows = json.loads(Path(original_full_path).read_bytes()).get("rows", [])
@@ -153,12 +154,18 @@ def _repeatability_vs_original(current_rows: list[dict], original_full_path: str
     curr_g = {r["pair_id"]: r for r in current_rows if r.get("mode") == "greedy"}
     if not orig_g or set(orig_g) != set(curr_g):
         return None
-    exact_tokens = sum(
-        1 for pid in orig_g
-        if orig_g[pid].get("action_tokens_sha256") and orig_g[pid].get("action_tokens_sha256") == curr_g[pid].get("action_tokens_sha256")
-    )
+    # Native RLinf hashes cover full vocabulary IDs, whereas unified evaluation
+    # hashes relative IDs. A legacy digest cannot be converted after the fact.
+    field = LOCAL_TOKEN_HASH
+    rows = [*orig_g.values(), *curr_g.values()]
+    if not all(r.get(field) for r in rows) and kind == "accerl":
+        field = "action_tokens_sha256"  # Same ActorCritic encoding on both paths.
+    comparable = all(r.get(field) for r in rows)
+    exact_tokens = sum(orig_g[pid][field] == curr_g[pid][field] for pid in orig_g) if comparable else None
     return {
         "greedy_cases": len(curr_g),
+        "greedy_token_hashes_comparable": comparable,
+        "greedy_token_hash_field": field if comparable else None,
         "exact_greedy_token_matches": exact_tokens,
         "original_greedy_wins": sum(int(bool(r["success"])) for r in orig_g.values()),
         "unified_greedy_wins": sum(int(bool(r["success"])) for r in curr_g.values()),
@@ -318,7 +325,8 @@ def run_unified_eval(root: Path, arms: list[dict], *, deadline_unix: float | Non
             "by_mode": summary["by_mode"],
             "per_task": summary["per_task"],
             "load_audits": summary.get("load_audits"),
-            "repeatability_vs_original": _repeatability_vs_original(full["rows"], arm.get("original_eval_full")),
+            "repeatability_vs_original": _repeatability_vs_original(
+                full["rows"], arm.get("original_eval_full"), kind=arm["kind"]),
         }
         if arm["kind"] == "p0":
             p0_scores = summary["by_mode"]

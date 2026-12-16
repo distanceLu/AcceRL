@@ -316,7 +316,7 @@ class UnifiedEvalSpecTests(unittest.TestCase):
                 {"pair_id": "p1", "mode": "greedy", "success": False, "action_tokens_sha256": "bbb"},
             ]
             orig.write_text(json.dumps({"rows": rows}))
-            rep = unified._repeatability_vs_original(rows, str(orig))
+            rep = unified._repeatability_vs_original(rows, str(orig), kind="accerl")
             self.assertEqual(rep["exact_greedy_token_matches"], 2)
             self.assertEqual(rep["original_greedy_wins"], 1)
             self.assertEqual(rep["unified_greedy_wins"], 1)

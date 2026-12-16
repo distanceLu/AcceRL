@@ -13,6 +13,46 @@ import traceback
 
 
 TASK0_POOL_SHA = "d6c90cf807e9ed78cab49de59fe56ade565b000e0c1dbd7d85e0b7d8a448204e"
+LOCAL_TOKEN_HASH = "action_tokens_local_i64le_sha256"
+
+
+class _EpisodeTokenHashes:
+    """Keep native bytes and, when possible, hash local OFT IDs as little-endian int64."""
+
+    def __init__(self):
+        self.raw = hashlib.sha256()
+        self.local = hashlib.sha256()
+        self.offset = None
+
+    def update(self, tokens):
+        import numpy as np
+
+        ids = np.ascontiguousarray(tokens)
+        self.raw.update(ids.tobytes())
+        if self.local is None:
+            return
+        # RLinf 28dea4b uses full vocabulary IDs. ActorCritic uses the 256-row
+        # action head. Both hash the whole predicted chunk, including its unused tail.
+        if ids.dtype.kind not in "iu" or ids.size != 8 * 7:
+            self.local = None
+            return
+        low, high = int(ids.min()), int(ids.max())
+        offset = 0 if low < 256 else 32000 - 256
+        if low < offset or high >= offset + 256 or self.offset not in (None, offset):
+            # An unknown format invalidates the whole canonical digest, not the raw one.
+            self.local = None
+            return
+        self.offset = offset
+        local_ids = ids.astype("<i8", copy=False)
+        if offset:
+            local_ids = (local_ids - offset).astype("<i8", copy=False)
+        self.local.update(local_ids.tobytes())
+
+    def fields(self):
+        result = {"action_tokens_sha256": self.raw.hexdigest()}
+        if self.local is not None and self.offset is not None:
+            result[LOCAL_TOKEN_HASH] = self.local.hexdigest()
+        return result
 
 
 def select_eval_device(visible, index):
@@ -394,7 +434,6 @@ class SubprocSpatialEnvPool:
 
 def run_cases_batched(pool, model, batch_cases, deadline, device="cuda", *,
                       action_batch_fn=request_actions_batch, reference=None):
-    import numpy as np
     import torch
 
     if not batch_cases:
@@ -414,7 +453,7 @@ def run_cases_batched(pool, model, batch_cases, deadline, device="cuda", *,
     renderer_info = next((r[3] for r in resets if r[3] is not None), None)
 
     chunks = [0] * len(batch_cases)
-    token_hashes = [hashlib.sha256() for _ in batch_cases]
+    token_hashes = [_EpisodeTokenHashes() for _ in batch_cases]
     completed = [None] * len(batch_cases)
     active = list(range(len(batch_cases)))
 
@@ -429,7 +468,7 @@ def run_cases_batched(pool, model, batch_cases, deadline, device="cuda", *,
         )
         for pos, slot in enumerate(active):
             chunks[slot] += 1
-            token_hashes[slot].update(np.ascontiguousarray(tokens_batch[pos]).tobytes())
+            token_hashes[slot].update(tokens_batch[pos])
         step_results = pool.step_batch(active, actions_batch, deadline)
         next_active = []
         for slot, (next_obs, done_payload) in zip(active, step_results):
@@ -440,7 +479,7 @@ def run_cases_batched(pool, model, batch_cases, deadline, device="cuda", *,
                     reset_env_steps=reset_infos[slot]["reset_env_steps"],
                     steps=done_payload["steps"],
                     action_chunks=chunks[slot],
-                    action_tokens_sha256=token_hashes[slot].hexdigest(),
+                    **token_hashes[slot].fields(),
                     episode_return=done_payload["episode_return"],
                     success=done_payload["success"],
                     termination=done_payload["termination"],
@@ -469,13 +508,13 @@ def run_case(env, model, case, deadline, device="cuda", *, action_fn=request_act
         torch.cuda.manual_seed_all(case["action_seed"])
     steps = chunks = 0
     total_return = 0.0
-    token_hash = hashlib.sha256()
+    token_hash = _EpisodeTokenHashes()
     while steps < 220:
         if time.monotonic() >= deadline:
             raise TimeoutError("Frozen evaluation timed out")
         actions, tokens = action_fn(model, observation, env.task_description, case)
         chunks += 1
-        token_hash.update(np.ascontiguousarray(tokens).tobytes())
+        token_hash.update(tokens)
         for action in actions:
             observation, reward, terminated, truncated, info = env.step(action)
             steps += 1
@@ -491,7 +530,7 @@ def run_case(env, model, case, deadline, device="cuda", *, action_fn=request_act
                     reset_env_steps=reset_info["reset_env_steps"],
                     steps=steps,
                     action_chunks=chunks,
-                    action_tokens_sha256=token_hash.hexdigest(),
+                    **token_hash.fields(),
                     episode_return=total_return,
                     success=bool(info["is_success"]),
                     termination="success" if info["is_success"] else "horizon" if truncated else "terminated",
