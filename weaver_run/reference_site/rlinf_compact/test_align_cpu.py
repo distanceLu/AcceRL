@@ -112,7 +112,7 @@ class ToyActor:
 def _run(actor, dtype):
     dense, packed, ids = _batches(dtype, actor._rank)
     params = list(actor.model.parameters())
-    state = [(p.clone(), {k: v.clone() for k, v in actor.optimizer.state[p].items()}) for p in params]
+    state = [(p.detach().clone(), {k: v.clone() for k, v in actor.optimizer.state[p].items()}) for p in params]
     rng = torch.get_rng_state()
     events = []
     with patch.object(align, "_CHUNK", 37):
