@@ -58,6 +58,39 @@ class CompactChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.t.recipe(cfg,self.work,'model',sharding='no_shard')
 
+    def test_series_checks_each_round_in_order(self):
+        mode = 'spatial10-compact-series'
+        p = r.plan(self.label,10,self.parent,mode=mode)
+        self.assertEqual(r.checks(p)['sharding'],'full_shard')
+        self.assertEqual(r.arguments(self.work,'model',p),
+                         r.arguments(self.work,'model',r.plan(self.label,10,self.parent)))
+        for n in [7,11]:
+            with self.assertRaises(ValueError):
+                r.plan(self.label,n,self.parent,mode=mode)
+        with self.assertRaises(ValueError):
+            r.plan(self.label,10,self.parent,mode=COMPACT)
+        folder=self.work/'compact'
+        folder.mkdir()
+        expected = [16*(9000+i) for i in range(4)]
+        for rank in range(4):
+            rows = [dict(event='batch',index=k,rank=rank,original_rows=4096,mode='compact',
+                         training_round=i+1,experiment_variant='compact',sharding='full_shard',
+                         valid_actions=9000+i,live_rows=1280,physical_rows=1312,micro_batches=41)
+                    for i in range(4) for k in range(4)]
+            (folder/f'rank{rank}.jsonl').write_text(''.join(json.dumps(v)+'\n' for v in rows))
+        out=r.control.evidence(self.work,mode,expected)
+        self.assertEqual([x['valid_actions']for x in out['cycles']],expected)
+        self.assertEqual(out['physical_rows'],4*16*1312)
+        for values in [expected[:3],list(reversed(expected)),[sum(expected)]]:
+            with self.assertRaises(ValueError):
+                r.control.evidence(self.work,mode,values)
+        with self.assertRaises(ValueError):
+            r.control.evidence(self.work,COMPACT,expected)
+        path=folder/'rank2.jsonl'
+        path.write_text(path.read_text().replace('"training_round": 2','"training_round": 1'))
+        with self.assertRaises(ValueError):
+            r.control.evidence(self.work,mode,expected)
+
     def test_receipts(self):
         for i in range(4):
             rows = [dict(event='batch',index=k,rank=i,original_rows=4096,mode='align',

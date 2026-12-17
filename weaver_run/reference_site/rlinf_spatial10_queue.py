@@ -27,7 +27,7 @@ TIMEOUT_BY_MODE = {
     **{mode: 3 * 60 * 60 for mode in OFFICIAL_EVAL_MODES},
     OFFICIAL_TRAIN_MODE: 4 * 60 * 60,
     "official-spatial-resume": 16 * 60 * 60,
-    **{mode: 5 * 60 * 60 for mode in COMPACT_MODES},
+    **{mode: (10 if mode == "spatial10-compact-series" else 5) * 60 * 60 for mode in COMPACT_MODES},
     "official-spatial-checkpoint": 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,

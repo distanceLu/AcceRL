@@ -8,7 +8,9 @@ import importlib.util
 import json
 from pathlib import Path
 
+SERIES = 'spatial10-compact-series'
 MODES = {
+    SERIES: ('compact','full_shard'),
     'spatial10-align': ('align', 'full_shard'),
     'spatial10-groups': ('group', 'full_shard'),
     'spatial10-compact': ('compact', 'full_shard'),
@@ -64,6 +66,16 @@ def mount(prefix, work, source):
     return [*prefix[:-2], '--ro-bind', str(overlay), str(upstream), *prefix[-2:]]
 
 
+def verify_training(work, mode, steps):
+    actions = [step['metrics']['post_filter_actions'] for step in steps]
+    require(valid_cycles(mode,len(actions)), 'unexpected number of training cycles')
+    return evidence(work, mode, actions if mode==SERIES else actions[0])
+
+
+def valid_cycles(mode, n):
+    return 2 <= n <= 4 if mode == SERIES else n == 1
+
+
 def evidence(work, mode, expected_actions):
     """Validate that all four ranks ran every original optimizer partition."""
     variant, strategy = MODES[mode]
@@ -71,6 +83,9 @@ def evidence(work, mode, expected_actions):
     paths = [folder/f'rank{i}.jsonl' for i in range(4)]
     require(set(folder.glob('rank*.jsonl')) == set(paths), 'missing rank receipts')
     counts = dict(original_rows=0, physical_rows=0, live_rows=0, valid_actions=0)
+    actions = expected_actions if isinstance(expected_actions,list) else [expected_actions]
+    require(valid_cycles(mode,len(actions)), 'unexpected experiment length')
+    cycles = [dict(counts) for _ in actions]
     widths = []
     for rank,path in enumerate(paths):
         require(path.resolve() == path, 'redirected receipt')
@@ -84,19 +99,30 @@ def evidence(work, mode, expected_actions):
         else:
             require(not probes, 'probe included in timing run')
         batches = [e for e in events if e['event'] == 'batch']
-        require([e['index'] for e in batches] == list(range(4)), 'wrong optimizer boundaries')
+        require([e['index'] for e in batches] == list(range(4))*len(cycles), 'wrong optimizer boundaries')
+        if mode == SERIES:
+            rounds=[e.get('training_round') for e in batches]
+            require(type(rounds[0]) is int and rounds[0]>=1 and
+                    rounds==[rounds[0]+i//4 for i in range(len(batches))], 'wrong training round')
+            if rank == 0:
+                first_round = rounds[0]
+            require(rounds[0]==first_round,'inconsistent initial training round')
         widths.append([b['micro_batches'] for b in batches])
-        for b in batches:
+        for index,b in enumerate(batches):
             require(b['original_rows']==4096 and 0<=b['live_rows']<=b['physical_rows']<=4096
                     and b['physical_rows']==32*b['micro_batches'] and b['micro_batches']>=1
                     and b['live_rows']<=b['valid_actions']<=8*b['live_rows'],
                     'invalid physical or active layout')
             for k in counts:
                 counts[k] += b[k]
+                cycles[index//4][k] += b[k]
     require(all(w == widths[0] for w in widths), 'ranks disagree on FSDP synchronization')
-    require(counts['valid_actions'] == expected_actions, 'masks disagree with rollout data')
+    require([c['valid_actions'] for c in cycles]==actions, 'masks disagree with rollout data')
+    for i,c in enumerate(cycles):
+        c['micro_batches_per_rank']=widths[0][4*i:4*i+4]
     if variant == 'dense':
         require(counts['original_rows'] == counts['physical_rows'], 'dense control lost rows')
     return dict(**counts, micro_batches_per_rank=widths[0], variant=variant, sharding=strategy,
                 diagnostic=variant=='align', metric_buckets='physical_micro_batches',
+                **({'cycles':cycles} if mode==SERIES else {}),
                 rank_log_sha256=[digest(p.read_bytes()) for p in paths])

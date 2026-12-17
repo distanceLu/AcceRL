@@ -78,8 +78,8 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
                 'incomplete source chain')
     if mode in control.MODES:
         require(done and report['experiment'] == mode and report['overlay'] == a['overlay']
-                and end == start+1 and report['execution'] == control.evidence(
-                    root/'train1',mode,report['per_step'][0]['metrics']['post_filter_actions']),
+                and control.valid_cycles(mode,end-start) and report['execution'] == control.verify_training(
+                    root/'train1',mode,report['per_step']),
                 'unconfirmed experimental checkpoint')
     if done:
         require(report['checkpoint']['full_weights'] == str(directory(root,end)/'actor/model_state_dict/full_weights.pt'),
@@ -98,8 +98,8 @@ def plan(label, target, record=None, *, mode=MODE):
     if record:
         require(record['root'].name == label and path.resolve(strict=True) == path, 'source step or path mismatch')
     if mode in control.MODES:
-        require(record and not record['needs_recheck'] and target==start+1,
-                'experimental runs require a completed official parent and one fresh cycle')
+        require(record and not record['needs_recheck'] and control.valid_cycles(mode,target-start),
+                'experimental runs require a completed official parent and a valid cycle count')
     return dict(source_label=label, source_step=start, target_step=target,
                 **({'experiment': mode} if mode in control.MODES else {}),
                 resume_dir=str(path) if path else None, env_seed=4*start,
@@ -273,7 +273,7 @@ def run(root, ev, host, p, record):
         require(evidence['recipe'] == status['recipe'], 'training configuration changed')
         receipt.update(evidence)
         if 'experiment' in p:
-            receipt['execution'] = control.evidence(work,mode,receipt['per_step'][0]['metrics']['post_filter_actions'])
+            receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
