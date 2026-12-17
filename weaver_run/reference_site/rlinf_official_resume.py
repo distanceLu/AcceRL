@@ -22,6 +22,9 @@ FILE = Path(__file__).resolve()
 _spec = importlib.util.spec_from_file_location('official_train', FILE.with_name('rlinf_official_train.py'))
 t = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(t)
+_control = importlib.util.spec_from_file_location('compact_control', FILE.with_name('rlinf_compact_control.py'))
+control = importlib.util.module_from_spec(_control)
+_control.loader.exec_module(control)
 require = t.require
 MODE = 'official-spatial-resume'
 COLD = 'public-sft'
@@ -36,7 +39,7 @@ def directory(root, step):
     return root/'train1/results'/t.NAME/'checkpoints'/f'global_step_{step}'
 
 
-def source_record(ev, label, *, allow_evidence_retry=False):
+def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
     """Check a finished upstream training job's identities. Check the DCP separately."""
     from weaver_run.reference_site import rlinf_task0_run as host
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', label) and label != COLD, 'invalid source label')
@@ -48,7 +51,8 @@ def source_record(ev, label, *, allow_evidence_retry=False):
     mode = spec['mode']
     a = spec['admission']
     commit = spec['git_commit']
-    require(spec['profile'] == 'rlinf_spatial10' and mode in (t.MODE, MODE)
+    require(spec['profile'] == 'rlinf_spatial10'
+            and (mode in (t.MODE, MODE) or (evaluation and mode in control.MODES))
             and spec['label'] == sub['label'] == label and spec['output'] == sub['output'] == str(root)
             and spec['job']['submission_id'] == sub['submission_id'] == 'weaver-rlinf-sp10-'+label
             and report['job_id'] == sub['job_id'] and report['job_id']
@@ -67,11 +71,16 @@ def source_record(ev, label, *, allow_evidence_retry=False):
     require((done or retry) and report['train_started_ns'] < report['train_finished_ns'] <= report['finished_ns'],
             'source training did not finish cleanly')
     start, end = (0, 1) if mode == t.MODE else (a['source_step'], a['target_step'])
-    if mode == MODE:
+    if mode in (MODE, *control.MODES):
         require(start == report['source_step'] and end == report['target_step']
                 and a['source_label'] == report['source_label'] and report['env_seed'] == 4*start
                 and 1 <= end-start <= 6 and [x['step'] for x in report['per_step']] == list(range(start+1, end+1)),
                 'incomplete source chain')
+    if mode in control.MODES:
+        require(done and report['experiment'] == mode and report['overlay'] == a['overlay']
+                and end == start+1 and report['execution'] == control.evidence(
+                    root/'train1',mode,report['per_step'][0]['metrics']['post_filter_actions']),
+                'unconfirmed experimental checkpoint')
     if done:
         require(report['checkpoint']['full_weights'] == str(directory(root,end)/'actor/model_state_dict/full_weights.pt'),
                 'wrong final checkpoint path')
@@ -79,7 +88,8 @@ def source_record(ev, label, *, allow_evidence_retry=False):
                 target_step=end, report=report, needs_recheck=not done)
 
 
-def plan(label, target, record=None):
+def plan(label, target, record=None, *, mode=MODE):
+    require(mode in (MODE,*control.MODES), 'unsupported execution mode')
     require((label == COLD) == (record is None), 'expected a completed source or public-sft')
     start = record['target_step'] if record else 0
     require(type(target) is int and type(start) is int and 0 <= start < target <= 1000
@@ -87,7 +97,11 @@ def plan(label, target, record=None):
     path = directory(record['root'], start) if record else None
     if record:
         require(record['root'].name == label and path.resolve(strict=True) == path, 'source step or path mismatch')
+    if mode in control.MODES:
+        require(record and not record['needs_recheck'] and target==start+1,
+                'experimental runs require a completed official parent and one fresh cycle')
     return dict(source_label=label, source_step=start, target_step=target,
+                **({'experiment': mode} if mode in control.MODES else {}),
                 resume_dir=str(path) if path else None, env_seed=4*start,
                 source_job_id=record['job_id'] if record else None,
                 source_commit=record['git_commit'] if record else None,
@@ -100,11 +114,14 @@ def arguments(work, model, p):
     base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval=1'])
     if p['resume_dir']:
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
+    if checks(p)['sharding'] == 'shard_grad_op':
+        base.append('actor.fsdp_config.sharding_strategy=shard_grad_op')
     return base
 
 
 def checks(p):
-    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1)
+    sharding = control.MODES[p['experiment']][1] if 'experiment' in p else 'full_shard'
+    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1, sharding=sharding)
 
 
 def inspect_step(folder, model, step, *, full):
@@ -137,7 +154,10 @@ def check_updates(saved, step, *, full):
 def admission(work, model, source, dist, commit, p):
     import torch
     status = t.cpu_guard(work, model, source, dist, commit, arguments=arguments(work,model,p), checks=checks(p))
-    status.update(p, mode=MODE)
+    if 'experiment' in p:
+        from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+        require(EmbodiedFSDPActor._weaver_compact == control.MODES[p['experiment']], 'missing experimental actor')
+    status.update(p, mode=p.get('experiment',MODE))
     if p['resume_dir']:
         folder = Path(p['resume_dir'])
         status['parent_checkpoint'] = inspect_step(folder, model, p['source_step'], full=p['source_evidence_retry'])
@@ -188,6 +208,8 @@ def verify(work, model, p):
 
 def cpu_read(work, ev, host, p, *, finished=False):
     prefix, env = t.namespace(work, False, ev, host)
+    if 'experiment' in p and not finished:
+        prefix = control.mount(prefix,work,ev.SOURCE)
     code = ('import json,runpy,sys;from pathlib import Path;'
             'f=runpy.run_path(sys.argv[1],run_name="inspect_job");'
             'w,m,s,d=map(Path,sys.argv[2:6]);p=json.loads(sys.argv[7]);'
@@ -203,19 +225,23 @@ def preflight(work, ev, host, p, record):
     release = ev.verify_snapshot(t.SFT)
     if record:
         require(record['report']['release'] == release, 'mismatched source SFT')
+    overlay = control.prepare(work,ev.SOURCE,p['experiment']) if 'experiment' in p else None
     status = cpu_read(work, ev, host, p)
+    if overlay:
+        status['overlay'] = overlay
     audit_parent(status,record)
     return dict(status, release=release)
 
 
 def run(root, ev, host, p, record):
-    spec, job_id = t.verify_lease(root,ev,host,mode=MODE,runner=FILE,
+    mode = p.get('experiment',MODE)
+    spec, job_id = t.verify_lease(root,ev,host,mode=mode,runner=FILE,
                                   extra=['--source',p['source_label'],'--step',str(p['target_step'])])
     deadline = time.monotonic()+spec['job']['timeout_seconds']-1080
     work = root/'train1'
     work.mkdir()
     t.prepare(work,ev)
-    receipt = dict(p, complete=False, state='running', mode=MODE, job_id=job_id, git_commit=spec['git_commit'],
+    receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
     try:
@@ -225,6 +251,9 @@ def run(root, ev, host, p, record):
         receipt.update(release=status['release'], recipe=status['recipe'], phase='binding',
                        parent_checkpoint=status.get('parent_checkpoint'))
         prefix,env = t.namespace(work,True,ev,host)
+        if 'experiment' in p:
+            receipt['overlay'] = status['overlay']
+            prefix = control.mount(prefix,work,ev.SOURCE)
         inventory = subprocess.check_output([*prefix,'-c',
             'import subprocess;print(subprocess.check_output(["nvidia-smi","--query-gpu=index,uuid",'
             '"--format=csv,noheader"],text=True).strip())'], env=env, timeout=60, text=True)
@@ -243,6 +272,8 @@ def run(root, ev, host, p, record):
         evidence = cpu_read(work,ev,host,p,finished=True)
         require(evidence['recipe'] == status['recipe'], 'training configuration changed')
         receipt.update(evidence)
+        if 'experiment' in p:
+            receipt['execution'] = control.evidence(work,mode,receipt['per_step'][0]['metrics']['post_filter_actions'])
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
@@ -260,7 +291,7 @@ def run(root, ev, host, p, record):
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--mode',required=True,choices=(MODE,))
+    parser.add_argument('--mode',required=True,choices=(MODE,*control.MODES))
     parser.add_argument('--output',required=True,type=Path)
     parser.add_argument('--source',required=True)
     parser.add_argument('--step',required=True,type=int)
@@ -272,7 +303,7 @@ def main():
     require(root == args.output and root.parent == ev.HOME/'experiments' and root.name != args.source
             and host.RLINF_COMMIT == ev.COMMIT, 'expected a separate original-site output')
     record = None if args.source == COLD else source_record(ev,args.source,allow_evidence_retry=True)
-    p = plan(args.source,args.step,record)
+    p = plan(args.source,args.step,record,mode=args.mode)
     if args.check_only:
         with tempfile.TemporaryDirectory(dir=root.parent,prefix='.resume-check-') as scratch:
             t.prepare(Path(scratch),ev)

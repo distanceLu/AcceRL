@@ -34,7 +34,7 @@ def overrides(work, model):
             '+algorithm.log_group_success_metrics=true']
 
 
-def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25):
+def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, sharding='full_shard'):
     """Check both CPU Hydra composition and the trainer's saved TensorBoard config."""
     e, m, a, sp = cfg.env.train, cfg.actor.model, cfg.algorithm, cfg.rollout.sampling_params
     r, fs = cfg.runner, cfg.actor.fsdp_config
@@ -64,7 +64,8 @@ def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25):
             and (a.clip_ratio_low, a.clip_ratio_high) == (0.2, 0.28)
             and sp.do_sample and sp.temperature_train == 1.6 and sp.top_k == -1 and sp.top_p == 1,
             'GRPO recipe')
-    require(cfg.actor.training_backend == fs.strategy == 'fsdp' and fs.sharding_strategy == 'full_shard'
+    require(sharding in ('full_shard','shard_grad_op')
+            and cfg.actor.training_backend == fs.strategy == 'fsdp' and fs.sharding_strategy == sharding
             and fs.gradient_checkpointing and fs.get('save_full_model_weights', True) and cfg.actor.seed == 1234
             and cfg.actor.optim.lr == 2e-5 and cfg.actor.optim.critic_warmup_steps == 0
             and cfg.actor.global_batch_size == 16384 and cfg.actor.micro_batch_size == 32, 'FSDP or optimizer')

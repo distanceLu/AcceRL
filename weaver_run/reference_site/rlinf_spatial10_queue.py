@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
+from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -10,6 +11,7 @@ PROFILE = "rlinf_spatial10"
 OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft", "official-spatial-sft-sample")
 OFFICIAL_TRAIN_MODE = "official-spatial-train1"
 OFFICIAL_JOBS = {"official-spatial-resume": "rlinf_official_resume.py",
+                 **{mode: "rlinf_official_resume.py" for mode in COMPACT_MODES},
                  "official-spatial-checkpoint": "rlinf_official_checkpoint_eval.py"}
 OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE, *OFFICIAL_JOBS)
 TIMEOUT_BY_MODE = {
@@ -25,6 +27,7 @@ TIMEOUT_BY_MODE = {
     **{mode: 3 * 60 * 60 for mode in OFFICIAL_EVAL_MODES},
     OFFICIAL_TRAIN_MODE: 4 * 60 * 60,
     "official-spatial-resume": 16 * 60 * 60,
+    **{mode: 5 * 60 * 60 for mode in COMPACT_MODES},
     "official-spatial-checkpoint": 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
@@ -101,7 +104,8 @@ def submit(
                       and official_source == "261210_tri_grpo_sync41_480k"
                       and meta.get("mode") == "sync512grpo"
                       and meta.get("git_commit") == "a467df425f55ced354edbcdc1c5094f3bad28f42")
-            cli.require((legacy or meta.get("mode") in (OFFICIAL_TRAIN_MODE, "official-spatial-resume"))
+            variant_eval = mode == "official-spatial-checkpoint" and meta.get("mode") in COMPACT_MODES
+            cli.require((legacy or variant_eval or meta.get("mode") in (OFFICIAL_TRAIN_MODE, "official-spatial-resume"))
                         and meta.get("label") == official_source and meta.get("rlinf_git_commit") == rlinf_commit,
                         "Wrong official checkpoint identity")
     else:

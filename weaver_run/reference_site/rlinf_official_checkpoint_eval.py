@@ -46,7 +46,8 @@ def saved_step(source, step):
     if source['mode'] == t.MODE:
         require(step == 1, 'first outer step only')
         return None if source['needs_recheck'] else source['report']['checkpoint']
-    require(source['mode'] == resume.MODE and not source['needs_recheck'], 'unsupported training source')
+    require(source['mode'] in (resume.MODE,*resume.control.MODES) and not source['needs_recheck'],
+            'unsupported training source')
     found = [r['checkpoint'] for r in source['report']['per_step'] if r['step'] == step]
     require(len(found) == 1, 'missing or repeated checkpoint')
     return found[0]
@@ -86,7 +87,7 @@ def source_details(label, step, host):
     if label == HISTORICAL:
         folder, source, saved = historical_source(root, step, host)
     else:
-        source = resume.source_record(ev, label, allow_evidence_retry=True)
+        source = resume.source_record(ev, label, allow_evidence_retry=True, evaluation=True)
         saved = saved_step(source, step)
         folder = resume.directory(root, step)
     job = read(root/'experiment.json')['job']
