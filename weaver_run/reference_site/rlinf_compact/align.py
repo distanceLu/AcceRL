@@ -152,7 +152,8 @@ class _Replay:
             # FSDP may cast floating buffers on its lazy first forward.
             if buf.shape != old.shape:
                 raise RuntimeError(f"unexpected mutable buffer {name}")
-            buf.copy_(old)
+            if not torch.equal(buf, old):
+                buf.copy_(old)
 
 
 def _steps(optimizer, params):
@@ -288,9 +289,12 @@ def _measure(actor, batches, rows, train, grid):
     counts = [int(b["loss_mask"].sum()) for b in batches]
     def weighted(key):
         return sum(n * float(m) for n, m in zip(counts, metrics[key], strict=True))
+    # The upstream total_loss already includes the fixed global denominator.
+    # policy_loss_abs is logged before this scaling, KL/clip are token means.
+    abs_policy = sum(len(b["loss_mask"]) * float(v) for b, v in
+                     zip(batches, metrics["actor/policy_loss_abs"], strict=True)) / rows
     values = grid.scalars([
-        sum(metrics["actor/total_loss"]), sum(metrics["actor/policy_loss_abs"]) / len(batches)
-        * (len(mask) / rows), sum(counts),
+        sum(metrics["actor/total_loss"]), abs_policy, sum(counts),
         weighted("actor/approx_kl"), weighted("actor/clip_fraction"),
     ])
     if values[2] == 0 or not all(map(math.isfinite, values)):
@@ -331,9 +335,13 @@ def _observe_real_update(actor, params, grid, steps, a, b, emit):
         if not pending:
             return
         dense, compact, origin = pending.pop()
-        dense_delta = _compare(grid, dense, params, origin)
-        packed_delta = _compare(grid, compact, params, origin)
-        current = _steps(optimizer, params)
+        try:
+            dense_delta = _compare(grid, dense, params, origin)
+            packed_delta = _compare(grid, compact, params, origin)
+            current = grid.local(lambda: _steps(optimizer, params), "actual optimizer steps")
+        except Exception as exc:
+            emit(dict(event="alignment_actual", rank=grid.rank, passed=False, error=repr(exc)[:500]))
+            raise
         valid = (current == tuple(v+1 for v in steps)
                  and max(dense_delta["relative_l2"], packed_delta["relative_l2"])
                  <= LIMITS["update_rel_l2_max"])
@@ -358,14 +366,15 @@ def probe(actor, dense, packed, emit, train_micro_batch, indices):
         inputs = grid.local(lambda: _validate(dense, packed, indices), "input")
         emit(dict(event="alignment_input", rank=grid.rank, **inputs))
         names = {p: name for name, p in actor.model.named_parameters()}
-        report.update(shards=[names[p] for p in params], steps=dict(Counter(steps)),
+        shards = grid.local(lambda: [names[p] for p in params], "parameter names")
+        report.update(shards=shards, steps=dict(Counter(steps)),
                       parameter_dtype=str(params[0].dtype), **inputs)
         grid.check(grid.scalars([len(params)], dist.ReduceOp.MAX)[0] == len(params),
                    "optimizer parameter counts differ across ranks")
         replay = _Replay(actor.model, grid.device)
         try:
             for label, batches in (("dense", dense), ("dense_repeat", dense), ("compact", packed)):
-                replay.restore()
+                grid.local(replay.restore, "reset buffers and RNG")
                 current, logprobs = _measure(
                     actor, batches, inputs["rows"], train_micro_batch, grid)
                 report[label] = current

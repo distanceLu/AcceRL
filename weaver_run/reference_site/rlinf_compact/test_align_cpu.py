@@ -145,11 +145,24 @@ def _worker(rank, rendezvous):
     store = dist.FileStore(rendezvous, 4)
     dist.init_process_group("gloo", store=store, rank=rank, world_size=4, timeout=timeout)
     try:
-        report = _run(ToyActor(torch.bfloat16, distributed=True), torch.bfloat16)
+        actor = ToyActor(torch.bfloat16, distributed=True)
+        report = _run(actor, torch.bfloat16)
         assert report["world"] == 4
         assert report["ab"]["logprobs"]["count"] == report["dense"]["valid_actions"] * 7
         if rank == 0:
             print("four-rank CPU BF16 FSDP", json.dumps(report["ab"], allow_nan=False))
+        # A one-rank input error must stop all workers before any backward.
+        dense, packed, ids = _batches(torch.bfloat16, rank)
+        if rank == 0:
+            packed[0]["advantages"][0, 0] += 1
+        events = []
+        try:
+            align.probe(actor, dense, packed, events.append, actor.train, ids)
+        except RuntimeError as exc:
+            assert "input" in str(exc)
+            assert not events[-1]["passed"]
+        else:
+            raise AssertionError("single-rank input mismatch passed")
     finally:
         dist.destroy_process_group()
 
