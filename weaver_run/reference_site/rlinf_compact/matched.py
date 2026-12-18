@@ -1,0 +1,135 @@
+"""Read-only overlays for paired Spatial experiments. No hooks in frozen evaluation.
+
+One source, one rollout worker and one actor per physical card; keep the
+actor's local sample ownership independent of who finished simulation first.
+Only used for the pinned four-way, single-stage, full-horizon GRPO recipe.
+"""
+from functools import wraps
+import hashlib
+import json
+from pathlib import Path
+
+
+HERE=Path(__file__).resolve().parent
+FILES={
+    'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
+              '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
+    'source': ('rlinf/data/schema/embodied_trajectory.py','RolloutOutput',
+               '96b8758a4d46d6757f3b1bd5935cffc5608df83f3026cc67bf2450abbbe4922b'),
+    'reset': ('rlinf/envs/sim/libero/venv.py','ReconfigureSubprocEnv',
+              'cd8f648bcb276d7bdeabf1a37d409112c24c394a12a0a2be0f3b935f8620b11e'),
+    'env': ('rlinf/envs/sim/libero/libero_env.py','LiberoEnv',
+            '08f6c48fd930ef2d123b69ade0a8e19fb47c308b31cf3552c0200240522bc7f4'),
+    'worker': ('rlinf/workers/rollout/hf/huggingface_worker.py','MultiStepRolloutWorker',
+               'd33a2bdb46ea383335fd5127fcf3c730b7135933700d24b49a7b641bf50dbc47'),
+}
+
+
+def check(ok,why):
+    if not ok:raise ValueError(why)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def replace_once(s,before,after):
+    check(s.count(before)==1,'source routing anchor missing or ambiguous')
+    return s.replace(before,after)
+
+
+def route(key,s):
+    if key=='source':
+        s=replace_once(s,'yield DEFAULT_KEY, shard','yield f"matched_actor_{env_rank}", shard')
+        s=replace_once(s,'return None if self.mode is TrajectoryMode.PIPELINE else "least_loaded"',
+                      'return None  # actors consume explicitly keyed shards')
+        s=replace_once(s,'return None if mode is TrajectoryMode.PIPELINE else "least_loaded"',
+                      'return None  # actors consume explicitly keyed shards')
+    elif key=='actor':
+        s=replace_once(s,'trajectory: Trajectory = await input_channel.get(async_op=True).async_wait()',
+                      'trajectory: Trajectory = await input_channel.get(key=f"matched_actor_{self._rank}", async_op=True).async_wait()')
+    return s
+
+
+def prepare(work,source,mode,seed,hashes,variant,schedule):
+    from . import seeded_rollout
+    check(sha((source/seeded_rollout.MODEL).read_bytes())==seeded_rollout.MODEL_SHA,'policy source changed')
+    check(type(seed) is int and 0<seed<=1_000_000,'matched training seed')
+    destination=work/'compact'
+    destination.mkdir()
+    module_hashes={name:sha((HERE/name).read_bytes()) for name in (
+        '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py')}
+    overlay={}
+    original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
+    for key,(rel,cls,digest) in FILES.items():
+        raw=(source/rel).read_bytes()
+        check(sha(raw)==digest,'unverified upstream '+rel)
+        original[rel]=digest
+        hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
+              'try:\n    from rlinf_compact.matched import activate as _weaver_matched\n'
+              'finally:\n    _weaver_sys.path.pop(0)\n'
+              f'_weaver_matched({key!r},{cls},{mode!r},{seed!r},{variant!r},{schedule!r})\n')
+        payload=(route(key,raw.decode('utf-8'))+hook).encode()
+        compile(payload,rel,'exec')
+        overlay[rel]=sha(payload)
+        with (destination/f'{key}.py').open('xb') as f:f.write(payload)
+    return dict(variant=variant,sharding='full_shard',upstream=original,extension=module_hashes,
+                patches=overlay,training_seed=seed,reset_policy=schedule,routing='env_rank_to_same_actor_rank')
+
+
+def mount(prefix,work,source):
+    args=[]
+    for key,(rel,_,_) in FILES.items():
+        target=source/rel
+        overlay=work/'compact'/f'{key}.py'
+        check(overlay.is_file() and overlay.resolve()==overlay and target.resolve()==target,'unexpected overlay path')
+        args.extend(['--ro-bind',str(overlay),str(target)])
+    return [*prefix[:-2],*args,*prefix[-2:]]
+
+
+def activate(key,cls,mode,seed,variant,schedule):
+    check(not hasattr(cls,'_weaver_match'),'matched plugin already active')
+    if key=='actor':
+        from . import runtime,group_trace
+        group_trace.install_actor(cls)
+        runtime.activate(cls,variant,'full_shard')
+        original=cls._order_training_batch
+
+        @wraps(original)
+        def seeded_order(self):
+            import torch
+            # The DCP contains actor RNG. Re-key the actor after restore on BOTH arms.
+            if self._training_round==0:
+                torch.manual_seed(seed+self._rank)
+            return original(self)
+        cls._order_training_batch=seeded_order
+    elif key=='worker':
+        from . import seeded_rollout
+        seeded_rollout.install(cls,seed)
+    elif key=='reset':
+        from . import rollout_schedule
+        rollout_schedule.install(cls,mode=schedule,seed_base=seed)
+    elif key=='env':
+        from . import group_trace
+        group_trace.install_env(cls)
+    else:
+        check(key=='source','unknown module')
+    cls._weaver_match=(mode,seed)
+
+
+def evidence(work,steps,seed,schedule):
+    from . import group_trace,rollout_schedule,seeded_rollout
+    result={}
+    for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
+                         ('draws',seeded_rollout.evidence,(seed,))]:
+        try:
+            record=fn(work,steps,*args)
+            json.dumps(record,allow_nan=False)
+            result[name]=record
+        except Exception as exc:
+            # Keep a valid model and optimizer receipt for postmortem. Never
+            # count a run with incomplete diagnostics as a verified pair.
+            result[name]=dict(valid=False,error=str(exc)[:500])
+    result['diagnostics_ok']=bool(result['groups'].get('valid') and result['draws'].get('diagnostics_ok')
+                                  and result['reset'].get('valid'))
+    return result

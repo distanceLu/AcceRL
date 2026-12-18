@@ -9,7 +9,15 @@ import json
 from pathlib import Path
 
 SERIES = 'spatial10-compact-series'
+SEEDED = {
+    'spatial10-seed-dense': 'observe',
+    'spatial10-seed-compact': 'observe',
+    'spatial10-seed-window2': 'fixed2',
+    'spatial10-seed-window4': 'fixed4',
+    'spatial10-seed-adaptive': 'adaptive',
+}
 MODES = {
+    **{k: ('dense' if k.endswith('dense') else 'compact','full_shard') for k in SEEDED},
     SERIES: ('compact','full_shard'),
     'spatial10-align': ('align', 'full_shard'),
     'spatial10-groups': ('group', 'full_shard'),
@@ -31,12 +39,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def prepare(work, source, mode):
+def prepare(work, source, mode, seed=None):
     variant, strategy = MODES[mode]
     spec = importlib.util.spec_from_file_location('weaver_compact_check', FILES/'compact.py')
     core = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(core)
     hashes = core.preflight(source)
+    if mode in SEEDED:
+        from weaver_run.reference_site.rlinf_compact import matched
+        return matched.prepare(work,source,mode,seed,hashes,MODES[mode][0],SEEDED[mode])
     payload = (source/ACTOR).read_bytes()
     require(digest(payload) == ACTOR_SHA, 'unverified upstream actor')
     modules = {name: digest((FILES/name).read_bytes())
@@ -57,8 +68,11 @@ def prepare(work, source, mode):
                 overlay_sha256=digest(merged), actor_sha256=ACTOR_SHA)
 
 
-def mount(prefix, work, source):
+def mount(prefix, work, source, mode=None):
     require(prefix[0] == 'bwrap' and prefix[-1] == '-Bu', 'unexpected namespace command')
+    if mode in SEEDED:
+        from weaver_run.reference_site.rlinf_compact import matched
+        return matched.mount(prefix,work,source)
     overlay = work/'compact/actor.py'
     upstream = source/ACTOR
     require(overlay.is_file() and overlay.resolve() == overlay and upstream.resolve() == upstream,
@@ -69,10 +83,12 @@ def mount(prefix, work, source):
 def verify_training(work, mode, steps):
     actions = [step['metrics']['post_filter_actions'] for step in steps]
     require(valid_cycles(mode,len(actions)), 'unexpected number of training cycles')
-    return evidence(work, mode, actions if mode==SERIES else actions[0])
+    return evidence(work, mode, actions if mode==SERIES or mode in SEEDED else actions[0])
 
 
 def valid_cycles(mode, n):
+    if mode in SEEDED:
+        return 1 <= n <= 2
     return 2 <= n <= 4 if mode == SERIES else n == 1
 
 
@@ -100,7 +116,7 @@ def evidence(work, mode, expected_actions):
             require(not probes, 'probe included in timing run')
         batches = [e for e in events if e['event'] == 'batch']
         require([e['index'] for e in batches] == list(range(4))*len(cycles), 'wrong optimizer boundaries')
-        if mode == SERIES:
+        if mode == SERIES or mode in SEEDED:
             rounds=[e.get('training_round') for e in batches]
             require(type(rounds[0]) is int and rounds[0]>=1 and
                     rounds==[rounds[0]+i//4 for i in range(len(batches))], 'wrong training round')
@@ -124,5 +140,5 @@ def evidence(work, mode, expected_actions):
         require(counts['original_rows'] == counts['physical_rows'], 'dense control lost rows')
     return dict(**counts, micro_batches_per_rank=widths[0], variant=variant, sharding=strategy,
                 diagnostic=variant=='align', metric_buckets='physical_micro_batches',
-                **({'cycles':cycles} if mode==SERIES else {}),
+                **({'cycles':cycles} if mode==SERIES or mode in SEEDED else {}),
                 rank_log_sha256=[digest(p.read_bytes()) for p in paths])

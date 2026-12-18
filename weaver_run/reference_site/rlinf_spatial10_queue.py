@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
-from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES
+from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES, SEEDED
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -90,6 +90,8 @@ def submit(
 ):
     cli.require(cli.LABEL.fullmatch(label), "Invalid RLinf Spatial-10 experiment label")
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
+    if mode in SEEDED:
+        cli.require(type(training_seed) is int and 0 < training_seed <= 1_000_000, "Matched seed required")
     if mode in OFFICIAL_JOBS:
         cli.require(isinstance(official_source, str) and cli.LABEL.fullmatch(official_source)
                     and official_source != label and type(official_step) is int and official_step > 0,
@@ -139,7 +141,7 @@ def submit(
     from weaver_run.reference_site.rlinf_spatial_modes import reference_arm
     if mode in TRAINING_MODES:
         reference_arm(mode, native_recipe=native_recipe, training_seed=training_seed)
-    elif native_recipe != "reference" or training_seed is not None or match_generated_actions:
+    elif native_recipe != "reference" or (training_seed is not None and mode not in SEEDED) or match_generated_actions:
         raise ValueError("Native recipe, training seed and action matching require a native rollout comparison mode")
     if temperature_train is not None and temperature_train <= 0:
         raise ValueError("temperature_train must be positive")
@@ -191,6 +193,8 @@ def submit(
         raise ValueError("Generated-action checkpoint gating requires a callback every update")
     settings = (dict(source_label=official_source, target_step=official_step)
                 if mode in OFFICIAL_JOBS else None)
+    if mode in SEEDED:
+        settings['training_seed'] = training_seed
     if mode in TRAINING_MODES:
         cli.require(speed_sweep_dir is None, "Matched rollout comparisons use fixed four-GPU geometry")
         cli.require(target_env_steps > 0 and save_interval > 0, "Invalid budget or checkpoint interval")
@@ -357,6 +361,8 @@ def submit(
         runner = runtime / "weaver_run/reference_site" / OFFICIAL_JOBS[mode]
         argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root),
                 "--source", official_source, "--step", str(official_step)]
+        if mode in SEEDED:
+            argv.extend(["--training-seed",str(training_seed)])
     elif mode in OFFICIAL_MODES:
         script = "rlinf_official_train.py" if mode == OFFICIAL_TRAIN_MODE else "rlinf_official_eval.py"
         runner = runtime / "weaver_run/reference_site" / script
@@ -368,6 +374,8 @@ def submit(
     if mode in OFFICIAL_MODES:
         cli.require(admission.get("mode") == mode, "CPU admission selected a different official checkpoint")
     if mode in OFFICIAL_JOBS:
+        if mode in SEEDED:
+            cli.require(admission.get('training_seed') == training_seed, "Training seed differs from request")
         cli.require(admission.get('source_label') == official_source and admission.get('target_step') == official_step,
                     "Upstream source or outer step differs from the request")
     if task_ids is not None:

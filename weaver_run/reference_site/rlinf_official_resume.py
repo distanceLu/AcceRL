@@ -72,8 +72,13 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
             'source training did not finish cleanly')
     start, end = (0, 1) if mode == t.MODE else (a['source_step'], a['target_step'])
     if mode in (MODE, *control.MODES):
+        expected_seed = a.get('training_seed') if mode in control.SEEDED else 4*start
+        if mode in control.SEEDED:
+            require(type(expected_seed) is int and 0 < expected_seed <= 1_000_000
+                    and report.get('training_seed') == spec['settings'].get('training_seed') == expected_seed,
+                    'source training seed mismatch')
         require(start == report['source_step'] and end == report['target_step']
-                and a['source_label'] == report['source_label'] and report['env_seed'] == 4*start
+                and a['source_label'] == report['source_label'] and report['env_seed'] == expected_seed
                 and 1 <= end-start <= 6 and [x['step'] for x in report['per_step']] == list(range(start+1, end+1)),
                 'incomplete source chain')
     if mode in control.MODES:
@@ -88,8 +93,12 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
                 target_step=end, report=report, needs_recheck=not done)
 
 
-def plan(label, target, record=None, *, mode=MODE):
+def plan(label, target, record=None, *, mode=MODE, training_seed=None):
     require(mode in (MODE,*control.MODES), 'unsupported execution mode')
+    if mode in control.SEEDED:
+        require(type(training_seed) is int and 0 < training_seed <= 1_000_000, 'expected a positive matched training seed')
+    else:
+        require(training_seed is None, 'seed override is only available to matched runs')
     require((label == COLD) == (record is None), 'expected a completed source or public-sft')
     start = record['target_step'] if record else 0
     require(type(target) is int and type(start) is int and 0 <= start < target <= 1000
@@ -102,7 +111,8 @@ def plan(label, target, record=None, *, mode=MODE):
                 'experimental runs require a completed official parent and a valid cycle count')
     return dict(source_label=label, source_step=start, target_step=target,
                 **({'experiment': mode} if mode in control.MODES else {}),
-                resume_dir=str(path) if path else None, env_seed=4*start,
+                **({'training_seed':training_seed} if mode in control.SEEDED else {}),
+                resume_dir=str(path) if path else None, env_seed=training_seed or 4*start,
                 source_job_id=record['job_id'] if record else None,
                 source_commit=record['git_commit'] if record else None,
                 source_evidence_retry=bool(record and record['needs_recheck']),
@@ -114,6 +124,8 @@ def arguments(work, model, p):
     base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval=1'])
     if p['resume_dir']:
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
+    if 'training_seed' in p:
+        base.append('actor.seed='+str(p['training_seed']))
     if checks(p)['sharding'] == 'shard_grad_op':
         base.append('actor.fsdp_config.sharding_strategy=shard_grad_op')
     return base
@@ -121,7 +133,8 @@ def arguments(work, model, p):
 
 def checks(p):
     sharding = control.MODES[p['experiment']][1] if 'experiment' in p else 'full_shard'
-    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1, sharding=sharding)
+    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1, sharding=sharding,
+                actor_seed=p.get('training_seed',1234))
 
 
 def inspect_step(folder, model, step, *, full):
@@ -157,6 +170,13 @@ def admission(work, model, source, dist, commit, p):
     if 'experiment' in p:
         from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
         require(EmbodiedFSDPActor._weaver_compact == control.MODES[p['experiment']], 'missing experimental actor')
+    if 'training_seed' in p:
+        from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+        from rlinf.envs.sim.libero.libero_env import LiberoEnv
+        from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
+        from rlinf.data.schema.embodied_trajectory import RolloutOutput
+        for cls in (EmbodiedFSDPActor, MultiStepRolloutWorker, LiberoEnv, ReconfigureSubprocEnv, RolloutOutput):
+            require(cls._weaver_match == (p['experiment'],p['training_seed']), 'matched hook missing')
     status.update(p, mode=p.get('experiment',MODE))
     if p['resume_dir']:
         folder = Path(p['resume_dir'])
@@ -209,7 +229,7 @@ def verify(work, model, p):
 def cpu_read(work, ev, host, p, *, finished=False):
     prefix, env = t.namespace(work, False, ev, host)
     if 'experiment' in p and not finished:
-        prefix = control.mount(prefix,work,ev.SOURCE)
+        prefix = control.mount(prefix,work,ev.SOURCE,p['experiment'])
     code = ('import json,runpy,sys;from pathlib import Path;'
             'f=runpy.run_path(sys.argv[1],run_name="inspect_job");'
             'w,m,s,d=map(Path,sys.argv[2:6]);p=json.loads(sys.argv[7]);'
@@ -225,7 +245,7 @@ def preflight(work, ev, host, p, record):
     release = ev.verify_snapshot(t.SFT)
     if record:
         require(record['report']['release'] == release, 'mismatched source SFT')
-    overlay = control.prepare(work,ev.SOURCE,p['experiment']) if 'experiment' in p else None
+    overlay = control.prepare(work,ev.SOURCE,p['experiment'],p.get('training_seed')) if 'experiment' in p else None
     status = cpu_read(work, ev, host, p)
     if overlay:
         status['overlay'] = overlay
@@ -235,8 +255,10 @@ def preflight(work, ev, host, p, record):
 
 def run(root, ev, host, p, record):
     mode = p.get('experiment',MODE)
-    spec, job_id = t.verify_lease(root,ev,host,mode=mode,runner=FILE,
-                                  extra=['--source',p['source_label'],'--step',str(p['target_step'])])
+    extra=['--source',p['source_label'],'--step',str(p['target_step'])]
+    if 'training_seed' in p:
+        extra.extend(['--training-seed',str(p['training_seed'])])
+    spec, job_id = t.verify_lease(root,ev,host,mode=mode,runner=FILE,extra=extra)
     deadline = time.monotonic()+spec['job']['timeout_seconds']-1080
     work = root/'train1'
     work.mkdir()
@@ -253,7 +275,7 @@ def run(root, ev, host, p, record):
         prefix,env = t.namespace(work,True,ev,host)
         if 'experiment' in p:
             receipt['overlay'] = status['overlay']
-            prefix = control.mount(prefix,work,ev.SOURCE)
+            prefix = control.mount(prefix,work,ev.SOURCE,mode)
         inventory = subprocess.check_output([*prefix,'-c',
             'import subprocess;print(subprocess.check_output(["nvidia-smi","--query-gpu=index,uuid",'
             '"--format=csv,noheader"],text=True).strip())'], env=env, timeout=60, text=True)
@@ -274,6 +296,9 @@ def run(root, ev, host, p, record):
         receipt.update(evidence)
         if 'experiment' in p:
             receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])
+        if mode in control.SEEDED:
+            from weaver_run.reference_site.rlinf_compact import matched
+            receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode])
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
@@ -295,6 +320,7 @@ def main():
     parser.add_argument('--output',required=True,type=Path)
     parser.add_argument('--source',required=True)
     parser.add_argument('--step',required=True,type=int)
+    parser.add_argument('--training-seed',type=int)
     parser.add_argument('--check-only',action='store_true')
     args = parser.parse_args()
     sys.path.insert(0,str(t.REPO))
@@ -303,7 +329,7 @@ def main():
     require(root == args.output and root.parent == ev.HOME/'experiments' and root.name != args.source
             and host.RLINF_COMMIT == ev.COMMIT, 'expected a separate original-site output')
     record = None if args.source == COLD else source_record(ev,args.source,allow_evidence_retry=True)
-    p = plan(args.source,args.step,record,mode=args.mode)
+    p = plan(args.source,args.step,record,mode=args.mode,training_seed=args.training_seed)
     if args.check_only:
         with tempfile.TemporaryDirectory(dir=root.parent,prefix='.resume-check-') as scratch:
             t.prepare(Path(scratch),ev)

@@ -34,7 +34,8 @@ def overrides(work, model):
             '+algorithm.log_group_success_metrics=true']
 
 
-def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, sharding='full_shard'):
+def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, sharding='full_shard',
+           actor_seed=1234):
     """Check both CPU Hydra composition and the trainer's saved TensorBoard config."""
     e, m, a, sp = cfg.env.train, cfg.actor.model, cfg.algorithm, cfg.rollout.sampling_params
     r, fs = cfg.runner, cfg.actor.fsdp_config
@@ -66,7 +67,7 @@ def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, 
             'GRPO recipe')
     require(sharding in ('full_shard','shard_grad_op')
             and cfg.actor.training_backend == fs.strategy == 'fsdp' and fs.sharding_strategy == sharding
-            and fs.gradient_checkpointing and fs.get('save_full_model_weights', True) and cfg.actor.seed == 1234
+            and fs.gradient_checkpointing and fs.get('save_full_model_weights', True) and cfg.actor.seed == actor_seed
             and cfg.actor.optim.lr == 2e-5 and cfg.actor.optim.critic_warmup_steps == 0
             and cfg.actor.global_batch_size == 16384 and cfg.actor.micro_batch_size == 32, 'FSDP or optimizer')
     trials = e.total_num_envs * e.rollout_epoch
