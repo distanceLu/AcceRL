@@ -298,7 +298,7 @@ def run(root, ev, host, p, record):
             receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])
         if mode in control.SEEDED:
             from weaver_run.reference_site.rlinf_compact import matched
-            receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode])
+            receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode],mode)
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')

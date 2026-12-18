@@ -15,6 +15,10 @@ SEEDED = {
     'spatial10-seed-window2': 'fixed2',
     'spatial10-seed-window4': 'fixed4',
     'spatial10-seed-adaptive': 'adaptive',
+    'spatial10-seed-terminal': 'observe',
+    'spatial10-seed-terminal2': 'fixed2',
+    'spatial10-seed-terminal4': 'fixed4',
+    'spatial10-seed-terminaladaptive': 'adaptive',
 }
 MODES = {
     **{k: ('dense' if k.endswith('dense') else 'compact','full_shard') for k in SEEDED},

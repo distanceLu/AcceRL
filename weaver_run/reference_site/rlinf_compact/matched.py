@@ -52,13 +52,15 @@ def route(key,s):
 
 
 def prepare(work,source,mode,seed,hashes,variant,schedule):
-    from . import seeded_rollout
+    from . import seeded_rollout,terminal
     check(sha((source/seeded_rollout.MODEL).read_bytes())==seeded_rollout.MODEL_SHA,'policy source changed')
     check(type(seed) is int and 0<seed<=1_000_000,'matched training seed')
     destination=work/'compact'
     destination.mkdir()
     module_hashes={name:sha((HERE/name).read_bytes()) for name in (
         '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py')}
+    if mode in terminal.MODES:
+        module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
     for key,(rel,cls,digest) in FILES.items():
@@ -104,8 +106,10 @@ def activate(key,cls,mode,seed,variant,schedule):
             return original(self)
         cls._order_training_batch=seeded_order
     elif key=='worker':
-        from . import seeded_rollout
+        from . import seeded_rollout,terminal
         seeded_rollout.install(cls,seed)
+        if mode in terminal.MODES:
+            terminal.install(cls,seed)
     elif key=='reset':
         from . import rollout_schedule
         rollout_schedule.install(cls,mode=schedule,seed_base=seed)
@@ -117,8 +121,8 @@ def activate(key,cls,mode,seed,variant,schedule):
     cls._weaver_match=(mode,seed)
 
 
-def evidence(work,steps,seed,schedule):
-    from . import group_trace,rollout_schedule,seeded_rollout
+def evidence(work,steps,seed,schedule,mode=None):
+    from . import group_trace,rollout_schedule,seeded_rollout,terminal
     result={}
     for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
                          ('draws',seeded_rollout.evidence,(seed,))]:
@@ -132,4 +136,10 @@ def evidence(work,steps,seed,schedule):
             result[name]=dict(valid=False,error=str(exc)[:500])
     result['diagnostics_ok']=bool(result['groups'].get('valid') and result['draws'].get('diagnostics_ok')
                                   and result['reset'].get('valid'))
+    if mode in terminal.MODES:
+        try:
+            result['terminal']=terminal.evidence(work,steps)
+        except Exception as exc:
+            result['terminal']=dict(valid=False,error=str(exc)[:500])
+            result['diagnostics_ok']=False
     return result

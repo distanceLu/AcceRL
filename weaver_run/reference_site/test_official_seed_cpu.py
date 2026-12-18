@@ -9,7 +9,7 @@ from weaver_run.reference_site import rlinf_spatial10_queue as queue
 from weaver_run.reference_site.rlinf_task0_run import RLINF_COMMIT
 from weaver_run.reference_site.test_rlinf_spatial10_cpu import FakeCli
 from weaver_run.reference_site.test_official_train_cpu import config
-from weaver_run.reference_site.rlinf_compact import matched
+from weaver_run.reference_site.rlinf_compact import matched,terminal
 
 
 class MatchedSeed(unittest.TestCase):
@@ -27,7 +27,8 @@ class MatchedSeed(unittest.TestCase):
 
     def test_same_budget_and_seed(self):
         modes = ["spatial10-seed-dense","spatial10-seed-compact","spatial10-seed-window2",
-                 "spatial10-seed-window4","spatial10-seed-adaptive"]
+                 "spatial10-seed-window4","spatial10-seed-adaptive",*sorted(terminal.MODES)]
+        self.assertEqual(set(modes),set(r.control.SEEDED))
         args=[]
         for m in modes:
             p=r.plan(self.label,9,self.parent,mode=m,training_seed=401)
