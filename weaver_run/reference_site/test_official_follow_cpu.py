@@ -1,0 +1,59 @@
+"""Long paired continuations are distinct from disposable single-cycle profiles."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from weaver_run.reference_site import rlinf_official_resume as r
+from weaver_run.reference_site import rlinf_official_checkpoint_eval as ev
+
+
+class Follow(unittest.TestCase):
+    def setUp(self):
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name).resolve()
+        self.parent=self.root/'baseline'
+        self.mode='spatial10-follow-compact'
+
+    def prior(self,start=9,kind='compact',seed=401):
+        path=r.directory(self.parent,start)
+        path.mkdir(exist_ok=True,parents=True)
+        stage='seed' if start==9 else 'follow'
+        return dict(root=self.parent,job_id='a',git_commit='a'*40,needs_recheck=False,
+                    target_step=start,source_step=start-2,mode=f'spatial10-{stage}-{kind}',
+                    report=dict(training_seed=seed,matched=dict(diagnostics_ok=True)))
+
+    def test_follow_requires_seed_and_arm(self):
+        for start in [9,11,13]:
+            x=self.prior(start)
+            plan=r.plan('baseline',start+2,x,mode=self.mode,training_seed=401)
+            self.assertEqual(r.checks(plan)['interval'],start+2)
+            self.assertIn(f'runner.save_interval={start+2}',r.arguments(self.root,'model',plan))
+            self.assertEqual(plan['env_seed'],401)
+            for other in (self.prior(start,'dense'),self.prior(start,seed=503),
+                          dict(x,mode='spatial10-seed-terminal'),dict(x,report={})):
+                with self.assertRaises(ValueError):
+                    r.plan('baseline',start+2,other,mode=self.mode,training_seed=401)
+        with self.assertRaises(ValueError):r.plan('baseline',10,self.prior(),mode=self.mode,training_seed=401)
+
+    def test_profile_mount_is_separate(self):
+        mode='spatial10-profile-window2'
+        p=r.plan('baseline',8,self.prior(7),mode=mode,training_seed=401)
+        self.assertTrue(p['transient_checkpoint'])
+        self.assertEqual(r.checks(p)['interval'],1)
+        with self.assertRaises(ValueError):r.plan('baseline',9,self.prior(7),mode=mode,training_seed=401)
+        w=self.root/'train1'
+        w.mkdir()
+        original=['bwrap','py','-Bu']
+        with TemporaryDirectory(prefix='.profile-',dir=self.root)as tmp:
+            bound=r.profile_mount(original,w,Path(tmp))
+            self.assertEqual(bound[:3],['bwrap','--bind',tmp])
+            self.assertEqual(Path(bound[3]),r.directory(self.root,8).parent)
+            self.assertEqual(bound[-2:],original[-2:])
+        with self.assertRaises(ValueError):r.profile_mount(original,w,self.root)
+        self.assertEqual(original,r.profile_mount(original,w,None))
+
+    def test_no_eval_on_unsaved_round(self):
+        x=self.prior(11)
+        x['report']['per_step']=[dict(step=10,checkpoint=None),dict(step=11,checkpoint={'id':11})]
+        with self.assertRaises(ValueError):ev.saved_step(x,10)
+        self.assertEqual(ev.saved_step(x,11),dict(id=11))

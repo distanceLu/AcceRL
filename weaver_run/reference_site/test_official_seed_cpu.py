@@ -28,7 +28,7 @@ class MatchedSeed(unittest.TestCase):
     def test_same_budget_and_seed(self):
         modes = ["spatial10-seed-dense","spatial10-seed-compact","spatial10-seed-window2",
                  "spatial10-seed-window4","spatial10-seed-adaptive",*sorted(terminal.MODES)]
-        self.assertEqual(set(modes),set(r.control.SEEDED))
+        self.assertEqual(set(modes)|set(r.control.PROFILE)|set(r.control.FOLLOW),set(r.control.SEEDED))
         args=[]
         for m in modes:
             p=r.plan(self.label,9,self.parent,mode=m,training_seed=401)
@@ -102,7 +102,8 @@ class MatchedSeed(unittest.TestCase):
     def test_seeded_trajectory_gates(self):
         for name in r.control.SEEDED:
             for i in (1,2):
-                self.assertTrue(r.control.valid_cycles(name,i))
+                self.assertEqual(r.control.valid_cycles(name,i),
+                                 not (name in r.control.PROFILE and i!=1 or name in r.control.FOLLOW and i!=2))
             for i in (-1,0,3):
                 self.assertFalse(r.control.valid_cycles(name,i))
         for name in ('spatial10-seed-dense','spatial10-seed-compact'):

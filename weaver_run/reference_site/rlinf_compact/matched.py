@@ -51,7 +51,7 @@ def route(key,s):
     return s
 
 
-def prepare(work,source,mode,seed,hashes,variant,schedule):
+def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     from . import seeded_rollout,terminal
     check(sha((source/seeded_rollout.MODEL).read_bytes())==seeded_rollout.MODEL_SHA,'policy source changed')
     check(type(seed) is int and 0<seed<=1_000_000,'matched training seed')
@@ -59,7 +59,9 @@ def prepare(work,source,mode,seed,hashes,variant,schedule):
     destination.mkdir()
     module_hashes={name:sha((HERE/name).read_bytes()) for name in (
         '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py')}
-    if mode in terminal.MODES:
+    if start is not None:
+        module_hashes['resume_stream.py']=sha((HERE/'resume_stream.py').read_bytes())
+    if mode.replace('-profile-','-seed-') in terminal.MODES:
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
@@ -70,7 +72,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule):
         hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
               'try:\n    from rlinf_compact.matched import activate as _weaver_matched\n'
               'finally:\n    _weaver_sys.path.pop(0)\n'
-              f'_weaver_matched({key!r},{cls},{mode!r},{seed!r},{variant!r},{schedule!r})\n')
+              f'_weaver_matched({key!r},{cls},{mode!r},{seed!r},{variant!r},{schedule!r},{start!r})\n')
         payload=(route(key,raw.decode('utf-8'))+hook).encode()
         compile(payload,rel,'exec')
         overlay[rel]=sha(payload)
@@ -89,7 +91,7 @@ def mount(prefix,work,source):
     return [*prefix[:-2],*args,*prefix[-2:]]
 
 
-def activate(key,cls,mode,seed,variant,schedule):
+def activate(key,cls,mode,seed,variant,schedule,start=None):
     check(not hasattr(cls,'_weaver_match'),'matched plugin already active')
     if key=='actor':
         from . import runtime,group_trace
@@ -101,27 +103,30 @@ def activate(key,cls,mode,seed,variant,schedule):
         def seeded_order(self):
             import torch
             # The DCP contains actor RNG. Re-key the actor after restore on BOTH arms.
-            if self._training_round==0:
+            if start is None and self._training_round==0:
                 torch.manual_seed(seed+self._rank)
             return original(self)
         cls._order_training_batch=seeded_order
     elif key=='worker':
         from . import seeded_rollout,terminal
         seeded_rollout.install(cls,seed)
-        if mode in terminal.MODES:
+        if mode.replace('-profile-','-seed-') in terminal.MODES:
             terminal.install(cls,seed)
     elif key=='reset':
         from . import rollout_schedule
         rollout_schedule.install(cls,mode=schedule,seed_base=seed)
     elif key=='env':
         from . import group_trace
+        if start is not None:
+            from . import resume_stream
+            resume_stream.install(cls,seed,start)
         group_trace.install_env(cls)
     else:
         check(key=='source','unknown module')
     cls._weaver_match=(mode,seed)
 
 
-def evidence(work,steps,seed,schedule,mode=None):
+def evidence(work,steps,seed,schedule,mode=None,start=None):
     from . import group_trace,rollout_schedule,seeded_rollout,terminal
     result={}
     for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
@@ -136,7 +141,15 @@ def evidence(work,steps,seed,schedule,mode=None):
             result[name]=dict(valid=False,error=str(exc)[:500])
     result['diagnostics_ok']=bool(result['groups'].get('valid') and result['draws'].get('diagnostics_ok')
                                   and result['reset'].get('valid'))
-    if mode in terminal.MODES:
+    if start is not None:
+        try:
+            from . import resume_stream
+            result['stream']=resume_stream.evidence(work,steps,seed,start)
+            result['diagnostics_ok'] &= bool(result['stream']['valid'])
+        except Exception as exc:
+            result['stream']=dict(valid=False,error=str(exc)[:500])
+            result['diagnostics_ok']=False
+    if (mode or '').replace('-profile-','-seed-') in terminal.MODES:
         try:
             result['terminal']=terminal.evidence(work,steps)
         except Exception as exc:

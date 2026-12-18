@@ -49,7 +49,7 @@ def saved_step(source, step):
     require(source['mode'] in (resume.MODE,*resume.control.MODES) and not source['needs_recheck'],
             'unsupported training source')
     found = [r['checkpoint'] for r in source['report']['per_step'] if r['step'] == step]
-    require(len(found) == 1, 'missing or repeated checkpoint')
+    require(len(found) == 1 and found[0] is not None, 'missing or repeated checkpoint')
     return found[0]
 
 

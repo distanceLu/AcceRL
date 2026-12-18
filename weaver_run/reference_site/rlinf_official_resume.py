@@ -39,7 +39,7 @@ def directory(root, step):
     return root/'train1/results'/t.NAME/'checkpoints'/f'global_step_{step}'
 
 
-def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
+def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,follow=False):
     """Check a finished upstream training job's identities. Check the DCP separately."""
     from weaver_run.reference_site import rlinf_task0_run as host
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', label) and label != COLD, 'invalid source label')
@@ -52,7 +52,9 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False):
     a = spec['admission']
     commit = spec['git_commit']
     require(spec['profile'] == 'rlinf_spatial10'
-            and (mode in (t.MODE, MODE) or (evaluation and mode in control.MODES))
+            and mode not in control.PROFILE
+            and (mode in (t.MODE, MODE) or (evaluation and mode in control.MODES)
+                 or (follow and mode in (*control.FOLLOW,'spatial10-seed-dense','spatial10-seed-compact')))
             and spec['label'] == sub['label'] == label and spec['output'] == sub['output'] == str(root)
             and spec['job']['submission_id'] == sub['submission_id'] == 'weaver-rlinf-sp10-'+label
             and report['job_id'] == sub['job_id'] and report['job_id']
@@ -109,7 +111,16 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
     if mode in control.MODES:
         require(record and not record['needs_recheck'] and control.valid_cycles(mode,target-start),
                 'experimental runs require a completed official parent and a valid cycle count')
+    if mode in control.FOLLOW:
+        report=record['report']
+        require(start in (9,11,13) and record['source_step']==start-2
+                and record['mode']==(mode.replace('-follow-','-seed-') if start==9 else mode)
+                and report.get('training_seed')==training_seed and report.get('matched',{}).get('diagnostics_ok') is True,
+                'follow requires the verified same-seed arm at a completed two-round boundary')
+    if mode in control.PROFILE:require(start==7 and target==8,'single-cycle S7 profile only')
     return dict(source_label=label, source_step=start, target_step=target,
+                **({'transient_checkpoint':True} if mode in control.PROFILE else {}),
+                **({'save_endpoint_only':True,'stream_origin':7} if mode in control.FOLLOW else {}),
                 **({'experiment': mode} if mode in control.MODES else {}),
                 **({'training_seed':training_seed} if mode in control.SEEDED else {}),
                 resume_dir=str(path) if path else None, env_seed=training_seed or 4*start,
@@ -121,7 +132,7 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
 
 def arguments(work, model, p):
     base = [x for x in t.overrides(work, model) if not x.startswith('runner.max_steps=')]
-    base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval=1'])
+    base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval='+str(checks(p)['interval'])])
     if p['resume_dir']:
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
     if 'training_seed' in p:
@@ -133,7 +144,8 @@ def arguments(work, model, p):
 
 def checks(p):
     sharding = control.MODES[p['experiment']][1] if 'experiment' in p else 'full_shard'
-    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=1, sharding=sharding,
+    interval=p['target_step'] if p.get('save_endpoint_only') else 1
+    return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=interval, sharding=sharding,
                 actor_seed=p.get('training_seed',1234))
 
 
@@ -215,19 +227,29 @@ def verify(work, model, p):
     geometry = t.recipe(cfg, work, model, **checks(p))
     start, end = p['source_step'], p['target_step']
     metrics = per_step_metrics(t.read_events(logs), geometry, start, end)
-    paths = [directory(work.parent, step) for step in metrics]
-    require(set(paths[0].parent.glob('global_step_*')) == set(paths), 'unexpected checkpoint sequence')
+    paths = {step:directory(work.parent,step) for step in metrics if step==end or not p.get('save_endpoint_only')}
+    require(set(paths[end].parent.glob('global_step_*')) == set(paths.values()), 'unexpected checkpoint sequence')
     steps = []
-    for step, path in zip(metrics, paths):
-        saved = inspect_step(path, model, step, full=step==end)
+    for step in metrics:
+        saved = inspect_step(paths[step], model, step, full=step==end) if step in paths else None
         steps.append(dict(step=step, metrics=metrics[step], checkpoint=saved))
     require(not torch.cuda.is_initialized(), 'CPU results check touched CUDA')
     return dict(recipe=geometry, per_step=steps, checkpoint=steps[-1]['checkpoint'],
                 optimizer_updates_added=4*(end-start))
 
 
-def cpu_read(work, ev, host, p, *, finished=False):
+def profile_mount(prefix,work,temp):
+    if temp is None:return prefix
+    require(temp.resolve(strict=True)==temp and temp.parent==work.parent and temp.name.startswith('.profile-')
+            and temp.is_dir() and prefix[0]=='bwrap' and prefix[-1]=='-Bu','unexpected profile directory')
+    dest=directory(work.parent,8).parent
+    require(dest.resolve()==dest and dest.is_relative_to(work),'unexpected checkpoint directory')
+    return [*prefix[:-2],'--bind',str(temp),str(dest),*prefix[-2:]]
+
+
+def cpu_read(work, ev, host, p, *, finished=False,temp=None):
     prefix, env = t.namespace(work, False, ev, host)
+    prefix=profile_mount(prefix,work,temp)
     if 'experiment' in p and not finished:
         prefix = control.mount(prefix,work,ev.SOURCE,p['experiment'])
     code = ('import json,runpy,sys;from pathlib import Path;'
@@ -245,7 +267,7 @@ def preflight(work, ev, host, p, record):
     release = ev.verify_snapshot(t.SFT)
     if record:
         require(record['report']['release'] == release, 'mismatched source SFT')
-    overlay = control.prepare(work,ev.SOURCE,p['experiment'],p.get('training_seed')) if 'experiment' in p else None
+    overlay = control.prepare(work,ev.SOURCE,p['experiment'],p.get('training_seed'),p['source_step']) if 'experiment' in p else None
     status = cpu_read(work, ev, host, p)
     if overlay:
         status['overlay'] = overlay
@@ -254,6 +276,14 @@ def preflight(work, ev, host, p, record):
 
 
 def run(root, ev, host, p, record):
+    if p.get('transient_checkpoint'):
+        require(p.get('experiment') in control.PROFILE and p['target_step']==8,'unexpected transient output')
+        with tempfile.TemporaryDirectory(prefix='.profile-',dir=root)as scratch:
+            return execute(root,ev,host,p,record,Path(scratch))
+    return execute(root,ev,host,p,record)
+
+
+def execute(root,ev,host,p,record,temp=None):
     mode = p.get('experiment',MODE)
     extra=['--source',p['source_label'],'--step',str(p['target_step'])]
     if 'training_seed' in p:
@@ -273,6 +303,7 @@ def run(root, ev, host, p, record):
         receipt.update(release=status['release'], recipe=status['recipe'], phase='binding',
                        parent_checkpoint=status.get('parent_checkpoint'))
         prefix,env = t.namespace(work,True,ev,host)
+        prefix=profile_mount(prefix,work,temp)
         if 'experiment' in p:
             receipt['overlay'] = status['overlay']
             prefix = control.mount(prefix,work,ev.SOURCE,mode)
@@ -291,14 +322,15 @@ def run(root, ev, host, p, record):
                            timeout=max(1,deadline-time.monotonic()))
         receipt.update(phase='evidence',train_finished_ns=time.time_ns())
         host.write_result(output,receipt)
-        evidence = cpu_read(work,ev,host,p,finished=True)
+        evidence = cpu_read(work,ev,host,p,finished=True,temp=temp)
         require(evidence['recipe'] == status['recipe'], 'training configuration changed')
         receipt.update(evidence)
         if 'experiment' in p:
             receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])
         if mode in control.SEEDED:
             from weaver_run.reference_site.rlinf_compact import matched
-            receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode],mode)
+            receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode],mode,
+                                                  p['source_step'] if mode in control.FOLLOW else None)
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
@@ -328,7 +360,8 @@ def main():
     root = args.output.resolve()
     require(root == args.output and root.parent == ev.HOME/'experiments' and root.name != args.source
             and host.RLINF_COMMIT == ev.COMMIT, 'expected a separate original-site output')
-    record = None if args.source == COLD else source_record(ev,args.source,allow_evidence_retry=True)
+    record = None if args.source == COLD else source_record(ev,args.source,allow_evidence_retry=True,
+                                                            follow=args.mode in control.FOLLOW)
     p = plan(args.source,args.step,record,mode=args.mode,training_seed=args.training_seed)
     if args.check_only:
         with tempfile.TemporaryDirectory(dir=root.parent,prefix='.resume-check-') as scratch:

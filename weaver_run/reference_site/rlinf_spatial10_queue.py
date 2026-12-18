@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
-from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES, SEEDED
+from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES, SEEDED, FOLLOW, PROFILE
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -106,8 +106,11 @@ def submit(
                       and official_source == "261210_tri_grpo_sync41_480k"
                       and meta.get("mode") == "sync512grpo"
                       and meta.get("git_commit") == "a467df425f55ced354edbcdc1c5094f3bad28f42")
-            variant_eval = mode == "official-spatial-checkpoint" and meta.get("mode") in COMPACT_MODES
-            cli.require((legacy or variant_eval or meta.get("mode") in (OFFICIAL_TRAIN_MODE, "official-spatial-resume"))
+            variant_eval = (mode == "official-spatial-checkpoint" and meta.get("mode") in COMPACT_MODES
+                            and meta.get("mode") not in PROFILE)
+            arm = mode.rsplit('-',1)[-1]
+            continuation = mode in FOLLOW and meta.get("mode") in ("spatial10-seed-"+arm,mode)
+            cli.require((legacy or variant_eval or continuation or meta.get("mode") in (OFFICIAL_TRAIN_MODE, "official-spatial-resume"))
                         and meta.get("label") == official_source and meta.get("rlinf_git_commit") == rlinf_commit,
                         "Wrong official checkpoint identity")
     else:

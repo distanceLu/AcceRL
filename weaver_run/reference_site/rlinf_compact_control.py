@@ -20,6 +20,10 @@ SEEDED = {
     'spatial10-seed-terminal4': 'fixed4',
     'spatial10-seed-terminaladaptive': 'adaptive',
 }
+FOLLOW = {'spatial10-follow-'+k:'observe' for k in ('compact','dense')}
+PROFILE = {k.replace('-seed-','-profile-'):p for k,p in SEEDED.items() if not k.endswith(('dense','compact'))}
+SEEDED.update(FOLLOW)
+SEEDED.update(PROFILE)
 MODES = {
     **{k: ('dense' if k.endswith('dense') else 'compact','full_shard') for k in SEEDED},
     SERIES: ('compact','full_shard'),
@@ -43,7 +47,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def prepare(work, source, mode, seed=None):
+def prepare(work, source, mode, seed=None, start=None):
     variant, strategy = MODES[mode]
     spec = importlib.util.spec_from_file_location('weaver_compact_check', FILES/'compact.py')
     core = importlib.util.module_from_spec(spec)
@@ -51,7 +55,8 @@ def prepare(work, source, mode, seed=None):
     hashes = core.preflight(source)
     if mode in SEEDED:
         from weaver_run.reference_site.rlinf_compact import matched
-        return matched.prepare(work,source,mode,seed,hashes,MODES[mode][0],SEEDED[mode])
+        return matched.prepare(work,source,mode,seed,hashes,MODES[mode][0],SEEDED[mode],
+                               start if mode in FOLLOW else None)
     payload = (source/ACTOR).read_bytes()
     require(digest(payload) == ACTOR_SHA, 'unverified upstream actor')
     modules = {name: digest((FILES/name).read_bytes())
@@ -91,6 +96,8 @@ def verify_training(work, mode, steps):
 
 
 def valid_cycles(mode, n):
+    if mode in PROFILE:return n==1
+    if mode in FOLLOW:return n==2
     if mode in SEEDED:
         return 1 <= n <= 2
     return 2 <= n <= 4 if mode == SERIES else n == 1
