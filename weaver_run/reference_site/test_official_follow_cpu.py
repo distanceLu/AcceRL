@@ -4,6 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from weaver_run.reference_site import rlinf_official_resume as r
 from weaver_run.reference_site import rlinf_official_checkpoint_eval as ev
+from weaver_run.reference_site import rlinf_spatial10_queue as queue
+from weaver_run.reference_site.rlinf_compact import terminal
 
 
 class Follow(unittest.TestCase):
@@ -34,6 +36,38 @@ class Follow(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     r.plan('baseline',start+2,other,mode=self.mode,training_seed=401)
         with self.assertRaises(ValueError):r.plan('baseline',10,self.prior(),mode=self.mode,training_seed=401)
+
+    def test_combined_continuation_cannot_silently_drop_terminal(self):
+        for kind,variant in [('terminal4','compact'),('terminal4-dense','dense')]:
+            first='spatial10-seed-'+kind
+            follow='spatial10-follow-'+kind
+            for name in (first,follow):
+                self.assertTrue(terminal.applies(name))
+                self.assertEqual(r.control.MODES[name],(variant,'full_shard'))
+                self.assertEqual(r.control.SEEDED[name],'fixed4')
+                self.assertNotIn(name,r.control.PROFILE)
+            self.assertTrue(r.control.can_follow(first))
+            self.assertTrue(r.control.can_follow(follow))
+            for start in (9,11,13):
+                parent=self.prior(start,kind)
+                plan=r.plan('baseline',start+2,parent,mode=follow,training_seed=401)
+                self.assertEqual(r.checks(plan)['interval'],start+2)
+                self.assertFalse(plan.get('transient_checkpoint',False))
+                with self.assertRaises(ValueError):
+                    r.plan('baseline',start+2,self.prior(start,variant),mode=follow,training_seed=401)
+                self.assertTrue(queue.accepts_checkpoint(follow,parent['mode']))
+                self.assertFalse(queue.accepts_checkpoint(follow,self.prior(start,variant)['mode']))
+
+    def test_transient_sources_blocked_at_queue(self):
+        self.assertEqual(queue.PROFILE,'rlinf_spatial10')
+        for name in r.control.PROFILE:
+            self.assertFalse(queue.accepts_checkpoint('official-spatial-checkpoint',name))
+            self.assertFalse(r.control.can_follow(name))
+        for name in ['spatial10-follow-compact','spatial10-follow-dense','spatial10-seed-window4']:
+            self.assertFalse(terminal.applies(name))
+        self.assertTrue(terminal.applies('spatial10-profile-terminal4'))
+        self.assertTrue(queue.accepts_checkpoint('official-spatial-checkpoint','spatial10-follow-terminal4'))
+        self.assertFalse(queue.accepts_checkpoint('spatial10-follow-terminal4','official-spatial-resume'))
 
     def test_profile_mount_is_separate(self):
         mode='spatial10-profile-window2'

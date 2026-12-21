@@ -54,7 +54,7 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,fol
     require(spec['profile'] == 'rlinf_spatial10'
             and mode not in control.PROFILE
             and (mode in (t.MODE, MODE) or (evaluation and mode in control.MODES)
-                 or (follow and mode in (*control.FOLLOW,'spatial10-seed-dense','spatial10-seed-compact')))
+                 or (follow and control.can_follow(mode)))
             and spec['label'] == sub['label'] == label and spec['output'] == sub['output'] == str(root)
             and spec['job']['submission_id'] == sub['submission_id'] == 'weaver-rlinf-sp10-'+label
             and report['job_id'] == sub['job_id'] and report['job_id']
@@ -189,6 +189,14 @@ def admission(work, model, source, dist, commit, p):
         from rlinf.data.schema.embodied_trajectory import RolloutOutput
         for cls in (EmbodiedFSDPActor, MultiStepRolloutWorker, LiberoEnv, ReconfigureSubprocEnv, RolloutOutput):
             require(cls._weaver_match == (p['experiment'],p['training_seed']), 'matched hook missing')
+        mode=p['experiment']
+        require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==('-terminal' in mode),
+                'incorrect terminal inference path')
+        require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
+                'incorrect reset schedule')
+        if mode in control.FOLLOW:
+            require(LiberoEnv._weaver_reset_stream==(p['training_seed'],p['source_step']),
+                    'environment stream not positioned for continuation')
     status.update(p, mode=p.get('experiment',MODE))
     if p['resume_dir']:
         folder = Path(p['resume_dir'])

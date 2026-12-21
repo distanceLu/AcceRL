@@ -61,7 +61,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py')}
     if start is not None:
         module_hashes['resume_stream.py']=sha((HERE/'resume_stream.py').read_bytes())
-    if mode.replace('-profile-','-seed-') in terminal.MODES:
+    if terminal.applies(mode):
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
@@ -110,7 +110,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
     elif key=='worker':
         from . import seeded_rollout,terminal
         seeded_rollout.install(cls,seed)
-        if mode.replace('-profile-','-seed-') in terminal.MODES:
+        if terminal.applies(mode):
             terminal.install(cls,seed)
     elif key=='reset':
         from . import rollout_schedule
@@ -149,7 +149,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         except Exception as exc:
             result['stream']=dict(valid=False,error=str(exc)[:500])
             result['diagnostics_ok']=False
-    if (mode or '').replace('-profile-','-seed-') in terminal.MODES:
+    if terminal.applies(mode):
         try:
             result['terminal']=terminal.evidence(work,steps)
         except Exception as exc:

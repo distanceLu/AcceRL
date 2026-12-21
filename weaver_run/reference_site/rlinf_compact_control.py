@@ -18,9 +18,11 @@ SEEDED = {
     'spatial10-seed-terminal': 'observe',
     'spatial10-seed-terminal2': 'fixed2',
     'spatial10-seed-terminal4': 'fixed4',
+    'spatial10-seed-terminal4-dense': 'fixed4',
     'spatial10-seed-terminaladaptive': 'adaptive',
 }
-FOLLOW = {'spatial10-follow-'+k:'observe' for k in ('compact','dense')}
+FOLLOW = {'spatial10-follow-'+k:SEEDED['spatial10-seed-'+k]
+          for k in ('compact','dense','terminal4','terminal4-dense')}
 PROFILE = {k.replace('-seed-','-profile-'):p for k,p in SEEDED.items() if not k.endswith(('dense','compact'))}
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
@@ -41,6 +43,11 @@ FILES = Path(__file__).resolve().parent/'rlinf_compact'
 def require(cond, why):
     if not cond:
         raise ValueError(why)
+
+
+def can_follow(source):
+    """A saved paired endpoint must have an exact continuation mode."""
+    return source in FOLLOW or source in {m.replace('-follow-','-seed-') for m in FOLLOW}
 
 
 def digest(data):
