@@ -190,8 +190,12 @@ def admission(work, model, source, dist, commit, p):
         for cls in (EmbodiedFSDPActor, MultiStepRolloutWorker, LiberoEnv, ReconfigureSubprocEnv, RolloutOutput):
             require(cls._weaver_match == (p['experiment'],p['training_seed']), 'matched hook missing')
         mode=p['experiment']
-        require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==('-terminal' in mode),
+        require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==
+                ('-terminal' in mode or mode==control.INTERFERENCE),
                 'incorrect terminal inference path')
+        require(bool(getattr(MultiStepRolloutWorker,'_weaver_interference_infer',False))==
+                bool(getattr(EmbodiedFSDPActor,'_weaver_interference_actor',False))==
+                (mode==control.INTERFERENCE),'unexpected interference hooks')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
         if mode in control.FOLLOW:
@@ -304,6 +308,8 @@ def execute(root,ev,host,p,record,temp=None):
     receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
+    if mode==control.INTERFERENCE:
+        receipt.update(diagnostic_only=True,comparable_training_time=False)
     try:
         host.write_result(output,receipt)
         status = preflight(work,ev,host,p,record)

@@ -52,7 +52,7 @@ def route(key,s):
 
 
 def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
-    from . import seeded_rollout,terminal
+    from . import seeded_rollout,terminal,interference
     check(sha((source/seeded_rollout.MODEL).read_bytes())==seeded_rollout.MODEL_SHA,'policy source changed')
     check(type(seed) is int and 0<seed<=1_000_000,'matched training seed')
     destination=work/'compact'
@@ -65,6 +65,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
+    if mode==interference.MODE:
+        check(variant=='compact' and schedule=='fixed4' and start is None,'invalid probe geometry')
+        original[interference.RUNNER]=interference.SHA
+        overlay[interference.RUNNER]=interference.prepare(destination,source)
+        for name in ('interference.py','interference_actor.py','interference_infer.py','align.py'):
+            module_hashes[name]=sha((HERE/name).read_bytes())
     for key,(rel,cls,digest) in FILES.items():
         raw=(source/rel).read_bytes()
         check(sha(raw)==digest,'unverified upstream '+rel)
@@ -81,8 +87,14 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
                 patches=overlay,training_seed=seed,reset_policy=schedule,routing='env_rank_to_same_actor_rank')
 
 
-def mount(prefix,work,source):
+def mount(prefix,work,source,mode=None):
+    from . import interference
     args=[]
+    if mode==interference.MODE:
+        patch=work/'compact/interference_runner.py'
+        target=source/interference.RUNNER
+        check(patch.is_file()and patch.resolve()==patch and target.resolve()==target,'invalid runner mount')
+        args.extend(['--ro-bind',str(patch),str(target)])
     for key,(rel,_,_) in FILES.items():
         target=source/rel
         overlay=work/'compact'/f'{key}.py'
@@ -92,6 +104,7 @@ def mount(prefix,work,source):
 
 
 def activate(key,cls,mode,seed,variant,schedule,start=None):
+    from . import interference
     check(not hasattr(cls,'_weaver_match'),'matched plugin already active')
     if key=='actor':
         from . import runtime,group_trace
@@ -107,11 +120,17 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
                 torch.manual_seed(seed+self._rank)
             return original(self)
         cls._order_training_batch=seeded_order
+        if mode==interference.MODE:
+            from . import interference_actor
+            interference_actor.install(cls)
     elif key=='worker':
         from . import seeded_rollout,terminal
         seeded_rollout.install(cls,seed)
         if terminal.applies(mode):
             terminal.install(cls,seed)
+        if mode==interference.MODE:
+            from . import interference_infer
+            interference_infer.install(cls)
     elif key=='reset':
         from . import rollout_schedule
         rollout_schedule.install(cls,mode=schedule,seed_base=seed)
@@ -127,7 +146,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
 
 
 def evidence(work,steps,seed,schedule,mode=None,start=None):
-    from . import group_trace,rollout_schedule,seeded_rollout,terminal
+    from . import group_trace,rollout_schedule,seeded_rollout,terminal,interference
     result={}
     for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
                          ('draws',seeded_rollout.evidence,(seed,))]:
@@ -155,4 +174,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         except Exception as exc:
             result['terminal']=dict(valid=False,error=str(exc)[:500])
             result['diagnostics_ok']=False
+    if mode==interference.MODE:
+        result['interference']=interference.evidence(work)
+        check(result['diagnostics_ok'],'missing group, reset or rollout evidence for diagnostic')
     return result

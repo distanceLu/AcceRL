@@ -17,7 +17,8 @@ MODES={'spatial10-seed-terminal','spatial10-seed-terminal2','spatial10-seed-term
 
 def applies(mode):
     # These stages differ in checkpoint retention and stream offset only.
-    return (mode or '').replace('-profile-','-seed-').replace('-follow-','-seed-') in MODES
+    return (mode=='spatial10-profile-interference' or
+            (mode or '').replace('-profile-','-seed-').replace('-follow-','-seed-') in MODES)
 
 
 def _check(ok,message):

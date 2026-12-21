@@ -24,6 +24,8 @@ SEEDED = {
 FOLLOW = {'spatial10-follow-'+k:SEEDED['spatial10-seed-'+k]
           for k in ('compact','dense','terminal4','terminal4-dense')}
 PROFILE = {k.replace('-seed-','-profile-'):p for k,p in SEEDED.items() if not k.endswith(('dense','compact'))}
+INTERFERENCE = 'spatial10-profile-interference'
+PROFILE[INTERFERENCE]='fixed4'
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
 MODES = {
@@ -88,7 +90,7 @@ def mount(prefix, work, source, mode=None):
     require(prefix[0] == 'bwrap' and prefix[-1] == '-Bu', 'unexpected namespace command')
     if mode in SEEDED:
         from weaver_run.reference_site.rlinf_compact import matched
-        return matched.mount(prefix,work,source)
+        return matched.mount(prefix,work,source,mode)
     overlay = work/'compact/actor.py'
     upstream = source/ACTOR
     require(overlay.is_file() and overlay.resolve() == overlay and upstream.resolve() == upstream,
