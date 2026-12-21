@@ -114,6 +114,21 @@ class StaticProbeTests(unittest.TestCase):
         with patch.object(p,'_clients',return_value=set()),patch.object(p,'_apps',return_value={17,18}):
             with self.assertRaises(ValueError):p._idle(None,{'server':{'pid':17}},[])
 
+    def test_query_timeout_rechecks_server_and_requires_fresh_evidence(self):
+        expired=p.subprocess.TimeoutExpired(['nvidia-smi'],8)
+        retries=[]
+        with patch.object(p,'_clients',return_value=set()) as clients,patch.object(
+                p,'_apps',side_effect=[expired,{17}]),patch.object(p.time,'sleep'):
+            p._idle(None,{'server':{'pid':17}},retries)
+            self.assertEqual(clients.call_count,2)
+            self.assertEqual(len(retries),1)
+        with patch.object(p,'_clients',side_effect=[set(),{18}]),patch.object(
+                p,'_apps',side_effect=[expired,{17}]),patch.object(p.time,'sleep'):
+            with self.assertRaises(ValueError):p._idle(None,{'server':{'pid':17}},[])
+        with patch.object(p,'_clients',return_value=set()),patch.object(
+                p,'_apps',side_effect=expired),patch.object(p.time,'sleep'):
+            with self.assertRaises(p.subprocess.TimeoutExpired):p._idle(None,{'server':{'pid':17}},[])
+
     def test_failed_gate_or_missing_probe_is_not_a_measurement(self):
         proc=SimpleNamespace(poll=lambda:0,returncode=0)
         with self.assertRaises(ValueError):

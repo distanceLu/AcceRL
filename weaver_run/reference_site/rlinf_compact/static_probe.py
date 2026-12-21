@@ -105,8 +105,17 @@ def _apps(short):
 
 
 def _idle(short,auth,retries):
-    _check(not _clients(short,auth,retries) and not (_apps(short)-{auth['server']['pid']}),
-           'leased GPUs or server in use')
+    # Driver queries can transiently time out while Ray tears contexts down.
+    # Repeat the complete read-only identity test, never mask another client.
+    for attempt in range(4):
+        try:
+            _check(not _clients(short,auth,retries) and not (_apps(short)-{auth['server']['pid']}),
+                   'leased GPUs or server in use')
+            return
+        except subprocess.TimeoutExpired:
+            if attempt==3:raise
+            retries.append(dict(stage='idle',reason='query_timeout',attempt=attempt+1))
+            time.sleep(2**attempt)
 
 
 def _birth(short,pid,leader):
@@ -260,6 +269,9 @@ def run(work,prefix,argv,env,*,log,timeout):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
+    with (work/'static_witnesses.json').open('xb')as f:
+        f.write(json.dumps(dict(job_id=job_id,snapshots=proof,postcheck_pending=True),
+                           allow_nan=False).encode())
     _idle(short,auth,retries)
     result = dict(valid=True,mps_verified=True,mode=MPS100,job_id=job_id,ipc='pipe-only',
                   server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train']['workers'],
