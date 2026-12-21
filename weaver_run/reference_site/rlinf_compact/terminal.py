@@ -12,12 +12,13 @@ from pathlib import Path
 INTERVAL=128
 MODEL='rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model'
 MODES={'spatial10-seed-terminal','spatial10-seed-terminal2','spatial10-seed-terminal4-dense',
+       'spatial10-seed-fresh4','spatial10-seed-delay4','spatial10-seed-prefetch4',
        'spatial10-seed-terminal4','spatial10-seed-terminaladaptive'}
 
 
 def applies(mode):
     # These stages differ in checkpoint retention and stream offset only.
-    return (mode=='spatial10-profile-interference' or
+    return (mode in ('spatial10-profile-interference','spatial10-profile-interference-mps100') or
             (mode or '').replace('-profile-','-seed-').replace('-follow-','-seed-') in MODES)
 
 

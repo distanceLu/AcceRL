@@ -25,7 +25,11 @@ FOLLOW = {'spatial10-follow-'+k:SEEDED['spatial10-seed-'+k]
           for k in ('compact','dense','terminal4','terminal4-dense')}
 PROFILE = {k.replace('-seed-','-profile-'):p for k,p in SEEDED.items() if not k.endswith(('dense','compact'))}
 INTERFERENCE = 'spatial10-profile-interference'
-PROFILE[INTERFERENCE]='fixed4'
+MPS100 = 'spatial10-profile-interference-mps100'
+PROBES = (INTERFERENCE,MPS100)
+PROFILE.update({m:'fixed4' for m in PROBES})
+LAG = tuple('spatial10-seed-'+k for k in ('fresh4','delay4','prefetch4'))
+SEEDED.update({m:'fixed4' for m in LAG})
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
 MODES = {
@@ -105,6 +109,7 @@ def verify_training(work, mode, steps):
 
 
 def valid_cycles(mode, n):
+    if mode in LAG:return n==2
     if mode in PROFILE:return n==1
     if mode in FOLLOW:return n==2
     if mode in SEEDED:

@@ -1,0 +1,269 @@
+"""Host-only E3 guard. Attach to the queue's existing MPS server at 100/100.
+
+No control command here starts/stops a daemon, changes a cap or modifies a
+client. Keep the GPU namespace and private shm, sharing only the authorized
+pipe. Worker identities come from host ancestry, PID namespace and the MPS
+server's per-client device list. The timed E2a/E2b tags are the two concurrent
+blocks inside this independently launched MPS arm.
+"""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
+
+from .interference import MPS100, PARTIES as PEERS
+
+CONCURRENT = ('E2a','E2b')
+
+
+def _check(ok,why):
+    if not ok:
+        raise ValueError('static MPS probe: '+why)
+
+
+def _read(path):
+    _check(path.resolve(strict=True)==path and path.is_file(),'redirected receipt')
+    return json.loads(path.read_bytes())
+
+
+def _uuid(value):
+    return str(value).lower().removeprefix('gpu-')
+
+
+def _mount(prefix,env,pipe):
+    # The exact unmodified official prefix is independently reconstructed in
+    # _lease. Do not inherit the host's CUDA_VISIBLE_DEVICES inside bwrap.
+    _check(prefix[0]=='bwrap' and prefix[-1]=='-Bu' and '--unshare-pid' in prefix
+           and prefix.count('/dev/shm')==1 and prefix[prefix.index('/dev/shm')-1]=='--tmpfs'
+           and env.get('CUDA_VISIBLE_DEVICES')=='0,1,2,3' and env.get('CUDA_DEVICE_ORDER')=='PCI_BUS_ID'
+           and not any(k.startswith(('CUDA_MPS_','WEAVER_STATIC_')) for k in env),'unexpected private launch')
+    parent = pipe.rsplit('/',1)[0]
+    _check(parent.startswith('/dev/shm/') and pipe==parent+'/pipe' and '..' not in pipe,'pipe location')
+    return ([*prefix[:-2],'--dir',parent,'--bind',pipe,pipe,*prefix[-2:]],
+            dict(env,CUDA_MPS_PIPE_DIRECTORY=pipe,CUDA_MPS_ACTIVE_THREAD_PERCENTAGE='100',
+                 WEAVER_STATIC_PROBE='1'))
+
+
+def _lease(work,prefix,argv,env,short):
+    from weaver_run.reference_site import rlinf_official_resume as resume
+    from weaver_run.reference_site import rlinf_official_eval as ev, rlinf_task0_run as host
+    from weaver_run.reference_site.green_probe_queue import DATABASE
+    root = work.parent
+    _check(work.name=='train1' and work.resolve(strict=True)==work and root.parent==ev.HOME/'experiments'
+           and os.getuid()==1004 and list(host.GPU_UUIDS)==short.mps_agent.GPUS,'unexpected site')
+    job = _read(root/'experiment.json')
+    seed = job['settings']['training_seed']
+    _check(type(seed) is int and 1<=seed<=1000000 and
+           job['settings']==dict(training_seed=seed,source_label='261217_official_s7',target_step=8),
+           'unsupported source')
+    extra = ['--source','261217_official_s7','--step','8','--training-seed',str(seed)]
+    spec,job_id = resume.t.verify_lease(root,ev,host,mode=MPS100,runner=resume.FILE,extra=extra)
+    with closing(sqlite3.connect(DATABASE.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        live = db.execute("SELECT id,state FROM jobs WHERE state IN ('running','blocked')").fetchall()
+    _check(live==[(job_id,'running')] and spec==job,'not exclusive owner')
+    temps = list(root.glob('.profile-*'))
+    _check(len(temps)==1 and not any(temps[0].iterdir()),'expected fresh profile scratch')
+    base,private = resume.t.namespace(work,True,ev,host)
+    expected = resume.control.mount(resume.profile_mount(base,work,temps[0]),work,ev.SOURCE,MPS100)
+    recipe = spec['admission']
+    cmd = [str(ev.SOURCE/'examples/embodiment/train_embodied_agent.py'),'--config-name',resume.t.PRESET,
+           *resume.arguments(work,ev.model_dir(resume.t.SFT),recipe)]
+    _check(recipe['mode']==MPS100 and recipe['transient_checkpoint'] and
+           env==private and list(prefix)==expected and list(argv)==cmd,'official command mismatch')
+    host.check_card_order('\n'.join(_read(root/'gpu_binding.json')['devices']))
+    return job_id
+
+
+def _clients(short,auth,retries):
+    _check(short.mps_agent.mps_authorization(short.MPS_AUTH)==auth,'daemon changed')
+    sid = auth['server']['pid']
+    def query(command):
+        return short.control(command,auth,retries).strip()
+    _check(query('get_server_list').split()==[str(sid)] and
+           float(query('get_default_active_thread_percentage'))==100 and
+           float(query(f'get_active_thread_percentage {sid}'))==100,'server or cap conflict')
+    ids = set(map(int,query(f'get_client_list {sid}').split()))
+    _check(all(pid>1 for pid in ids),'client list invalid')
+    return ids
+
+
+def _apps(short):
+    # Explicit UUID filter on the host. No enumeration of physical GPUs 0-3.
+    gpu = short.mps_agent.GPUS
+    raw = short.mps_agent.query(['nvidia-smi','--id='+','.join(gpu),
+                                 '--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'])
+    pids = set()
+    for row in raw.splitlines():
+        if row.strip():
+            pid,uuid = [x.strip() for x in row.split(',')]
+            _check(uuid in gpu and int(pid)>1,'unexpected compute application')
+            pids.add(int(pid))
+    return pids
+
+
+def _idle(short,auth,retries):
+    _check(not _clients(short,auth,retries) and not (_apps(short)-{auth['server']['pid']}),
+           'leased GPUs or server in use')
+
+
+def _birth(short,pid,leader):
+    """Only the current bwrap process tree can supply measurement clients."""
+    node = pid
+    for _ in range(128):
+        entry = short.mps_agent.identity(node)
+        if not entry or entry['state'] in ('Z','X'):
+            raise ProcessLookupError('exiting client')
+        _check(entry['uid']==os.getuid(),'foreign UID')
+        if node==pid:
+            birth = entry['birth_ticks']
+        if node==leader:
+            break
+        node = entry['ppid']
+        _check(node>1,'foreign process tree')
+    else:
+        raise ValueError('invalid MPS parent chain')
+    proc = Path('/proc')/str(pid)
+    ns = os.readlink(proc/'ns/pid')
+    _check(ns!=os.readlink('/proc/self/ns/pid'),'MPS client outside the private PID namespace')
+    local = next(int(s.split()[-1]) for s in (proc/'status').read_text().splitlines()
+                 if s.startswith('NSpid:'))
+    return local,birth,ns
+
+
+def _workers(ready,owned,devices,uuids):
+    _check(set(ready)==set(PEERS) and len(set(uuids))==4,'missing peers or cards')
+    by_local = {v[0]:pid for pid,v in owned.items()}
+    _check(len(by_local)==len(owned) and len({v[2] for v in owned.values()})==1,'mixed PID namespace')
+    out = []
+    for role,rank in PEERS:
+        rec = ready[role,rank]
+        local = rec['pid']
+        _check(rec['role']==role and rec['rank']==rank and type(local) is int and local in by_local
+               and rec['sm_count']==78 and str(rec['client_cap'])=='100'
+               and _uuid(rec['device'])==_uuid(uuids[rank]),'role, device, client or visible SM mismatch')
+        host = by_local[local]
+        _check({x for x in devices if x[0]==host}=={(host,local,uuids[rank])},
+               'client not registered solely on assigned GPU')
+        out.append(dict(role=role,rank=rank,gpu_index=4+rank,device=uuids[rank],host_pid=host,
+                        pid=local,birth_ticks=owned[host][1],namespace=owned[host][2],
+                        sm_count=78,client_cap_pct=100))
+    _check(len({x['host_pid'] for x in out})==8,'duplicate worker PID')
+    return out
+
+
+def _snapshot(short,auth,retries,leader,ready):
+    """Reject direct CUDA fallback, foreign clients and torn registrations."""
+    sid = auth['server']['pid']
+    start = time.monotonic_ns()
+    ids = _clients(short,auth,retries)
+    _check(len(ids)>=8,'not all workers registered with MPS')
+    owned = {pid:_birth(short,pid,leader) for pid in ids}
+    ps = short.control(f'ps -p {sid}',auth,retries)
+    devices = short.clients_by_device(ps,sid,{k:v[0] for k,v in owned.items()},short.mps_agent.GPUS)
+    _check(not (_apps(short)-ids-{sid}),'non-MPS compute application')
+    workers = _workers(ready,owned,devices,short.mps_agent.GPUS)
+    _check(ids==_clients(short,auth,retries) and
+           all(_birth(short,pid,leader)==v for pid,v in owned.items()),'unstable client snapshot')
+    return dict(start_ns=start,end_ns=time.monotonic_ns(),workers=workers,job_client_count=len(ids))
+
+
+def _overlap(folder,proof):
+    for tag in CONCURRENT:
+        z = proof[tag]
+        for w in z['workers']:
+            role,rank = w['role'],w['rank']
+            report = _read(folder/f'{tag}-{role}-{rank}.json')
+            if role=='actor':
+                begin,end = report['actor']['train_begin_ns'],report['actor']['train_end_ns']
+            else:
+                begin,end = report['infer'][0]['begin_ns'],report['infer'][-1]['finish_ns']
+            _check((report['role'],report['rank'],report['phase'])==(role,rank,tag)
+                   and _uuid(report['device'])==_uuid(w['device'])
+                   and report['start_ns']<=begin<=z['start_ns']<z['end_ns']<=end<=report['end_ns'],
+                   'MPS witness outside concurrent interval')
+
+
+def _monitor(child,folder,short,auth,retries,deadline):
+    proof = {}
+    next_check = 0.
+    while child.poll() is None:
+        now = time.monotonic()
+        if now>=deadline:
+            raise TimeoutError('static diagnostic deadline')
+        if folder.exists():
+            _check(folder.resolve(strict=True)==folder and not any(folder.glob('abort-*.json')),
+                   'invalid probe folder or aborted peer')
+        if not proof:
+            paths = {(role,r):folder/f'warm_train-{role}-{r}.ready' for role,r in PEERS}
+            if all(x.is_file() for x in paths.values()):
+                _check(not (folder/'warm_train.start').exists(),'premature launch')
+                ready = {k:_read(path) for k,path in paths.items()}
+                proof['warm_train'] = _snapshot(short,auth,retries,child.pid,ready)
+                with (folder/'static-approved.flag').open('xb') as f:
+                    f.write(b'100/100')
+            elif now>=next_check:
+                # During initialization only check ownership. Contexts may
+                # legitimately come and go before the timed probe starts.
+                for pid in _clients(short,auth,retries):
+                    try:
+                        _birth(short,pid,child.pid)
+                    except (FileNotFoundError,ProcessLookupError):
+                        pass
+                next_check = now+30
+        else:
+            for tag in CONCURRENT:
+                path = folder/(tag+'.start')
+                if tag not in proof and path.is_file() and time.monotonic_ns()>_read(path)['start']+5_000_000_000:
+                    _check(not any(folder.glob(tag+'-*.json')),'missed MPS timing window')
+                    current = {(role,r):_read(folder/f'{tag}-{role}-{r}.ready') for role,r in PEERS}
+                    _check(current==ready,'role registration changed')
+                    proof[tag] = _snapshot(short,auth,retries,child.pid,current)
+                    _check(proof[tag]['workers']==proof['warm_train']['workers'],'host worker changed')
+        try:
+            child.wait(timeout=.25 if proof else 1.)
+        except subprocess.TimeoutExpired:
+            pass
+    if child.returncode:
+        raise subprocess.CalledProcessError(child.returncode,child.args)
+    _check(set(proof)=={'warm_train',*CONCURRENT},'no complete static MPS measurement')
+    _overlap(folder,proof)
+    return proof
+
+
+def run(work,prefix,argv,env,*,log,timeout):
+    """Launch exactly one approved child and write its verified MPS receipt."""
+    from weaver_run.reference_site import rlinf_spatial_short as short
+    deadline = time.monotonic()+timeout
+    job_id = _lease(work,prefix,argv,env,short)
+    folder,out = work/'interference',work/'static_mps.json'
+    _check(not os.path.lexists(folder) and not os.path.lexists(out),'reused output')
+    auth = short.mps_agent.mps_authorization(short.MPS_AUTH)
+    pipe = Path(short.mps_agent.PIPE)
+    _check(pipe.resolve(strict=True)==pipe and pipe.is_dir() and pipe.stat().st_uid==os.getuid()
+           and auth['pipe']==str(pipe),'invalid authorized pipe')
+    cmd,settings = _mount(prefix,env,str(pipe))
+    retries = []
+    _idle(short,auth,retries)
+    with subprocess.Popen([*cmd,*argv],env=settings,stdout=log,stderr=subprocess.STDOUT) as child:
+        try:
+            proof = _monitor(child,folder,short,auth,retries,deadline)
+        finally:
+            # Only the subprocess we created. Never signal a server or client
+            # selected from the MPS control listing.
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+    _idle(short,auth,retries)
+    result = dict(valid=True,mps_verified=True,mode=MPS100,job_id=job_id,ipc='pipe-only',
+                  server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train']['workers'],
+                  snapshots=proof,control_retries=retries,diagnostic_only=True)
+    with out.open('xb') as f:
+        f.write(json.dumps(result,allow_nan=False).encode())
+    return result

@@ -16,6 +16,8 @@ import statistics
 import time
 
 MODE='spatial10-profile-interference'
+MPS100=MODE+'-mps100'
+PROBES=(MODE,MPS100)
 RUNNER='rlinf/runners/embodied_runner.py'
 SHA='56042d29ce101d74bd31aff026b0220faa64c516f217c453bea65ae5487caff3'
 ANCHOR=('                    self.actor.recv_rollout_trajectories(\n'
@@ -68,7 +70,7 @@ def _await_all(root,files,deadline):
         yield .018
 
 
-def _protocol(root,role,rank,device,probe,begin,finish):
+def _protocol(root,role,rank,device,probe,begin,finish,sm_count=0):
     """All participants use the same phase clock, including each idle peer."""
     _check((role,rank)in PARTIES and root.is_absolute() and root.resolve()==root,'peer or path')
     root.mkdir(exist_ok=True)
@@ -77,7 +79,8 @@ def _protocol(root,role,rank,device,probe,begin,finish):
             deadline=time.monotonic()+720
             stem=f'{tag}-{role}-{rank}'
             begin()
-            _write(root/(stem+'.ready'),dict(device=device))
+            _write(root/(stem+'.ready'),dict(device=device,pid=os.getpid(),sm_count=sm_count,
+                  client_cap=os.getenv('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE'),role=role,rank=rank))
             go=root/(tag+'.start')
             if role=='actor' and rank==0:
                 files=[root/f'{tag}-{who}-{r}.ready'for who,r in PARTIES]
@@ -85,6 +88,8 @@ def _protocol(root,role,rank,device,probe,begin,finish):
                 places=[[json.loads((root/f'{tag}-{who}-{r}.ready').read_bytes())['device']
                          for r in range(4)] for who in ('actor','infer')]
                 _check(len(set(places[0]))==4 and set(places[0])==set(places[1]),'expected one peer per GPU')
+                if tag=='warm_train' and os.getenv('WEAVER_STATIC_PROBE')=='1':
+                    yield from _await_all(root,[root/'static-approved.flag'],deadline)
                 _write(go,dict(start=time.monotonic_ns()+300_000_000))
             yield from _await_all(root,[go],deadline)
             start=json.loads(go.read_bytes())['start']
@@ -127,7 +132,8 @@ def _session(worker,role,probe):
         return dict(peak_allocated=torch.cuda.max_memory_allocated(device),
                     peak_reserved=torch.cuda.max_memory_reserved(device),free=free,total=total)
 
-    return _protocol(root,role,rank,identity,probe,begin,finish)
+    _check((worker._weaver_match[0]==MPS100)==(os.getenv('WEAVER_STATIC_PROBE')=='1'),'MPS scope')
+    return _protocol(root,role,rank,identity,probe,begin,finish,int(props.multi_processor_count))
 
 
 def run_actor(worker,replay):

@@ -9,6 +9,22 @@ from weaver_run.reference_site.rlinf_compact import terminal
 
 
 class Follow(unittest.TestCase):
+    def test_two_cycle_lag_chain(self):
+        p=self.prior(7)
+        p['mode']=r.MODE
+        p['root']=self.root/'261217_official_s7'
+        r.directory(p['root'],7).mkdir(parents=True)
+        for name in r.control.LAG:
+            self.assertTrue(terminal.applies(name))
+            self.assertEqual(r.control.MODES[name],('compact','full_shard'))
+            self.assertEqual(r.control.SEEDED[name],'fixed4')
+            spec=r.plan(p['root'].name,9,p,mode=name,training_seed=401)
+            self.assertEqual(r.checks(spec)['interval'],9)
+            self.assertTrue(spec['save_endpoint_only'])
+            self.assertTrue(queue.accepts_checkpoint('official-spatial-checkpoint',name))
+            with self.assertRaises(ValueError):r.plan(p['root'].name,8,p,mode=name,training_seed=401)
+        self.assertFalse(queue.accepts_checkpoint('official-spatial-checkpoint',r.control.MPS100))
+
     def setUp(self):
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

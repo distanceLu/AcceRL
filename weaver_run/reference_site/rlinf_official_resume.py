@@ -118,9 +118,13 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
                 and report.get('training_seed')==training_seed and report.get('matched',{}).get('diagnostics_ok') is True,
                 'follow requires the verified same-seed arm at a completed two-round boundary')
     if mode in control.PROFILE:require(start==7 and target==8,'single-cycle S7 profile only')
+    if mode in control.LAG:
+        require(start==7 and target==9 and record['mode']==MODE and label=='261217_official_s7',
+                'paired 7 to 9 only')
     return dict(source_label=label, source_step=start, target_step=target,
                 **({'transient_checkpoint':True} if mode in control.PROFILE else {}),
                 **({'save_endpoint_only':True,'stream_origin':7} if mode in control.FOLLOW else {}),
+                **({'save_endpoint_only':True,'lag_protocol':mode} if mode in control.LAG else {}),
                 **({'experiment': mode} if mode in control.MODES else {}),
                 **({'training_seed':training_seed} if mode in control.SEEDED else {}),
                 resume_dir=str(path) if path else None, env_seed=training_seed or 4*start,
@@ -191,11 +195,18 @@ def admission(work, model, source, dist, commit, p):
             require(cls._weaver_match == (p['experiment'],p['training_seed']), 'matched hook missing')
         mode=p['experiment']
         require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==
-                ('-terminal' in mode or mode==control.INTERFERENCE),
+                ('-terminal' in mode or mode in control.PROBES or mode in control.LAG),
                 'incorrect terminal inference path')
         require(bool(getattr(MultiStepRolloutWorker,'_weaver_interference_infer',False))==
                 bool(getattr(EmbodiedFSDPActor,'_weaver_interference_actor',False))==
-                (mode==control.INTERFERENCE),'unexpected interference hooks')
+                (mode in control.PROBES),'unexpected interference hooks')
+        if mode in control.LAG:
+            from rlinf.runners.embodied_runner import EmbodiedRunner
+            require(EmbodiedRunner._weaver_lag_runner==mode and
+                    EmbodiedFSDPActor._weaver_lag_runner_peer==('actor',mode) and
+                    MultiStepRolloutWorker._weaver_lag_runner_peer==('worker',mode) and
+                    bool(EmbodiedFSDPActor._weaver_lag_actor) and bool(MultiStepRolloutWorker._weaver_lag_worker),
+                    'missing runner or policy version audit')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
         if mode in control.FOLLOW:
@@ -308,7 +319,7 @@ def execute(root,ev,host,p,record,temp=None):
     receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
-    if mode==control.INTERFERENCE:
+    if mode in control.PROBES:
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     try:
         host.write_result(output,receipt)
@@ -332,8 +343,12 @@ def execute(root,ev,host,p,record,temp=None):
         receipt.update(phase='training',train_started_ns=time.time_ns())
         host.write_result(output,receipt)
         with (work/'driver.log').open('xb') as log:
-            subprocess.run([*prefix,*argv],env=env,check=True,stdout=log,stderr=subprocess.STDOUT,
-                           timeout=max(1,deadline-time.monotonic()))
+            if mode==control.MPS100:
+                from weaver_run.reference_site.rlinf_compact import static_probe
+                receipt['static_mps']=static_probe.run(work,prefix,argv,env,log=log,timeout=max(1,deadline-time.monotonic()))
+            else:
+                subprocess.run([*prefix,*argv],env=env,check=True,stdout=log,stderr=subprocess.STDOUT,
+                               timeout=max(1,deadline-time.monotonic()))
         receipt.update(phase='evidence',train_finished_ns=time.time_ns())
         host.write_result(output,receipt)
         evidence = cpu_read(work,ev,host,p,finished=True,temp=temp)
