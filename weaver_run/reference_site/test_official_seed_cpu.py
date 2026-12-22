@@ -99,6 +99,25 @@ class MatchedSeed(unittest.TestCase):
         self.assertFalse(x['groups']['valid'])
         self.assertFalse(x['draws']['valid'])
 
+    def test_camera_alignment_only_in_disposable_profile(self):
+        name=r.control.variants.CALIBRATE
+        root=self.root/'261217_official_s7'
+        r.directory(root,7).mkdir(parents=True)
+        parent=dict(self.parent,mode=r.MODE,root=root)
+        p=r.plan(root.name,8,parent,mode=name,training_seed=401)
+        self.assertTrue(p['transient_checkpoint'])
+        self.assertFalse(queue.accepts_checkpoint('official-spatial-checkpoint',name))
+        self.assertIn('+env.train.skip_intermediate_renders=true',r.arguments(self.root,'model',p))
+        cfg=config(self.root,'model')
+        cfg.runner.update(max_steps=8,resume_dir=str(r.directory(root,7)),save_interval=1)
+        cfg.env.train.seed=cfg.actor.seed=401
+        with self.assertRaises(ValueError):r.t.recipe(cfg,self.root,'model',**r.checks(p))
+        cfg.env.train['skip_intermediate_renders']=True
+        self.assertTrue(r.t.recipe(cfg,self.root,'model',**r.checks(p))['skip_intermediate_renders'])
+        cfg.env.eval['skip_intermediate_renders']=True
+        with self.assertRaises(ValueError):r.t.recipe(cfg,self.root,'model',**r.checks(p))
+        with self.assertRaises(ValueError):r.plan(root.name,9,parent,mode=name,training_seed=401)
+
     def test_seeded_trajectory_gates(self):
         for name in r.control.SEEDED:
             for i in (1,2):

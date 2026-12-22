@@ -118,6 +118,8 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
                 and report.get('training_seed')==training_seed and report.get('matched',{}).get('diagnostics_ok') is True,
                 'follow requires the verified same-seed arm at a completed two-round boundary')
     if mode in control.PROFILE:require(start==7 and target==8,'single-cycle S7 profile only')
+    if mode==control.variants.CALIBRATE:
+        require(label=='261217_official_s7' and record['mode']==MODE,'calibration requires the S7 reference')
     if mode in control.LAG:
         require(start==7 and target==9 and record['mode']==MODE and label=='261217_official_s7',
                 'paired 7 to 9 only')
@@ -141,6 +143,8 @@ def arguments(work, model, p):
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
     if 'training_seed' in p:
         base.append('actor.seed='+str(p['training_seed']))
+    if p.get('experiment')==control.variants.CALIBRATE:
+        base.append('+env.train.skip_intermediate_renders=true')
     if checks(p)['sharding'] == 'shard_grad_op':
         base.append('actor.fsdp_config.sharding_strategy=shard_grad_op')
     return base
@@ -150,7 +154,8 @@ def checks(p):
     sharding = control.MODES[p['experiment']][1] if 'experiment' in p else 'full_shard'
     interval=p['target_step'] if p.get('save_endpoint_only') else 1
     return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=interval, sharding=sharding,
-                actor_seed=p.get('training_seed',1234))
+                actor_seed=p.get('training_seed',1234),
+                **({'end_frame':True} if p.get('experiment')==control.variants.CALIBRATE else {}))
 
 
 def inspect_step(folder, model, step, *, full):
@@ -194,6 +199,8 @@ def admission(work, model, source, dist, commit, p):
         for cls in (EmbodiedFSDPActor, MultiStepRolloutWorker, LiberoEnv, ReconfigureSubprocEnv, RolloutOutput):
             require(cls._weaver_match == (p['experiment'],p['training_seed']), 'matched hook missing')
         mode=p['experiment']
+        require(bool(EmbodiedFSDPActor._weaver_probe_balance)==(mode==control.variants.CALIBRATE),
+                'incorrect migration probe')
         require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==
                 ('-terminal' in mode or mode in control.PROBES or mode in control.LAG),
                 'incorrect terminal inference path')
@@ -325,7 +332,7 @@ def execute(root,ev,host,p,record,temp=None):
     receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
-    if mode in control.PROBES:
+    if mode in control.PROBES or mode==control.variants.CALIBRATE:
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     try:
         host.write_result(output,receipt)

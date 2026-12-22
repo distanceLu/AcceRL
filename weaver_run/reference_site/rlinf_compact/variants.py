@@ -20,6 +20,8 @@ LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
 BALANCE = {name for name,(_,_,_,use) in EXPERIMENTS.items() if use}
+CALIBRATE = 'spatial10-profile-terminal4-frame-align'
+BALANCE.add(CALIBRATE)
 
 
 def protocol(name):

@@ -354,7 +354,7 @@ def _observe_real_update(actor, params, grid, steps, a, b, emit):
     actor.optimizer.register_step_post_hook(audit)
 
 
-def probe(actor, dense, packed, emit, train_micro_batch, indices):
+def probe(actor, dense, packed, emit, train_micro_batch, indices, *, migration=None):
     """Called once from _global_batches, before the live optimizer step."""
     optimizer = actor.optimizer
     params = [p for g in optimizer.param_groups for p in g["params"]]
@@ -363,7 +363,13 @@ def probe(actor, dense, packed, emit, train_micro_batch, indices):
                   limits=LIMITS.copy(), failures=[])
     try:
         steps = grid.local(lambda: _check_optimizer(actor, params, grid), "optimizer")
-        inputs = grid.local(lambda: _validate(dense, packed, indices), "input")
+        if migration is None:
+            inputs = grid.local(lambda: _validate(dense, packed, indices), "input")
+            control, repeat, candidate = "dense", "dense_repeat", "compact"
+        else:
+            inputs = migration.prepare(dense, packed, grid)
+            control, repeat, candidate = "unbalanced", "unbalanced_repeat", "balanced"
+            report["comparison"] = "local_compact_vs_balanced_compact"
         emit(dict(event="alignment_input", rank=grid.rank, **inputs))
         names = {p: name for name, p in actor.model.named_parameters()}
         shards = grid.local(lambda: [names[p] for p in params], "parameter names")
@@ -373,7 +379,7 @@ def probe(actor, dense, packed, emit, train_micro_batch, indices):
                    "optimizer parameter counts differ across ranks")
         replay = _Replay(actor.model, grid.device)
         try:
-            for label, batches in (("dense", dense), ("dense_repeat", dense), ("compact", packed)):
+            for label, batches in ((control, dense), (repeat, dense), (candidate, packed)):
                 grid.local(replay.restore, "reset buffers and RNG")
                 current, logprobs = _measure(
                     actor, batches, inputs["rows"], train_micro_batch, grid)
@@ -382,25 +388,26 @@ def probe(actor, dense, packed, emit, train_micro_batch, indices):
                            "missing or non-contiguous FSDP gradients")
                 gradients = [p.grad.detach() for p in params]
                 current["gradient_dtype"] = str(gradients[0].dtype)
-                if label == "dense":
+                if label == control:
                     original_grad = [g.clone() for g in gradients]
                     original_logprobs = logprobs
                 else:
-                    key = "aa" if label == "dense_repeat" else "ab"
+                    key = "aa" if label == repeat else "ab"
+                    reference = migration.matched(original_logprobs,grid) if migration is not None and key=="ab" else original_logprobs
                     report[key] = dict(gradient=_compare(grid, original_grad, gradients),
-                                       logprobs=_compare(grid, [original_logprobs], [logprobs]))
+                                       logprobs=_compare(grid, [reference], [logprobs]))
                 norm = actor._strategy.clip_grad_norm_(model=actor.model)
                 grid.check(math.isfinite(norm) and norm > 0., "nonfinite or zero gradient")
                 current["unclipped_grad_norm"] = float(norm)
                 shadow = grid.local(lambda: _shadow_step(optimizer, params), "shadow AdamW")
                 del gradients
-                if label == "dense":
+                if label == control:
                     original_update = shadow
                 else:
                     report[key]["update"] = _compare(grid, original_update, shadow, params)
-                    why = _gate(report["dense"], current, report[key])
+                    why = _gate(report[control], current, report[key])
                     report["failures"].extend(key + "/" + k for k in why)
-                    if label == "dense_repeat":
+                    if label == repeat:
                         del shadow
                 emit(dict(event="alignment_phase", rank=grid.rank, phase=label, **current))
         finally:

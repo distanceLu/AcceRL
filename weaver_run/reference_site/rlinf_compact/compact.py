@@ -184,13 +184,14 @@ def _digest(t):
     return hashlib.sha256(t.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
 
 
-def install(actor_cls, mode, emit, *, balance_rows=False):
+def install(actor_cls, mode, emit, *, balance_rows=False, probe_balance=False):
     """Patch only the pinned, explicitly selected synchronous GRPO actor."""
     import torch
     from rlinf.utils.nested_dict_process import select_nested_rows, split_dict_to_chunk
 
     _check(mode in MODES and callable(emit) and (not balance_rows or mode == 'compact'),
            "invalid install options")
+    _check(not probe_balance or balance_rows, "probe requires redistribution")
     _check(not hasattr(actor_cls, "_weaver_compact_mode"), "already installed")
     order = actor_cls._order_training_batch
     batches = actor_cls._global_batches
@@ -265,6 +266,15 @@ def install(actor_cls, mode, emit, *, balance_rows=False):
                 from .align import probe
                 probe(self, dense, physical, emit, train.__get__(self), indices)
                 self._weaver_probed = True
+            if probe_balance and i == 0 and not getattr(self, "_weaver_probed", False):
+                from .align import probe
+                from .migration import Layout
+                with _rank_gate(self, "alignment reference"):
+                    reference, _ = pack(batch, selected, counts)
+                    local = split_dict_to_chunk(reference,len(reference['loss_mask']) // MICRO)
+                probe(self, local, physical, emit, train.__get__(self), None, migration=Layout(counts))
+                self._weaver_probed = True
+                del local, reference
             self._weaver_physical_rows = len(indices)
             self._weaver_finite = True
             try:

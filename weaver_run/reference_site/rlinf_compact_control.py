@@ -34,6 +34,7 @@ _spec = importlib.util.spec_from_file_location('spatial_variants',FILES/'variant
 variants = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(variants)
 LAG = variants.LAG
+PROFILE[variants.CALIBRATE]='fixed4'
 SEEDED.update({m:'fixed4' for m in LAG})
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
@@ -139,9 +140,15 @@ def evidence(work, mode, expected_actions):
         require(all(e['rank'] == rank and e['experiment_variant'] == variant
                     and e['sharding'] == strategy for e in events), 'wrong actor identity')
         probes = [e for e in events if e['event'] in ('alignment','alignment_actual')]
-        if variant == 'align':
+        if variant == 'align' or mode==variants.CALIBRATE:
             require([e['event'] for e in probes] == ['alignment','alignment_actual'] and
                     all(e['passed'] is True for e in probes), 'alignment unconfirmed')
+            if mode==variants.CALIBRATE:
+                require(probes[0]['comparison']=='local_compact_vs_balanced_compact'
+                        and probes[0]['verified_input_rows'] and probes[0]['rank_moved_total']>0
+                        and probes[0]['unbalanced']['valid_actions']==probes[0]['balanced']['valid_actions']
+                        and probes[0]['ab']['logprobs']['count']==7*probes[0]['balanced']['valid_actions'],
+                        'incomplete inter-rank alignment evidence')
         else:
             require(not probes, 'probe included in timing run')
         batches = [e for e in events if e['event'] == 'batch']
@@ -189,6 +196,6 @@ def evidence(work, mode, expected_actions):
     if variant == 'dense':
         require(counts['original_rows'] == counts['physical_rows'], 'dense control lost rows')
     return dict(**counts, micro_batches_per_rank=widths[0], variant=variant, sharding=strategy,
-                diagnostic=variant=='align', metric_buckets='physical_micro_batches',
+                diagnostic=variant=='align' or mode==variants.CALIBRATE, metric_buckets='physical_micro_batches',
                 **({'cycles':cycles} if mode==SERIES or mode in SEEDED else {}),
                 rank_log_sha256=[digest(p.read_bytes()) for p in paths])

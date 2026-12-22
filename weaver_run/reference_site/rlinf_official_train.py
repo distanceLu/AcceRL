@@ -35,10 +35,12 @@ def overrides(work, model):
 
 
 def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, sharding='full_shard',
-           actor_seed=1234):
+           actor_seed=1234, end_frame=False):
     """Check both CPU Hydra composition and the trainer's saved TensorBoard config."""
     e, m, a, sp = cfg.env.train, cfg.actor.model, cfg.algorithm, cfg.rollout.sampling_params
     r, fs = cfg.runner, cfg.actor.fsdp_config
+    require(e.get('skip_intermediate_renders',False) is end_frame and
+            not cfg.env.eval.get('skip_intermediate_renders',False),'unexpected camera observations')
     require(r.task_type == 'embodied' and not r.only_eval and r.max_steps == target and r.max_epochs >= target
             and r.resume_dir == resume and r.ckpt_path is None and r.val_check_interval < 0 and r.save_interval == interval
             and r.logger.experiment_name == NAME and r.logger.log_path == str(work/'results')
@@ -75,7 +77,8 @@ def recipe(cfg, work, model, *, target=1, resume=None, env_seed=0, interval=25, 
     return dict(tasks=10, envs=e.total_num_envs, rollout_epoch=e.rollout_epoch, trajectories=trials,
                 groups=trials//e.group_size, nominal_actions=slots, global_batch=cfg.actor.global_batch_size,
                 micro_batch=cfg.actor.micro_batch_size, outer_steps=1,
-                optimizer_steps=slots//m.num_action_chunks//cfg.actor.global_batch_size)
+                optimizer_steps=slots//m.num_action_chunks//cfg.actor.global_batch_size,
+                **({'skip_intermediate_renders':True} if end_frame else {}))
 
 
 def cpu_guard(work, model, source, distro, commit, *, arguments=None, checks=None):

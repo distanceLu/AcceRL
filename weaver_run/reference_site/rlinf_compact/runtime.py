@@ -5,9 +5,9 @@ from pathlib import Path
 import time
 
 
-def activate(cls, variant, strategy, *, balance_rows=False):
+def activate(cls, variant, strategy, *, balance_rows=False, probe_balance=False):
     from .compact import install
-    if variant == 'align':
+    if variant == 'align' or probe_balance:
         from .align import probe  # Check dependencies in the CPU namespace, before collecting trajectories.
         assert callable(probe)
     if getattr(cls, '_weaver_compact', None) is not None:
@@ -40,6 +40,7 @@ def activate(cls, variant, strategy, *, balance_rows=False):
         with (directory/f'rank{rank}.jsonl').open('a',encoding='utf-8') as log:
             log.write(json.dumps(payload,allow_nan=False)+'\n')
 
-    install(cls, variant, emit, balance_rows=balance_rows)
+    install(cls, variant, emit, balance_rows=balance_rows,probe_balance=probe_balance)
+    cls._weaver_probe_balance = probe_balance
     cls._weaver_compact = (variant, strategy)
     cls._weaver_balance_rows = balance_rows
