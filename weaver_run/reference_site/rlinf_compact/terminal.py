@@ -8,11 +8,12 @@ own keyed CUDA RNG. Do not activate on a generic unseeded rollout worker.
 from functools import wraps
 import json
 from pathlib import Path
+from .variants import LAG
 
 INTERVAL=128
 MODEL='rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model'
 MODES={'spatial10-seed-terminal','spatial10-seed-terminal2','spatial10-seed-terminal4-dense',
-       'spatial10-seed-fresh4','spatial10-seed-delay4','spatial10-seed-prefetch4',
+       *LAG,
        'spatial10-seed-terminal4','spatial10-seed-terminaladaptive'}
 
 

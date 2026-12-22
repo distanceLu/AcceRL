@@ -265,28 +265,36 @@ def _weighted(rows):
     return result
 
 
-def _verify_update(row, batch, source, mode, rank, step, index):
+def _verify_update(row, batch, source, mode, rank, step, index, balanced=False):
     before = 4 * (step - 1) + index
     _check(row['index'] == index and row['actor_version'] == step - 1 and
            row['behavior_version'] == _version(mode, step) and
            (row['adam_before'], row['adam_after']) == (before, before + 1) and
            row['start_ns'] <= row['last_micro_ns'] <= row['end_ns'], 'invalid actor clock')
+    _check(('exchange' in batch) == balanced, 'unexpected exchange mode')
+    before_exchange = after_exchange = dict(actions=row['valid_actions'], logp=row['valid_logp_sha256'])
+    if balanced:
+        before_exchange = batch['exchange']['source']
+        after_exchange = batch['exchange']['target']
     _check(row['source_logp_sha256'] == _sha(source.encode()) and
-           row['valid_logp_sha256'] == row['consumed_logp_sha256'] and
+           row['valid_logp_sha256'] == before_exchange['logp'] and
+           row['valid_actions'] == before_exchange['actions'] and
+           row['consumed_logp_sha256'] == after_exchange['logp'] and
+           batch['valid_actions'] == after_exchange['actions'] and
            len(row['valid_logp_sha256']) == 64, 'behavior logp changed')
     _check((batch['rank'], batch['training_round'], batch['index'], batch['original_rows']) ==
            (rank, step - 7, index, 4096) and
-           all(row[k] == batch[k] for k in ('old_logp_sha256', 'order_sha256', 'mask_sha256', 'valid_actions')),
+           all(row[k] == batch[k] for k in ('old_logp_sha256', 'order_sha256', 'mask_sha256')),
            'actor partition or probability mismatch')
     micro = row['micro']
     _check(0 < len(micro) == batch['micro_batches'] and len(micro) * 32 == batch['physical_rows'] and
-           sum(m['valid_actions'] for m in micro) == row['valid_actions'] and
+           sum(m['valid_actions'] for m in micro) == after_exchange['actions'] and
            all(type(m['valid_actions']) is int and 0 <= m['valid_actions'] <= 256 and
                math.isfinite(m['approx_kl']) and 0 <= m['clip_fraction'] <= 1 for m in micro),
            'invalid per-microbatch statistics')
 
 
-def _audit(work, steps, mode):
+def _audit(work, steps, mode, balanced=False):
     """CPU-only validation, returning per-update and per-step token means."""
     work = Path(work)
     _check(mode in MODES and [x['step'] for x in steps] == [8, 9], 'requires exactly S8 and S9')
@@ -308,7 +316,11 @@ def _audit(work, steps, mode):
         for u in range(4):
             part = [stream[u] for stream in per_rank]
             for r, row in enumerate(part):
-                _verify_update(row, compact[r][4 * (step - 8) + u], draws[step, r], mode, r, step, u)
+                _verify_update(row, compact[r][4 * (step - 8) + u], draws[step, r], mode, r, step, u, balanced)
+            if balanced:
+                from .balance import verify
+                group = [v[4*(step-8)+u] for v in compact]
+                verify([v['exchange'] for v in group], [v['selected_rows'] for v in group], group[0]['physical_rows'])
             _check(len({len(x['micro']) for x in part}) == 1, 'rank microbatch counts differ')
             before = part[0]['adam_before']
             summary = _weighted([m for x in part for m in x['micro']])
@@ -331,9 +343,9 @@ def _audit(work, steps, mode):
                 clock='time.time_ns', log_sha256=hashes)
 
 
-def evidence(work, steps, mode):
+def evidence(work, steps, mode, *, balanced=False):
     """Failed post-training diagnostics exclude the run but retain its checkpoint."""
     try:
-        return _audit(work, steps, mode)
+        return _audit(work, steps, mode, balanced)
     except Exception as exc:
         return dict(valid=False, mode=mode, cycles=[], errors=[f'{type(exc).__name__}: {exc}'[:500]])

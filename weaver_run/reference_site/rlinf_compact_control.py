@@ -28,7 +28,12 @@ INTERFERENCE = 'spatial10-profile-interference'
 MPS100 = 'spatial10-profile-interference-mps100'
 PROBES = (INTERFERENCE,MPS100)
 PROFILE.update({m:'fixed4' for m in PROBES})
-LAG = tuple('spatial10-seed-'+k for k in ('fresh4','delay4','prefetch4'))
+# This file also loads by path inside the isolated upstream CPU validator.
+FILES = Path(__file__).resolve().parent/'rlinf_compact'
+_spec = importlib.util.spec_from_file_location('spatial_variants',FILES/'variants.py')
+variants = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(variants)
+LAG = variants.LAG
 SEEDED.update({m:'fixed4' for m in LAG})
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
@@ -43,7 +48,6 @@ MODES = {
 }
 ACTOR = 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
 ACTOR_SHA = '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'
-FILES = Path(__file__).resolve().parent/'rlinf_compact'
 
 
 def require(cond, why):
@@ -128,6 +132,7 @@ def evidence(work, mode, expected_actions):
     require(valid_cycles(mode,len(actions)), 'unexpected experiment length')
     cycles = [dict(counts) for _ in actions]
     widths = []
+    transport = [[] for _ in range(4*len(actions))]
     for rank,path in enumerate(paths):
         require(path.resolve() == path, 'redirected receipt')
         events = [json.loads(line) for line in path.read_bytes().splitlines()]
@@ -150,6 +155,14 @@ def evidence(work, mode, expected_actions):
             require(rounds[0]==first_round,'inconsistent initial training round')
         widths.append([b['micro_batches'] for b in batches])
         for index,b in enumerate(batches):
+            require(('exchange' in b)==(mode in variants.BALANCE),'unexpected row transport')
+            if 'exchange' in b:
+                rec=b['exchange']
+                require(rec['target']['rows']==b['live_rows'] and rec['target']['actions']==b['valid_actions']
+                        and rec['source']['rows']==b['selected_rows']==b['rank_counts'][rank]
+                        and b['pad_rows']==b['physical_rows']-b['live_rows'] and b['exchange_s']>=0,
+                        'mismatched transported row counts')
+                transport[index].append(b)
             require(b['original_rows']==4096 and 0<=b['live_rows']<=b['physical_rows']<=4096
                     and b['physical_rows']==32*b['micro_batches'] and b['micro_batches']>=1
                     and b['live_rows']<=b['valid_actions']<=8*b['live_rows'],
@@ -161,6 +174,18 @@ def evidence(work, mode, expected_actions):
     require([c['valid_actions'] for c in cycles]==actions, 'masks disagree with rollout data')
     for i,c in enumerate(cycles):
         c['micro_batches_per_rank']=widths[0][4*i:4*i+4]
+        if mode in variants.BALANCE:
+            from weaver_run.reference_site.rlinf_compact.balance import verify
+            details=[]
+            for pack in transport[4*i:4*i+4]:
+                sizes=[x['selected_rows']for x in pack]
+                require(all(x['rank_counts']==sizes for x in pack),'source rank counts disagree')
+                records=[x['exchange']for x in pack]
+                moved=verify(records,sizes,pack[0]['physical_rows'])
+                details.append(dict(source_rows=sizes,target_rows=[x['live_rows']for x in pack],
+                    moved=moved,bytes=moved*records[0]['row_bytes'],seconds=max(x['exchange_s']for x in pack),
+                    original_micro_batches=max(1,(max(sizes)+31)//32)))
+            c['balance']=details
     if variant == 'dense':
         require(counts['original_rows'] == counts['physical_rows'], 'dense control lost rows')
     return dict(**counts, micro_batches_per_rank=widths[0], variant=variant, sharding=strategy,

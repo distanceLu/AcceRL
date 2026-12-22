@@ -1,0 +1,26 @@
+"""Only admitted combinations. Transport never changes a sample's Adam update."""
+FRESH = 'spatial10-seed-fresh4'
+DELAY = 'spatial10-seed-delay4'
+PREFETCH = 'spatial10-seed-prefetch4'
+# Base runner, use the existing MPS service, limit OFT to live slots, balance Actor.
+EXPERIMENTS = {
+    PREFETCH+'-mps':              (PREFETCH, True, False, False),
+    PREFETCH+'-mps-live':         (PREFETCH, True, True, False),
+    PREFETCH+'-mps-live-balance': (PREFETCH, True, True, True),
+    PREFETCH+'-mps-balance':      (PREFETCH, True, False, True),
+    PREFETCH+'-live':             (PREFETCH, False, True, False),
+    PREFETCH+'-live-balance':     (PREFETCH, False, True, True),
+    FRESH+'-live':                (FRESH, False, True, False),
+    FRESH+'-balance':             (FRESH, False, False, True),
+    FRESH+'-live-balance':        (FRESH, False, True, True),
+    DELAY+'-live':                (DELAY, False, True, False),
+    DELAY+'-live-balance':        (DELAY, False, True, True),
+}
+LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
+MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
+LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
+BALANCE = {name for name,(_,_,_,use) in EXPERIMENTS.items() if use}
+
+
+def protocol(name):
+    return EXPERIMENTS[name][0] if name in EXPERIMENTS else name

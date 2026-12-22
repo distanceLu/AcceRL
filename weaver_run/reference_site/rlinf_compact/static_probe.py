@@ -15,6 +15,7 @@ import time
 from contextlib import closing
 
 from .interference import MPS100, PARTIES as PEERS
+from .variants import MPS
 
 CONCURRENT = ('E2a','E2b')
 
@@ -47,7 +48,7 @@ def _mount(prefix,env,pipe):
                  WEAVER_STATIC_PROBE='1'))
 
 
-def _lease(work,prefix,argv,env,short):
+def _lease(work,prefix,argv,env,short,mode=MPS100):
     from weaver_run.reference_site import rlinf_official_resume as resume
     from weaver_run.reference_site import rlinf_official_eval as ev, rlinf_task0_run as host
     from weaver_run.reference_site.green_probe_queue import DATABASE
@@ -55,23 +56,29 @@ def _lease(work,prefix,argv,env,short):
     _check(work.name=='train1' and work.resolve(strict=True)==work and root.parent==ev.HOME/'experiments'
            and os.getuid()==1004 and list(host.GPU_UUIDS)==short.mps_agent.GPUS,'unexpected site')
     job = _read(root/'experiment.json')
+    _check(mode==MPS100 or mode in MPS,'unsupported job')
+    profile = mode==MPS100
+    step = 8 if profile else 9
     seed = job['settings']['training_seed']
     _check(type(seed) is int and 1<=seed<=1000000 and
-           job['settings']==dict(training_seed=seed,source_label='261217_official_s7',target_step=8),
+           job['settings']==dict(training_seed=seed,source_label='261217_official_s7',target_step=step),
            'unsupported source')
-    extra = ['--source','261217_official_s7','--step','8','--training-seed',str(seed)]
-    spec,job_id = resume.t.verify_lease(root,ev,host,mode=MPS100,runner=resume.FILE,extra=extra)
+    extra = ['--source','261217_official_s7','--step',str(step),'--training-seed',str(seed)]
+    spec,job_id = resume.t.verify_lease(root,ev,host,mode=mode,runner=resume.FILE,extra=extra)
     with closing(sqlite3.connect(DATABASE.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
         live = db.execute("SELECT id,state FROM jobs WHERE state IN ('running','blocked')").fetchall()
     _check(live==[(job_id,'running')] and spec==job,'not exclusive owner')
     temps = list(root.glob('.profile-*'))
-    _check(len(temps)==1 and not any(temps[0].iterdir()),'expected fresh profile scratch')
+    _check((len(temps)==1 and not any(temps[0].iterdir())) if profile else not temps,
+           'unexpected transient checkpoint layout')
     base,private = resume.t.namespace(work,True,ev,host)
-    expected = resume.control.mount(resume.profile_mount(base,work,temps[0]),work,ev.SOURCE,MPS100)
+    expected = resume.control.mount(resume.profile_mount(base,work,temps[0] if profile else None),
+                                    work,ev.SOURCE,mode)
     recipe = spec['admission']
     cmd = [str(ev.SOURCE/'examples/embodiment/train_embodied_agent.py'),'--config-name',resume.t.PRESET,
            *resume.arguments(work,ev.model_dir(resume.t.SFT),recipe)]
-    _check(recipe['mode']==MPS100 and recipe['transient_checkpoint'] and
+    _check(recipe['mode']==mode and bool(recipe.get('transient_checkpoint'))==profile and
+           (profile or (recipe['save_endpoint_only'] and recipe['lag_protocol']==mode)) and
            env==private and list(prefix)==expected and list(argv)==cmd,'official command mismatch')
     host.check_card_order('\n'.join(_read(root/'gpu_binding.json')['devices']))
     return job_id
@@ -242,12 +249,13 @@ def _monitor(child,folder,short,auth,retries,deadline):
     return proof
 
 
-def run(work,prefix,argv,env,*,log,timeout):
+def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
     """Launch exactly one approved child and write its verified MPS receipt."""
     from weaver_run.reference_site import rlinf_spatial_short as short
     deadline = time.monotonic()+timeout
-    job_id = _lease(work,prefix,argv,env,short)
-    folder,out = work/'interference',work/'static_mps.json'
+    job_id = _lease(work,prefix,argv,env,short,mode)
+    profile = mode==MPS100
+    folder,out = work/('interference' if profile else 'joint_clients'),work/'static_mps.json'
     _check(not os.path.lexists(folder) and not os.path.lexists(out),'reused output')
     auth = short.mps_agent.mps_authorization(short.MPS_AUTH)
     pipe = Path(short.mps_agent.PIPE)
@@ -258,7 +266,11 @@ def run(work,prefix,argv,env,*,log,timeout):
     _idle(short,auth,retries)
     with subprocess.Popen([*cmd,*argv],env=settings,stdout=log,stderr=subprocess.STDOUT) as child:
         try:
-            proof = _monitor(child,folder,short,auth,retries,deadline)
+            if profile:
+                proof = _monitor(child,folder,short,auth,retries,deadline)
+            else:
+                from .joint_mps import monitor
+                proof = monitor(child,folder,short,auth,retries,deadline)
         finally:
             # Only the subprocess we created. Never signal a server or client
             # selected from the MPS control listing.
@@ -273,9 +285,9 @@ def run(work,prefix,argv,env,*,log,timeout):
         f.write(json.dumps(dict(job_id=job_id,snapshots=proof,postcheck_pending=True),
                            allow_nan=False).encode())
     _idle(short,auth,retries)
-    result = dict(valid=True,mps_verified=True,mode=MPS100,job_id=job_id,ipc='pipe-only',
-                  server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train']['workers'],
-                  snapshots=proof,control_retries=retries,diagnostic_only=True)
+    result = dict(valid=True,mps_verified=True,mode=mode,job_id=job_id,ipc='pipe-only',
+                  server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train' if profile else 'early']['workers'],
+                  snapshots=proof,control_retries=retries,diagnostic_only=profile)
     with out.open('xb') as f:
         f.write(json.dumps(result,allow_nan=False).encode())
     return result

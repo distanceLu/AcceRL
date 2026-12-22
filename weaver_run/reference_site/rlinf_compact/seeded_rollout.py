@@ -118,10 +118,16 @@ def install(cls,seed):
         actual = torch.cuda.initial_seed()
         _check(actual==expected,'CUDA seed readback mismatch')
         before = _hash(torch.cuda.get_rng_state().numpy())
-        result = call()
+        live_row = None
+        if getattr(self,'_weaver_live',False):
+            from .live import predict as restricted
+            result,live_row = restricted(self,request,trace,rank,e,c,call)
+        else:
+            result = call()
         after = _hash(torch.cuda.get_rng_state().numpy())
         _check(before!=after and torch.cuda.initial_seed()==actual,'policy did not advance requested CUDA stream')
         event = dict(source=rank,epoch=e,chunk=c,applied=actual,before=before,after=after)
+        if live_row is not None:event['live']=live_row
         trace['draws'].append(event)
         try:
             _record_outputs(event,result[1])

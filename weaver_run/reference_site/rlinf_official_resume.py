@@ -202,11 +202,17 @@ def admission(work, model, source, dist, commit, p):
                 (mode in control.PROBES),'unexpected interference hooks')
         if mode in control.LAG:
             from rlinf.runners.embodied_runner import EmbodiedRunner
-            require(EmbodiedRunner._weaver_lag_runner==mode and
-                    EmbodiedFSDPActor._weaver_lag_runner_peer==('actor',mode) and
-                    MultiStepRolloutWorker._weaver_lag_runner_peer==('worker',mode) and
+            protocol=control.variants.protocol(mode)
+            require(EmbodiedRunner._weaver_lag_runner==protocol and
+                    EmbodiedFSDPActor._weaver_lag_runner_peer==('actor',protocol) and
+                    MultiStepRolloutWorker._weaver_lag_runner_peer==('worker',protocol) and
                     bool(EmbodiedFSDPActor._weaver_lag_actor) and bool(MultiStepRolloutWorker._weaver_lag_worker),
                     'missing runner or policy version audit')
+            require(bool(MultiStepRolloutWorker._weaver_live)==(mode in control.variants.LIVE)
+                    and bool(EmbodiedFSDPActor._weaver_balance_rows)==(mode in control.variants.BALANCE)
+                    and bool(getattr(EmbodiedFSDPActor,'_weaver_mps_peer',False))==
+                    bool(getattr(MultiStepRolloutWorker,'_weaver_mps_peer',False))==(mode in control.variants.MPS),
+                    'incompatible resource scheduling hooks')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
         if mode in control.FOLLOW:
@@ -343,9 +349,10 @@ def execute(root,ev,host,p,record,temp=None):
         receipt.update(phase='training',train_started_ns=time.time_ns())
         host.write_result(output,receipt)
         with (work/'driver.log').open('xb') as log:
-            if mode==control.MPS100:
+            if mode==control.MPS100 or mode in control.variants.MPS:
                 from weaver_run.reference_site.rlinf_compact import static_probe
-                receipt['static_mps']=static_probe.run(work,prefix,argv,env,log=log,timeout=max(1,deadline-time.monotonic()))
+                receipt['static_mps']=static_probe.run(work,prefix,argv,env,log=log,mode=mode,
+                                                       timeout=max(1,deadline-time.monotonic()))
             else:
                 subprocess.run([*prefix,*argv],env=env,check=True,stdout=log,stderr=subprocess.STDOUT,
                                timeout=max(1,deadline-time.monotonic()))

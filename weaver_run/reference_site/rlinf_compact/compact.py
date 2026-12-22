@@ -184,12 +184,13 @@ def _digest(t):
     return hashlib.sha256(t.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
 
 
-def install(actor_cls, mode, emit):
+def install(actor_cls, mode, emit, *, balance_rows=False):
     """Patch only the pinned, explicitly selected synchronous GRPO actor."""
     import torch
     from rlinf.utils.nested_dict_process import select_nested_rows, split_dict_to_chunk
 
-    _check(mode in MODES and callable(emit), "invalid install options")
+    _check(mode in MODES and callable(emit) and (not balance_rows or mode == 'compact'),
+           "invalid install options")
     _check(not hasattr(actor_cls, "_weaver_compact_mode"), "already installed")
     order = actor_cls._order_training_batch
     batches = actor_cls._global_batches
@@ -233,9 +234,20 @@ def install(actor_cls, mode, emit):
                 raise
             counts = _gather_counts(self, len(selected))
             _check(counts[rank] == len(selected) and min(counts) >= 0, "peer rejected loss inputs")
+            extra = {}
+            if balance_rows:
+                from .balance import pack as exchange
+                transfer_start = time.monotonic()
+                packed, receipt = exchange(self, batch, selected, counts)
+                extra.update(exchange=receipt, exchange_s=time.monotonic()-transfer_start)
             with _rank_gate(self, "packing"):
                 if mode == "dense":
                     physical, indices = dense, selected
+                elif balance_rows:
+                    indices = range(len(packed["loss_mask"]))
+                    physical = split_dict_to_chunk(packed, len(indices) // MICRO)
+                    live, actions = receipt['target']['rows'], receipt['target']['actions']
+                    del packed
                 else:
                     packed, indices = pack(batch, selected, counts)
                     physical = split_dict_to_chunk(packed, len(indices) // MICRO)
@@ -244,11 +256,11 @@ def install(actor_cls, mode, emit):
                           training_round=int(self._training_round), original_rows=ROWS,
                           live_rows=live, valid_actions=actions, group_rows=int(groups.sum()),
                           selected_rows=len(selected), rank_counts=counts,
-                          physical_rows=len(indices), pad_rows=len(indices)-len(selected),
+                          physical_rows=len(indices), pad_rows=len(indices)-(live if balance_rows else len(selected)),
                           micro_batches=len(physical), order_sha256=_digest(self._weaver_row_ids[window]),
                           mask_sha256=_digest(batch["loss_mask"]),
                           selected_sha256=_digest(selected), old_logp_sha256=_digest(batch["prev_logprobs"]),
-                          planning_seconds=time.monotonic()-start))
+                          planning_seconds=time.monotonic()-start, **extra))
             if mode == "align" and i == 0 and not getattr(self, "_weaver_probed", False):
                 from .align import probe
                 probe(self, dense, physical, emit, train.__get__(self), indices)

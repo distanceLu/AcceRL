@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-LAG=('spatial10-seed-fresh4','spatial10-seed-delay4','spatial10-seed-prefetch4')
+from .variants import BALANCE, LAG, LIVE, MPS, protocol
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -59,13 +59,25 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     destination=work/'compact'
     destination.mkdir()
     module_hashes={name:sha((HERE/name).read_bytes()) for name in (
-        '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py')}
+        '__init__.py','compact.py','runtime.py','matched.py','group_trace.py','rollout_schedule.py','seeded_rollout.py',
+        'variants.py')}
     if start is not None:
         module_hashes['resume_stream.py']=sha((HERE/'resume_stream.py').read_bytes())
     if terminal.applies(mode):
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
+    if mode in LIVE:
+        from . import live
+        payload=live.patch((source/seeded_rollout.MODEL).read_bytes())
+        with (destination/'live_model.py').open('xb') as f:f.write(payload)
+        overlay[seeded_rollout.MODEL]=sha(payload)
+        module_hashes['live.py']=sha((HERE/'live.py').read_bytes())
+    if mode in BALANCE:
+        module_hashes['balance.py']=sha((HERE/'balance.py').read_bytes())
+    if mode in MPS:
+        for name in ('static_probe.py','joint_mps.py','interference.py'):
+            module_hashes[name]=sha((HERE/name).read_bytes())
     if mode in LAG:
         check(variant=='compact' and schedule=='fixed4'and start is None,'unsupported overlap geometry')
         src=source/interference.RUNNER
@@ -73,7 +85,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
               'try:\n    from rlinf_compact.lag_runner import install as _weaver_lag\n'
               'finally:\n    _weaver_sys.path.pop(0)\n'
-              f'_weaver_lag(EmbodiedRunner,{mode!r})\n')
+              f'_weaver_lag(EmbodiedRunner,{protocol(mode)!r})\n')
         payload=src.read_bytes()+hook.encode()
         compile(payload,interference.RUNNER,'exec')
         with (destination/'lag_runner.py').open('xb')as f:f.write(payload)
@@ -105,8 +117,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
 
 
 def mount(prefix,work,source,mode=None):
-    from . import interference
+    from . import interference,seeded_rollout
     args=[]
+    if mode in LIVE:
+        patch=work/'compact'/'live_model.py'
+        target=source/seeded_rollout.MODEL
+        check(patch.is_file()and patch.resolve()==patch and target.resolve()==target,'invalid model mount')
+        args.extend(['--ro-bind',str(patch),str(target)])
     if mode in interference.PROBES or mode in LAG:
         patch=work/'compact'/('lag_runner.py' if mode in LAG else 'interference_runner.py')
         target=source/interference.RUNNER
@@ -126,7 +143,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
     if key=='actor':
         from . import runtime,group_trace
         group_trace.install_actor(cls)
-        runtime.activate(cls,variant,'full_shard')
+        runtime.activate(cls,variant,'full_shard',balance_rows=mode in BALANCE)
         original=cls._order_training_batch
 
         @wraps(original)
@@ -143,6 +160,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
     elif key=='worker':
         from . import seeded_rollout,terminal
         seeded_rollout.install(cls,seed)
+        cls._weaver_live=mode in LIVE
         if terminal.applies(mode):
             terminal.install(cls,seed)
         if mode in interference.PROBES:
@@ -161,8 +179,11 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         check(key=='source','unknown module')
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
-        (lag_trace.install_actor if key=='actor' else lag_trace.install_worker)(cls,mode)
-        lag_runner.install_worker(cls,key,mode)
+        (lag_trace.install_actor if key=='actor' else lag_trace.install_worker)(cls,protocol(mode))
+        lag_runner.install_worker(cls,key,protocol(mode))
+        if mode in MPS:
+            from .joint_mps import observe
+            observe(cls,key)
     cls._weaver_match=(mode,seed)
 
 
@@ -197,9 +218,16 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             result['diagnostics_ok']=False
     if mode in LAG:
         from . import lag_runner,lag_trace
-        result['lag_runner']=lag_runner.evidence(work,mode)
-        result['lag_trace']=lag_trace.evidence(work,steps,mode)
+        result['lag_runner']=lag_runner.evidence(work,protocol(mode))
+        result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
+        if mode in LIVE:
+            try:
+                from . import live
+                result['live']=live.evidence(work,steps)
+            except Exception as exc:
+                result['live']=dict(valid=False,error=str(exc)[:500])
+                result['diagnostics_ok']=False
     if mode in interference.PROBES:
         result['interference']=interference.evidence(work)
         check(result['diagnostics_ok'],'missing group, reset or rollout evidence for diagnostic')
