@@ -31,7 +31,8 @@ LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
 BALANCE = {name for name,(_,_,_,use) in EXPERIMENTS.items() if use}
 CALIBRATE = 'spatial10-profile-terminal4-frame-align'
 BALANCE.add(CALIBRATE)
-END_FRAME = {CALIBRATE, *SERIES}
+REPEAT = 'spatial10-profile-terminal4-backward-repeat'
+END_FRAME = {CALIBRATE, REPEAT, *SERIES}
 
 
 def protocol(name):

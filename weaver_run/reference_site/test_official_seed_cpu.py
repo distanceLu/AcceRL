@@ -129,4 +129,16 @@ class MatchedSeed(unittest.TestCase):
         for name in ('spatial10-seed-dense','spatial10-seed-compact'):
             self.assertEqual(r.control.SEEDED[name],'observe')
 
+    def test_repeat_admission_is_not_an_evaluation_source(self):
+        name=r.control.variants.REPEAT
+        root=self.root/'261217_official_s7'
+        r.directory(root,7).mkdir(parents=True)
+        parent=dict(self.parent,mode=r.MODE,root=root)
+        p=r.plan(root.name,8,parent,mode=name,training_seed=503)
+        self.assertTrue(p['transient_checkpoint'])
+        self.assertFalse(queue.accepts_checkpoint('official-spatial-checkpoint',name))
+        self.assertIn('+env.train.skip_intermediate_renders=true',r.arguments(self.root,'model',p))
+        with self.assertRaises(ValueError):r.plan(root.name,9,parent,mode=name,training_seed=503)
+        with self.assertRaises(ValueError):r.plan(self.label,8,self.parent,mode=name,training_seed=503)
+
 if __name__=='__main__':unittest.main()

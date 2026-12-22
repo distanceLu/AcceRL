@@ -129,7 +129,7 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
                 and report.get('training_seed')==training_seed and report.get('matched',{}).get('diagnostics_ok') is True,
                 'follow requires the verified same-seed arm at a completed two-round boundary')
     if mode in control.PROFILE:require(start==7 and target==8,'single-cycle S7 profile only')
-    if mode==control.variants.CALIBRATE:
+    if mode in (control.variants.CALIBRATE,control.variants.REPEAT):
         require(label=='261217_official_s7' and record['mode']==MODE,'calibration requires the S7 reference')
     series=mode in control.variants.SERIES
     if mode in control.LAG:
@@ -271,6 +271,8 @@ def admission(work, model, source, dist, commit, p):
         mode=p['experiment']
         require(bool(EmbodiedFSDPActor._weaver_probe_balance)==(mode==control.variants.CALIBRATE),
                 'incorrect migration probe')
+        require(bool(EmbodiedFSDPActor._weaver_probe_repeat)==(mode==control.variants.REPEAT),
+                'incorrect backward diagnostic')
         require(bool(getattr(MultiStepRolloutWorker,'_weaver_terminal',False))==
                 ('-terminal' in mode or mode in control.PROBES or mode in control.LAG),
                 'incorrect terminal inference path')
@@ -478,7 +480,7 @@ def execute(root,ev,host,p,record,temp=None):
     receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
-    if mode in control.PROBES or mode==control.variants.CALIBRATE:
+    if mode in control.PROBES or mode in (control.variants.CALIBRATE,control.variants.REPEAT):
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     try:
         host.write_result(output,receipt)
