@@ -101,9 +101,13 @@ def source_details(label, step, host):
             'source queue receipt')
     weights = folder/'actor/model_state_dict/full_weights.pt'
     require(weights.resolve(strict=True) == weights and weights.is_file(), 'missing or redirected weights')
+    extra={}
+    if source['mode'] in resume.control.variants.EXPORT:
+        require(step==9 and saved and source['report']['evaluation_only'],'frozen export scope')
+        extra['evaluation_proof']={k:saved[k]for k in ('metadata_sha256','dcp_shards','counter_sha256')}
     return dict(source_label=label, source_mode=source['mode'], source_job_id=source['job_id'],
                 source_commit=source['git_commit'], target_step=step, source_evidence_retry=source['needs_recheck'],
-                weights=str(weights)), saved
+                weights=str(weights),**extra), saved
 
 
 def check_weights(state, saved, step):
@@ -111,7 +115,7 @@ def check_weights(state, saved, step):
     require(state['tensor_count'] == 982 and state['size'] > 0, 'strict full actor layout')
     if saved is not None:
         fields = ('sha256','changed_tensors','size','full_weights','dcp_shards','tensor_count',
-                  'metadata_sha256','optimizer_step_histogram')
+                  'metadata_sha256','optimizer_step_histogram','counter_sha256')
         require(all(state[k] == saved[k] for k in fields if k in saved), 'source checkpoint drift')
 
 
@@ -144,7 +148,11 @@ def inspect_cpu(work, provenance, decoder):
         result = t.read_events(logs)
     else:
         status = [ev.cpu_guard(work, mode, checkpoint=weights) for mode in DECODERS.values()]
-        saved = resume.inspect_step(weights.parents[2], ev.model_dir(t.SFT), provenance['target_step'], full=True)
+        proof=provenance.get('evaluation_proof')
+        require((proof is not None)==(provenance.get('source_mode') in resume.control.variants.EXPORT),
+                'frozen proof not applicable')
+        saved = resume.inspect_step(weights.parents[2], ev.model_dir(t.SFT), provenance['target_step'], full=True,
+                                    **({'proof':proof} if proof is not None else {}))
         result = dict(checkpoint=saved, protocols=status)
         if provenance['source_evidence_retry']:
             train_dir = ev.HOME/'experiments'/provenance['source_label']/'train1'

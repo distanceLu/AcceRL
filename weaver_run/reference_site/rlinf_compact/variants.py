@@ -16,6 +16,10 @@ EXPERIMENTS = {
     DELAY+'-live':                (DELAY, False, True, False),
     DELAY+'-live-balance':        (DELAY, False, True, True),
 }
+# Endpoints intended only for the independent frozen evaluator. These are
+# explicit opt-in modes, never the resumable control or historical jobs.
+EXPORT = {name+'-export':axes for name,axes in EXPERIMENTS.items() if name!=DELAY+'-live'}
+EXPERIMENTS.update(EXPORT)
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

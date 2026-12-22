@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 
 from .interference import MPS100, PARTIES as PEERS
-from .variants import MPS
+from .variants import EXPORT,MPS
 
 CONCURRENT = ('E2a','E2b')
 
@@ -69,15 +69,17 @@ def _lease(work,prefix,argv,env,short,mode=MPS100):
         live = db.execute("SELECT id,state FROM jobs WHERE state IN ('running','blocked')").fetchall()
     _check(live==[(job_id,'running')] and spec==job,'not exclusive owner')
     temps = list(root.glob('.profile-*'))
-    _check((len(temps)==1 and not any(temps[0].iterdir())) if profile else not temps,
+    scratch=profile or mode in EXPORT
+    _check((len(temps)==1 and not any(temps[0].iterdir())) if scratch else not temps,
            'unexpected transient checkpoint layout')
     base,private = resume.t.namespace(work,True,ev,host)
-    expected = resume.control.mount(resume.profile_mount(base,work,temps[0] if profile else None),
+    expected = resume.control.mount(resume.profile_mount(base,work,temps[0] if scratch else None),
                                     work,ev.SOURCE,mode)
     recipe = spec['admission']
     cmd = [str(ev.SOURCE/'examples/embodiment/train_embodied_agent.py'),'--config-name',resume.t.PRESET,
            *resume.arguments(work,ev.model_dir(resume.t.SFT),recipe)]
     _check(recipe['mode']==mode and bool(recipe.get('transient_checkpoint'))==profile and
+           bool(recipe.get('evaluation_only'))==(mode in EXPORT) and
            (profile or (recipe['save_endpoint_only'] and recipe['lag_protocol']==mode)) and
            env==private and list(prefix)==expected and list(argv)==cmd,'official command mismatch')
     host.check_card_order('\n'.join(_read(root/'gpu_binding.json')['devices']))

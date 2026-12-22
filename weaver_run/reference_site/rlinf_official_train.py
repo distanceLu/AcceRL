@@ -151,41 +151,67 @@ def read_events(tb):
     return events
 
 
-def optimizer_steps(dcp, metadata, keys):
+def optimizer_steps(dcp, metadata, keys, *, export=False, proof=None):
     import torch
     expected = {'fsdp_checkpoint.optimizers.state.'+k+'.step' for k in keys}
     counts = Counter()
-    files = {p.name: p.stat().st_size for p in dcp.glob('*.distcp') if not p.is_symlink()}
+    require(not (export and proof is not None),'counter source conflict')
+    files = ({p.name: p.stat().st_size for p in dcp.glob('*.distcp') if not p.is_symlink()}
+             if proof is None else proof['dcp_shards'])
     require(set(files) == {f'__{n}_0.distcp' for n in range(4)} and all(files.values()), 'incomplete DCP ranks')
+    raw_hash=hashlib.sha256()
+    spans=[]
     with ExitStack() as stack:
-        readers = {name: stack.enter_context((dcp/name).open('rb')) for name in files}
-        for index, part in metadata.storage_data.items():
+        if proof is None:
+            readers = {name: stack.enter_context((dcp/name).open('rb')) for name in files}
+        else:
+            path=dcp/'adam_steps.bin'
+            require(path.resolve(strict=True)==path and path.is_file() and not list(dcp.glob('*.distcp')),
+                    'invalid frozen counter ledger')
+            ledger=stack.enter_context(path.open('rb'))
+        parts=metadata.storage_data.items()
+        if export or proof is not None:
+            parts=sorted(parts,key=lambda item:(item[1].relative_path,item[1].offset))
+        for index, part in parts:
             require(part.relative_path in files and 0 <= part.offset < part.offset+part.length <= files[part.relative_path],
                     'DCP extent outside shard')
             if index.fqn not in expected:
                 continue
             expected.remove(index.fqn)
-            f = readers[part.relative_path]
-            f.seek(part.offset)
-            value = float(torch.load(io.BytesIO(f.read(part.length)), map_location='cpu', weights_only=True))
+            if proof is None:
+                f = readers[part.relative_path]
+                f.seek(part.offset)
+                raw=f.read(part.length)
+            else:
+                raw=ledger.read(part.length)
+            require(len(raw)==part.length,'short optimizer counter')
+            if export or proof is not None:
+                raw_hash.update(raw)
+                spans.append([part.relative_path,part.offset,part.length])
+            value = float(torch.load(io.BytesIO(raw), map_location='cpu', weights_only=True))
             require(value.is_integer() and value >= 0, 'invalid optimizer step')
             counts[int(value)] += 1
+        if proof is not None:
+            require(not ledger.read(1) and raw_hash.hexdigest()==proof['counter_sha256'],
+                    'counter ledger content changed')
     require(not expected, 'missing Adam counters')
-    return dict(dcp_shards=files, optimizer_step_histogram={str(k):v for k,v in sorted(counts.items())})
+    return dict(dcp_shards=files, optimizer_step_histogram={str(k):v for k,v in sorted(counts.items())},
+                **({'counter_sha256':raw_hash.hexdigest()} if export or proof is not None else {}),
+                **({'_counter_ranges':spans} if export else {}))
 
 
-def checkpoint(path, model, *, metadata_only=False):
+def checkpoint(path, model, *, metadata_only=False, export=False, proof=None):
     import torch
     from torch.distributed.checkpoint import FileSystemReader
     from safetensors import safe_open
-    dcp = path/'dcp_checkpoint'
+    dcp = path/('evaluation_proof' if proof is not None else 'dcp_checkpoint')
     meta = FileSystemReader(str(dcp)).read_metadata()
     index = json.loads((model/'model.safetensors.index.json').read_bytes())['weight_map']
     weights = path/'model_state_dict/full_weights.pt'
     require(weights.is_file() and not weights.is_symlink(), 'full_weights.pt missing')
     state = torch.load(weights, map_location='cpu', weights_only=True, mmap=True)
     require(set(state) == set(index) and state, 'checkpoint keys differ from SFT release')
-    receipt = optimizer_steps(dcp, meta, set(state))
+    receipt = optimizer_steps(dcp,meta,set(state),export=export,proof=proof) if export or proof is not None else optimizer_steps(dcp, meta, set(state))
     if metadata_only:
         for key, tensor in state.items():
             info = meta.state_dict_metadata['fsdp_checkpoint.model.'+key]
