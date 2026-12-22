@@ -89,6 +89,10 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,fol
                 and control.valid_cycles(mode,end-start) and report['execution'] == control.verify_training(
                     root/'train1',mode,report['per_step']),
                 'unconfirmed experimental checkpoint')
+    if mode in control.variants.SERIES:
+        require(evaluation and not follow and report['milestones']==series_points(report)
+                and report['checkpoint']==report['per_step'][-1]['checkpoint'],
+                'unverified multi-round milestones')
     if mode in control.variants.EXPORT:
         require(evaluation and not follow and a['evaluation_only'] and report['evaluation_only']
                 and start==7 and end==9 and report['matched']['diagnostics_ok']
@@ -127,14 +131,16 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
     if mode in control.PROFILE:require(start==7 and target==8,'single-cycle S7 profile only')
     if mode==control.variants.CALIBRATE:
         require(label=='261217_official_s7' and record['mode']==MODE,'calibration requires the S7 reference')
+    series=mode in control.variants.SERIES
     if mode in control.LAG:
-        require(start==7 and target==9 and record['mode']==MODE and label=='261217_official_s7',
-                'paired 7 to 9 only')
+        require(start==7 and target in ((9,11,13) if series else (9,)) and record['mode']==MODE
+                and label=='261217_official_s7','unexpected origin or horizon for paired training')
     return dict(source_label=label, source_step=start, target_step=target,
                 **({'transient_checkpoint':True} if mode in control.PROFILE else {}),
                 **({'evaluation_only':True} if mode in control.variants.EXPORT else {}),
                 **({'save_endpoint_only':True,'stream_origin':7} if mode in control.FOLLOW else {}),
-                **({'save_endpoint_only':True,'lag_protocol':mode} if mode in control.LAG else {}),
+                **({'save_endpoint_only':target==9,'lag_protocol':mode} if mode in control.LAG else {}),
+                **({'save_steps':list(range(9,target+1,2))} if series else {}),
                 **({'experiment': mode} if mode in control.MODES else {}),
                 **({'training_seed':training_seed} if mode in control.SEEDED else {}),
                 resume_dir=str(path) if path else None, env_seed=training_seed or 4*start,
@@ -144,6 +150,52 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
                 environment_rng_restored=False, rollout_rng_restored=False)
 
 
+def save_points(p):
+    start,end=p['source_step'],p['target_step']
+    if p.get('experiment') in control.variants.SERIES:
+        expected=list(range(9,end+1,2))
+        require(start==7 and end in (9,11,13) and p['save_steps']==expected and
+                p['save_endpoint_only'] is (end==9) and not p.get('evaluation_only')
+                and not p.get('transient_checkpoint'),'series requires paired full checkpoints')
+        return set(expected)
+    require('save_steps' not in p,'unexpected checkpoint schedule')
+    return {end} if p.get('save_endpoint_only') else set(range(start+1,end+1))
+
+
+def series_points(p):
+    """Pair each saved policy with its cumulative driver time, including its own save."""
+    mode=p['experiment']
+    require(mode in control.variants.SERIES and p['recipe']['skip_intermediate_renders'] is True,
+            'wrong series recipe')
+    schedule=save_points(p)
+    m=p['matched']
+    require(m['diagnostics_ok']is True,'missing long-run evidence')
+    runner,trace=m['lag_runner'],m['lag_trace']
+    require(runner['valid'] and trace['valid'] and runner['series_end']==p['target_step'] and
+            len(p['per_step'])==len(runner['cycles'])==len(trace['cycles'])==p['target_step']-7,
+            'incomplete multi-round execution')
+    fresh=control.variants.protocol(mode)==control.variants.FRESH
+    points=[]
+    last=runner['start_ns']
+    for i,(item,row,d)in enumerate(zip(p['per_step'],runner['cycles'],trace['cycles'],strict=True),8):
+        behavior=i-1 if fresh or i==8 else i-2
+        distance=4*(i-1-behavior)
+        ck=item['checkpoint']
+        require(item['step']==row['step']==d['step']==i and row['end_ns']>last and
+                row['version']==d['behavior_version']==behavior and
+                d['lags']==list(range(distance,distance+4)) and
+                row['saved'] is (i in schedule) and (ck is not None)==row['saved'],
+                'inconsistent milestone or stale policy')
+        last=row['end_ns']
+        if ck is not None:
+            check_updates(ck,i,full=True)
+            require(ck['tensor_count']==982,'unexpected model layout')
+            elapsed=(last-runner['start_ns'])/1e9
+            points.append(dict(step=i,net_seconds=elapsed,net_gpu_h=elapsed/900,
+                               updates_added=(i-7)*4,sha256=ck['sha256']))
+    return points
+
+
 def arguments(work, model, p):
     base = [x for x in t.overrides(work, model) if not x.startswith('runner.max_steps=')]
     base.extend(['runner.max_steps='+str(p['target_step']), 'runner.save_interval='+str(checks(p)['interval'])])
@@ -151,7 +203,7 @@ def arguments(work, model, p):
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
     if 'training_seed' in p:
         base.append('actor.seed='+str(p['training_seed']))
-    if p.get('experiment')==control.variants.CALIBRATE:
+    if p.get('experiment')in control.variants.END_FRAME:
         base.append('+env.train.skip_intermediate_renders=true')
     if checks(p)['sharding'] == 'shard_grad_op':
         base.append('actor.fsdp_config.sharding_strategy=shard_grad_op')
@@ -161,9 +213,11 @@ def arguments(work, model, p):
 def checks(p):
     sharding = control.MODES[p['experiment']][1] if 'experiment' in p else 'full_shard'
     interval=p['target_step'] if p.get('save_endpoint_only') else 1
+    if p.get('experiment')in control.variants.SERIES:
+        if len(save_points(p))>1:interval=2
     return dict(target=p['target_step'], resume=p['resume_dir'], env_seed=p['env_seed'], interval=interval, sharding=sharding,
                 actor_seed=p.get('training_seed',1234),
-                **({'end_frame':True} if p.get('experiment')==control.variants.CALIBRATE else {}))
+                **({'end_frame':True} if p.get('experiment')in control.variants.END_FRAME else {}))
 
 
 def inspect_step(folder, model, step, *, full, export=False, proof=None):
@@ -226,6 +280,9 @@ def admission(work, model, source, dist, commit, p):
         if mode in control.LAG:
             from rlinf.runners.embodied_runner import EmbodiedRunner
             protocol=control.variants.protocol(mode)
+            require(all(getattr(cls,'_weaver_lag_series',None)is (mode in control.variants.SERIES)
+                        for cls in (EmbodiedRunner,EmbodiedFSDPActor,MultiStepRolloutWorker)),
+                    'wrong series protocol')
             require(EmbodiedRunner._weaver_lag_runner==protocol and
                     EmbodiedFSDPActor._weaver_lag_runner_peer==('actor',protocol) and
                     MultiStepRolloutWorker._weaver_lag_runner_peer==('worker',protocol) and
@@ -279,12 +336,13 @@ def verify(work, model, p):
     geometry = t.recipe(cfg, work, model, **checks(p))
     start, end = p['source_step'], p['target_step']
     metrics = per_step_metrics(t.read_events(logs), geometry, start, end)
-    paths = {step:directory(work.parent,step) for step in metrics if step==end or not p.get('save_endpoint_only')}
+    paths = {step:directory(work.parent,step) for step in save_points(p)}
     require(set(paths[end].parent.glob('global_step_*')) == set(paths.values()), 'unexpected checkpoint sequence')
     steps = []
     for step in metrics:
         opts={'export':True} if p.get('evaluation_only') else {}
-        saved = inspect_step(paths[step], model, step, full=step==end,**opts) if step in paths else None
+        full=step==end or p.get('experiment')in control.variants.SERIES
+        saved = inspect_step(paths[step], model, step, full=full,**opts) if step in paths else None
         steps.append(dict(step=step, metrics=metrics[step], checkpoint=saved))
     require(not torch.cuda.is_initialized(), 'CPU results check touched CUDA')
     return dict(recipe=geometry, per_step=steps, checkpoint=steps[-1]['checkpoint'],
@@ -464,6 +522,8 @@ def execute(root,ev,host,p,record,temp=None):
             from weaver_run.reference_site.rlinf_compact import matched
             receipt['matched'] = matched.evidence(work,receipt['per_step'],p['training_seed'],control.SEEDED[mode],mode,
                                                   p['source_step'] if mode in control.FOLLOW else None)
+            if mode in control.variants.SERIES:
+                receipt['milestones']=series_points(receipt)
         if record:
             parent = status['parent_checkpoint'] if record['needs_recheck'] else record['report']['checkpoint']
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')

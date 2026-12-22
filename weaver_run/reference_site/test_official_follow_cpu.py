@@ -9,6 +9,63 @@ from weaver_run.reference_site.rlinf_compact import terminal
 
 
 class Follow(unittest.TestCase):
+    def test_ranking_uses_time_to_the_saved_policy(self):
+        mode='spatial10-seed-prefetch4-live-balance-frame-series'
+        runner=dict(valid=True,start_ns=100,series_end=13,cycles=[])
+        trace=dict(valid=True,cycles=[])
+        report=dict(experiment=mode,source_step=7,target_step=13,save_steps=[9,11,13],
+                    save_endpoint_only=False,recipe={'skip_intermediate_renders':True},
+                    per_step=[],matched=dict(diagnostics_ok=True,lag_runner=runner,lag_trace=trace))
+        for s in range(8,14):
+            ck=None
+            if s%2:ck=dict(tensor_count=982,changed_tensors=982,sha256=str(s).zfill(64),
+                           optimizer_step_histogram={str(4*s):982})
+            report['per_step'].append(dict(step=s,checkpoint=ck))
+            runner['cycles'].append(dict(step=s,version=max(7,s-2),saved=bool(s%2),end_ns=100+(s-7)*900*10**9))
+            trace['cycles'].append(dict(step=s,behavior_version=max(7,s-2),
+                       lags=[0,1,2,3]if s==8 else [4,5,6,7]))
+        marks=r.series_points(report)
+        self.assertEqual([m['step']for m in marks],[9,11,13])
+        self.assertEqual([m['net_gpu_h']for m in marks],[2.,4.,6.])
+        for key,wrong in [('save_steps',[9,13]),('matched',dict(report['matched'],diagnostics_ok=False))]:
+            with self.assertRaises(ValueError):r.series_points(dict(report,**{key:wrong}))
+        trace['cycles'][3]['lags']=[8,9,10,11]
+        with self.assertRaises(ValueError):r.series_points(report)
+
+    def test_series_checkpoints_and_recipe(self):
+        p=self.prior(7)
+        p['mode']=r.MODE
+        p['root']=self.root/'261217_official_s7'
+        r.directory(p['root'],7).mkdir(parents=True)
+        variants=r.control.variants
+        self.assertEqual(len(variants.SERIES),4)
+        for name in variants.SERIES:
+            self.assertIn(name,r.control.LAG)
+            self.assertIn(name,variants.LIVE & variants.BALANCE)
+            self.assertNotIn(name,variants.EXPORT)
+            self.assertTrue(queue.accepts_checkpoint('official-spatial-checkpoint',name))
+            for end in (9,11,13):
+                plan=r.plan(p['root'].name,end,p,mode=name,training_seed=503)
+                self.assertEqual(plan['save_steps'],list(range(9,end+1,2)))
+                self.assertEqual(plan['save_endpoint_only'],end==9)
+                self.assertFalse(plan.get('evaluation_only'))
+                self.assertTrue(r.checks(plan)['end_frame'])
+                self.assertEqual(r.checks(plan)['interval'],9 if end==9 else 2)
+                self.assertIn('+env.train.skip_intermediate_renders=true',r.arguments(self.root,'m',plan))
+                self.assertEqual(r.save_points(plan),set(range(9,end+1,2)))
+                with self.assertRaises(ValueError):
+                    r.save_points(dict(plan,save_steps=[end-1]))
+            for bad in (8,10,12,14):
+                with self.assertRaises(ValueError):r.plan(p['root'].name,bad,p,mode=name,training_seed=503)
+            with self.assertRaises(ValueError):
+                r.plan(p['root'].name,11,dict(p,mode=name),mode=name,training_seed=503)
+        for old in set(r.control.LAG)-set(variants.SERIES):
+            with self.assertRaises(ValueError):
+                r.plan(p['root'].name,13,p,mode=old,training_seed=503)
+            q=r.plan(p['root'].name,9,p,mode=old,training_seed=503)
+            self.assertFalse(r.checks(q).get('end_frame',False))
+            self.assertEqual(r.save_points(q),{9})
+
     def test_two_cycle_lag_chain(self):
         p=self.prior(7)
         p['mode']=r.MODE

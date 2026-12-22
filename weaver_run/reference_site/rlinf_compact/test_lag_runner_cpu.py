@@ -33,8 +33,9 @@ class Handle:
         return {'step': result}, [{'step': result}]*4
 
 
-def scenario(root, pool, mode, *, actor_first=False, fail=False):
-    cfg = NS(runner=Config(save_interval=9, val_check_interval=-1, logger=NS(log_path=str(root/'results'))))
+def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=False):
+    cfg = NS(runner=Config(save_interval=2 if end>9 else 9, max_steps=end,
+                           val_check_interval=-1, logger=NS(log_path=str(root/'results'))))
     barrier, started = Barrier(8), Event()
     pre = mode == lag.PREFETCH
 
@@ -46,7 +47,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False):
     class Worker(Peer):
         async def generate(self, **kw):
             assert kw == dict(input_channel='Rollout', output_channel='Env', actor_channel='Actor')
-            if pre and self.global_step == 8:
+            if pre and self.global_step >= 8:
                 if not actor_first:
                     started.set()
                 barrier.wait(timeout=4)
@@ -56,14 +57,14 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False):
 
     class Actor(Peer):
         def run_training(self):
-            if pre and self.version == 7:
+            if pre and self.version < end-1:
                 if actor_first:
                     started.set()
                 barrier.wait(timeout=4)
             return {'trained': self.version}
 
-    lag.install_worker(Worker, 'worker', mode)
-    lag.install_worker(Actor, 'actor', mode)
+    lag.install_worker(Worker, 'worker', mode, series=series)
+    lag.install_worker(Actor, 'actor', mode, series=series)
 
     class Group:
         def __init__(self, cls):
@@ -116,7 +117,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False):
             return Handle([pool.submit(call, p) for p in self.peers], self)
 
     class Runner:
-        global_step, max_steps, weight_sync_interval = 7, 9, 1
+        global_step, max_steps, weight_sync_interval = 7, end, 1
         overlap_env_bootstrap = False
         reward = reward_channel = None
         actor_channel, env_channel, rollout_channel = 'Actor', 'Env', 'Rollout'
@@ -160,7 +161,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False):
         def _finish_run(self):
             self.done = True
 
-    lag.install(Runner, mode)
+    lag.install(Runner, mode, series=series)
     runner = Runner()
     runner.cfg, runner.timers = cfg, {}
     runner.syncs, runner.saves, runner.logs, runner.received = [], [], [], []
@@ -195,6 +196,42 @@ class LagRunner(unittest.TestCase):
 
     def test_fresh_serial(self):
         self.check_run(lag.FRESH)
+
+    def test_series_does_not_accumulate_lag(self):
+        for mode in lag.MODES:
+            for end in (9,11,13):
+                with self.subTest(mode=mode,end=end), TemporaryDirectory() as td:
+                    folder=Path(td).resolve()
+                    r=scenario(folder,self.pool,mode,end=end,series=True)
+                    r.run()
+                    report=lag.evidence(folder,mode,series_end=end)
+                    self.assertTrue(report['valid'],report)
+                    self.assertEqual(r.logs,list(range(7,end)))
+                    self.assertEqual(r.saves,list(range(9,end+1,2)))
+                    expected=[s-1 if mode==lag.FRESH else max(7,s-2)for s in range(8,end+1)]
+                    self.assertEqual(r.received,[[i]*4 for i in expected])
+                    self.assertEqual(r.syncs,sorted(set(expected)))
+                    self.assertEqual(report['all_peers_overlap_s']>0,mode==lag.PREFETCH)
+                    self.assertEqual(len(report['windows']),end-8)
+                    for i,window in enumerate(report['windows'],9):
+                        self.assertEqual(window['rollout_step'],i)
+                        self.assertEqual(window['all_peers_overlap_s']>0,mode==lag.PREFETCH)
+                    self.assertEqual(len(report['workers']),8*(end-7))
+                    self.assertFalse(lag.evidence(folder,mode)['valid'])
+                    self.assertFalse(lag.evidence(folder,mode,series_end=10)['valid'])
+
+    def test_cannot_skip_refresh_or_save(self):
+        r=scenario(self.root,self.pool,lag.PREFETCH,end=13,series=True)
+        r.run()
+        path=self.root/'lag_runner.json'
+        for idx,key,value in ((2,'version',7),(3,'transmitted',False),
+                              (3,'saved',False),(5,'dispatch_ns',1),(2,'sync_end_ns',1)):
+            original=path.read_bytes()
+            d=json.loads(original)
+            d['cycles'][idx][key]=value
+            path.write_text(json.dumps(d))
+            self.assertFalse(lag.evidence(self.root,lag.PREFETCH,series_end=13)['valid'])
+            path.write_bytes(original)
 
     def test_delay_serial(self):
         self.check_run(lag.DELAY)

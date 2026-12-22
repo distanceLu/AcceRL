@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, protocol
+from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, SERIES, protocol
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -88,7 +88,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
               'try:\n    from rlinf_compact.lag_runner import install as _weaver_lag\n'
               'finally:\n    _weaver_sys.path.pop(0)\n'
-              f'_weaver_lag(EmbodiedRunner,{protocol(mode)!r})\n')
+              f'_weaver_lag(EmbodiedRunner,{protocol(mode)!r},series={mode in SERIES!r})\n')
         payload=src.read_bytes()+hook.encode()
         compile(payload,interference.RUNNER,'exec')
         with (destination/'lag_runner.py').open('xb')as f:f.write(payload)
@@ -183,10 +183,10 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
         (lag_trace.install_actor if key=='actor' else lag_trace.install_worker)(cls,protocol(mode))
-        lag_runner.install_worker(cls,key,protocol(mode))
+        lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
             from .joint_mps import observe
-            observe(cls,key)
+            observe(cls,key,series=mode in SERIES)
     cls._weaver_match=(mode,seed)
 
 
@@ -221,8 +221,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             result['diagnostics_ok']=False
     if mode in LAG:
         from . import lag_runner,lag_trace
-        result['lag_runner']=lag_runner.evidence(work,protocol(mode))
-        result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE)
+        end=steps[-1]['step'] if mode in SERIES else None
+        result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end)
+        result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE,series_end=end)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
         if mode in LIVE:
             try:

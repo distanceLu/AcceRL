@@ -63,7 +63,7 @@ class Actor:
         return (1., [.001])
 
 
-async def fixture(work, mode):
+async def fixture(work, mode, end=9):
     wcls, acls = type('HF', (Worker,), {}), type('FSDP', (Actor,), {})
     lag.install_worker(wcls, mode)
     lag.install_actor(acls, mode)
@@ -77,7 +77,7 @@ async def fixture(work, mode):
                                                         loss_type='actor'))
         actor.optimizer = NS(param_groups=[{'params': [0, 1]}],
                              state={p: {'step': torch.tensor(28.)} for p in range(2)})
-        for step in (8, 9):
+        for step in range(8,end+1):
             actor.version = worker.global_step = step - 1
             if step == 8 or mode == lag.FRESH:
                 assert await actor.sync_model_to_rollout() == step - 1
@@ -89,6 +89,10 @@ async def fixture(work, mode):
             mask.view(4, 4096, 8)[:, -33, :r+1] = True
             actor.rollout_batches = [dict(prev_logprobs=lp, versions=torch.full_like(lp, worker.version),
                                           loss_mask=mask)]
+            if mode!=lag.FRESH and 8<step<end:
+                # Consume Dk completely before transferring v(k-1) for D(k+1).
+                assert await actor.sync_model_to_rollout() == step-1
+                await worker.sync_model_from_actor()
             actor._order_training_batch()
             ordered = actor.rollout_batches[0]
             metrics = {}
@@ -108,7 +112,7 @@ async def fixture(work, mode):
                         micro['prev_logprobs'][1:] = -1234  # padding is not a training token
                     actor.train_micro_batch(micro, metrics, is_last=j == 1, global_batch_rows=64)
                 assert actor.optimizer_step() == (1., [.001])
-    return [dict(step=step, metrics=dict(post_filter_actions=4136)) for step in (8, 9)]
+    return [dict(step=step, metrics=dict(post_filter_actions=4136)) for step in range(8,end+1)]
 
 
 class LagTest(unittest.TestCase):
@@ -164,6 +168,27 @@ class LagTest(unittest.TestCase):
             steps[0]['metrics']['post_filter_actions'] += 1
             self.assertFalse(lag.evidence(work, steps, mode)['valid'])
             self.assertFalse(lag.evidence(work/'absent', steps, mode)['valid'])
+
+    def test_series_publications_and_lag(self):
+        for mode in lag.MODES:
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory()as root:
+                work=Path(root).resolve()
+                steps=asyncio.run(fixture(work,mode,13))
+                report=lag.evidence(work,steps,mode,series_end=13)
+                self.assertTrue(report['valid'],report['errors'])
+                self.assertEqual(report['sync_versions'],list(range(7,13 if mode==lag.FRESH else 12)))
+                for step,row in enumerate(report['cycles'],8):
+                    age=0 if mode==lag.FRESH or step==8 else 4
+                    self.assertEqual(row['lags'],[age+j for j in range(4)])
+                    self.assertEqual(row['behavior_version'],step-1-age//4)
+                self.assertFalse(lag.evidence(work,steps,mode)['valid'])
+                self.assertFalse(lag.evidence(work,steps,mode,series_end=11)['valid'])
+                path=work/'lag'/'worker3.jsonl'
+                raw=[json.loads(s)for s in path.read_bytes().splitlines()]
+                # A stale v7 reused beyond D9 must never pass.
+                next(v for v in raw if v['event']=='sync' and v['version']==10)['version']=7
+                path.write_text(''.join(json.dumps(v)+'\n'for v in raw))
+                self.assertFalse(lag.evidence(work,steps,mode,series_end=13)['valid'])
 
     def test_wrong_version_or_partial_update(self):
         versions = torch.full((32, 56), 7.)

@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
 from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES, SEEDED, FOLLOW, PROFILE as PROFILE_MODES
+from weaver_run.reference_site.rlinf_compact.variants import SERIES as LAG_SERIES
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -37,7 +38,8 @@ TIMEOUT_BY_MODE = {
     **{mode: 3 * 60 * 60 for mode in OFFICIAL_EVAL_MODES},
     OFFICIAL_TRAIN_MODE: 4 * 60 * 60,
     "official-spatial-resume": 16 * 60 * 60,
-    **{mode: (10 if mode == "spatial10-compact-series" else 5) * 60 * 60 for mode in COMPACT_MODES},
+    **{mode: (10 if mode == "spatial10-compact-series" or mode in LAG_SERIES else 5) * 60 * 60
+       for mode in COMPACT_MODES},
     "official-spatial-checkpoint": 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,

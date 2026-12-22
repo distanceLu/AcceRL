@@ -114,6 +114,7 @@ def verify_training(work, mode, steps):
 
 
 def valid_cycles(mode, n):
+    if mode in variants.SERIES:return type(n)is int and n in (2,4,6)
     if mode in LAG:return n==2
     if mode in PROFILE:return n==1
     if mode in FOLLOW:return n==2

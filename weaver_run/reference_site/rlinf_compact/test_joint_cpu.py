@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
 import unittest
+from unittest.mock import Mock, patch
 import torch
 import torch.distributed as dist
 
@@ -122,3 +123,38 @@ class JointTests(unittest.TestCase):
             joint_mps._verify(f,proof)
             proof['late']['end_ns']=501
             with self.assertRaises(ValueError):joint_mps._verify(f,proof)
+
+    def test_mps_witness_in_each_overlap(self):
+        with TemporaryDirectory()as tmp:
+            root=Path(tmp).resolve()
+            store=root/'joint_clients';store.mkdir()
+            (root/'lag_runner').mkdir()
+            proof={}
+            for s in range(9,14):
+                prefix='' if s==9 else f'd{s}-'
+                base=1000*s
+                members=[]
+                for i,(role,r)in enumerate(joint_mps.PARTIES):
+                    info=dict(role=role,rank=r,pid=i+2)
+                    members.append(info)
+                    (store/f'{prefix}{role}-{r}.ready').write_text(json.dumps(dict(info,start_ns=base+5)))
+                    key,k=('actor',s-1)if role=='actor'else('worker',s)
+                    (root/'lag_runner'/f'{key}-{r}-{k}.json').write_text(json.dumps(
+                        dict(role=key,rank=r,step=k,version=s-2,start_ns=base,end_ns=base+500)))
+                proof[prefix+'early']=dict(workers=members,start_ns=base+7,end_ns=base+8)
+                proof[prefix+'late']=dict(workers=members,start_ns=base+30,end_ns=base+35)
+            joint_mps._verify(store,proof,target=13)
+            process=Mock(pid=999,returncode=0)
+            process.poll.side_effect=[None]*10+[0]
+            with (patch.object(joint_mps,'_snapshot',side_effect=list(proof.values()))as get,
+                  patch.object(joint_mps.time,'monotonic_ns',return_value=10**17)):
+                observed=joint_mps.monitor(process,store,None,None,[],1e20,target=13)
+                self.assertEqual(observed,proof)
+                self.assertEqual(get.call_count,10)
+            with self.assertRaises(ValueError):joint_mps._verify(store,proof,target=11)
+            stale=proof['d12-late']
+            proof['d12-late']=proof['late']
+            with self.assertRaises(ValueError):joint_mps._verify(store,proof,target=13)
+            proof['d12-late']=stale
+            proof.pop('d11-early')
+            with self.assertRaises(ValueError):joint_mps._verify(store,proof,target=13)

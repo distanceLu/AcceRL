@@ -20,12 +20,18 @@ EXPERIMENTS = {
 # explicit opt-in modes, never the resumable control or historical jobs.
 EXPORT = {name+'-export':axes for name,axes in EXPERIMENTS.items() if name!=DELAY+'-live'}
 EXPERIMENTS.update(EXPORT)
+# Explicit native checkpoint series. All arms share the two work-saving
+# operations and the same end-of-action-block observation settings.
+SERIES = {name+'-frame-series':axes for name,axes in EXPERIMENTS.items()
+          if name.endswith('-live-balance')}
+EXPERIMENTS.update(SERIES)
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
 BALANCE = {name for name,(_,_,_,use) in EXPERIMENTS.items() if use}
 CALIBRATE = 'spatial10-profile-terminal4-frame-align'
 BALANCE.add(CALIBRATE)
+END_FRAME = {CALIBRATE, *SERIES}
 
 
 def protocol(name):

@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 
 from .interference import MPS100, PARTIES as PEERS
-from .variants import EXPORT,MPS
+from .variants import EXPORT,MPS,SERIES
 
 CONCURRENT = ('E2a','E2b')
 
@@ -58,7 +58,8 @@ def _lease(work,prefix,argv,env,short,mode=MPS100):
     job = _read(root/'experiment.json')
     _check(mode==MPS100 or mode in MPS,'unsupported job')
     profile = mode==MPS100
-    step = 8 if profile else 9
+    step = job['settings']['target_step'] if mode in SERIES else (8 if profile else 9)
+    if mode in SERIES:_check(type(step)is int and step in (9,11,13),'unexpected MPS series endpoint')
     seed = job['settings']['training_seed']
     _check(type(seed) is int and 1<=seed<=1000000 and
            job['settings']==dict(training_seed=seed,source_label='261217_official_s7',target_step=step),
@@ -80,7 +81,9 @@ def _lease(work,prefix,argv,env,short,mode=MPS100):
            *resume.arguments(work,ev.model_dir(resume.t.SFT),recipe)]
     _check(recipe['mode']==mode and bool(recipe.get('transient_checkpoint'))==profile and
            bool(recipe.get('evaluation_only'))==(mode in EXPORT) and
-           (profile or (recipe['save_endpoint_only'] and recipe['lag_protocol']==mode)) and
+           (profile or (recipe['lag_protocol']==mode and
+                        (recipe['save_endpoint_only']if mode not in SERIES else
+                         recipe['target_step']==step and resume.save_points(recipe)==set(range(9,step+1,2))))) and
            env==private and list(prefix)==expected and list(argv)==cmd,'official command mismatch')
     host.check_card_order('\n'.join(_read(root/'gpu_binding.json')['devices']))
     return job_id
@@ -315,7 +318,8 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
                 proof = _monitor(child,folder,short,auth,retries,deadline)
             else:
                 from .joint_mps import monitor
-                proof = monitor(child,folder,short,auth,retries,deadline)
+                target=_read(work.parent/'experiment.json')['settings']['target_step']if mode in SERIES else 9
+                proof = monitor(child,folder,short,auth,retries,deadline,target)
         finally:
             # Only the subprocess we created. Never signal a server or client
             # selected from the MPS control listing.

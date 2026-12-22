@@ -1,4 +1,4 @@
-"""Behavior-policy and optimizer-age receipts for the paired S7 -> S9 runs.
+"""Behavior-policy and optimizer-age receipts for bounded runs starting at S7.
 
 The actor and rollout hooks use only the CPU copies already present on the
 trajectory path. No extra model pass or gradient reduction. Only Adam scalar
@@ -23,8 +23,8 @@ def _check(ok, why):
 
 
 def _version(mode, step):
-    _check(mode in MODES and step in (8, 9), 'unknown mode or data step')
-    return step - 1 if mode == FRESH else 7
+    _check(mode in MODES and type(step) is int and 8 <= step <= 13, 'unknown mode or data step')
+    return step - 1 if mode == FRESH else max(7,step-2)
 
 
 def _write(worker, role, mode, row):
@@ -218,13 +218,17 @@ def _read(path, hashes):
     return [json.loads(line) for line in data.splitlines()]
 
 
-def _events(work, role, mode, rank, hashes):
+def _events(work, role, mode, rank, hashes, target=9):
     rows = _read(work / 'lag' / f'{role}{rank}.jsonl', hashes)
     kind = 'update' if role == 'actor' else 'generate'
     expected = []
-    for step in (8, 9):
-        if step == 8 or mode == FRESH:
-            expected.append(('sync', step - 1))
+    for step in range(8,target+1):
+        # Actor publishes v(k-1) before updating Ak. A lagged worker applies
+        # it after finishing Dk, so the worker-side record precedes D(k+1).
+        if role=='actor' and (step==8 or mode==FRESH or step<target):
+            expected.append(('sync',step-1))
+        if role=='worker' and (step==8 or mode==FRESH or step>9):
+            expected.append(('sync',_version(mode,step)))
         expected.extend([(kind, step)] * (4 if role == 'actor' else 1))
     _check([(r['event'], r.get('step', r.get('version'))) for r in rows] == expected,
            'wrong number or order of synchronizations or phases')
@@ -236,11 +240,11 @@ def _events(work, role, mode, rank, hashes):
     return rows
 
 
-def _draws(work, hashes):
+def _draws(work, hashes, target=9):
     table = {}
     for rank in range(4):
         source = _read(work / 'seeded_rollout' / f'rank{rank}.jsonl', hashes)
-        _check([x['step'] for x in source] == [8, 9], 'missing behavior receipts')
+        _check([x['step'] for x in source] == list(range(8,target+1)), 'missing behavior receipts')
         for row in source:
             _check(row['rank'] == rank and row['complete'] is True and len(row['draws']) == 1024,
                    'missing behavior requests')
@@ -251,7 +255,7 @@ def _draws(work, hashes):
     # The trained source is the env rank, not necessarily the inference worker
     # rank. Compare all 16x64 request digests in their original epoch order.
     return {(step, rank): ''.join(table[step, rank, e, c] for e in range(16) for c in range(64))
-            for step in (8, 9) for rank in range(4)}
+            for step in range(8,target+1) for rank in range(4)}
 
 
 def _weighted(rows):
@@ -294,19 +298,21 @@ def _verify_update(row, batch, source, mode, rank, step, index, balanced=False):
            'invalid per-microbatch statistics')
 
 
-def _audit(work, steps, mode, balanced=False):
+def _audit(work, steps, mode, balanced=False, series_end=None):
     """CPU-only validation, returning per-update and per-step token means."""
     work = Path(work)
-    _check(mode in MODES and [x['step'] for x in steps] == [8, 9], 'requires exactly S8 and S9')
+    target=9 if series_end is None else series_end
+    _check(mode in MODES and type(target)is int and target in (9,11,13) and
+           [x['step'] for x in steps]==list(range(8,target+1)), 'missing or unexpected outer step')
     hashes = {}
-    draws = _draws(work, hashes)
-    actor = [_events(work, 'actor', mode, r, hashes) for r in range(4)]
-    workers = [_events(work, 'worker', mode, r, hashes) for r in range(4)]
+    draws = _draws(work, hashes, target)
+    actor = [_events(work, 'actor', mode, r, hashes, target) for r in range(4)]
+    workers = [_events(work, 'worker', mode, r, hashes, target) for r in range(4)]
     compact = [[x for x in _read(work / 'compact' / f'rank{r}.jsonl', hashes)
                 if x['event'] == 'batch'] for r in range(4)]
-    _check(all(len(b) == 8 for b in compact), 'incorrect number of compact batches')
+    _check(all(len(b) == 4*len(steps) for b in compact), 'incorrect number of compact batches')
     cycles = []
-    for step, native in zip((8, 9), steps):
+    for step, native in enumerate(steps,8):
         behavior = _version(mode, step)
         gen = [x for stream in workers for x in stream if x.get('step') == step]
         _check(len(gen) == 4 and all(x['version'] == behavior and x['requests'] == 1024 for x in gen),
@@ -339,13 +345,14 @@ def _audit(work, steps, mode, balanced=False):
                            first_micro_ns=updates[0]['start_ns'], last_update_ns=updates[-1]['end_ns'],
                            generate_start_ns=min(x['start_ns'] for x in gen),
                            generate_end_ns=max(x['end_ns'] for x in gen)))
-    return dict(valid=True, errors=[], mode=mode, cycles=cycles, sync_versions=[7, 8] if mode == FRESH else [7],
+    return dict(valid=True, errors=[], mode=mode, cycles=cycles,
+                sync_versions=list(range(7,target if mode==FRESH else target-1)),
                 clock='time.time_ns', log_sha256=hashes)
 
 
-def evidence(work, steps, mode, *, balanced=False):
+def evidence(work, steps, mode, *, balanced=False, series_end=None):
     """Failed post-training diagnostics exclude the run but retain its checkpoint."""
     try:
-        return _audit(work, steps, mode, balanced)
+        return _audit(work, steps, mode, balanced, series_end)
     except Exception as exc:
         return dict(valid=False, mode=mode, cycles=[], errors=[f'{type(exc).__name__}: {exc}'[:500]])
