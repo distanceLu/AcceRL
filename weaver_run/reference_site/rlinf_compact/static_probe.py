@@ -125,6 +125,49 @@ def _idle(short,auth,retries):
             time.sleep(2**attempt)
 
 
+def _drain(short,auth,retries,proof,deadline):
+    """Post-exit only. Do not confuse child exit with GPU context removal.
+
+    Never signal, detach or reconfigure anyone. Nonempty observations are
+    tolerated only for PIDs witnessed in *this* job. A vanished process may
+    remain visible while the driver drains it. Reused or foreign IDs fail
+    immediately. Require two consecutive fully empty readings at the end.
+    """
+    witnesses=[dict((w['host_pid'],w['birth_ticks'])for w in s['workers'])for s in proof.values()]
+    _check(witnesses and len(witnesses[0])==8 and all(x==witnesses[0]for x in witnesses),
+           'missing stable teardown identities')
+    owners=witnesses[0]
+    start=time.monotonic()
+    limit=min(start+150.,deadline)
+    reads=quiet=0
+    while time.monotonic()<limit:
+        reads+=1
+        try:
+            clients=_clients(short,auth,retries)
+            _check(clients<=owners.keys(),'foreign MPS client during teardown')
+            remaining=clients|(_apps(short)-{auth['server']['pid']})
+            _check(remaining<=owners.keys(),'foreign compute client during teardown')
+            for pid in remaining:
+                ident=short.mps_agent.identity(pid)
+                _check(ident is None or (ident['uid']==os.getuid()and ident['birth_ticks']==owners[pid]),
+                       'changed client identity during teardown')
+            if remaining:
+                quiet=0
+                retries.append(dict(stage='drain',reason='witnesses_exiting',
+                                    attempt=reads,count=len(remaining)))
+            else:
+                quiet+=1
+                if quiet==2:
+                    elapsed=time.monotonic()-start
+                    if start+elapsed>limit:break
+                    return dict(reads=reads,quiet=quiet,seconds=elapsed)
+        except subprocess.TimeoutExpired:
+            quiet=0
+            retries.append(dict(stage='drain',reason='query_timeout',attempt=reads))
+        time.sleep(2)
+    raise TimeoutError('MPS teardown did not reach two empty readings')
+
+
 def _birth(short,pid,leader):
     """Only the current bwrap process tree can supply measurement clients."""
     node = pid
@@ -284,8 +327,8 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
     with (work/'static_witnesses.json').open('xb')as f:
         f.write(json.dumps(dict(job_id=job_id,snapshots=proof,postcheck_pending=True),
                            allow_nan=False).encode())
-    _idle(short,auth,retries)
-    result = dict(valid=True,mps_verified=True,mode=mode,job_id=job_id,ipc='pipe-only',
+    teardown = _drain(short,auth,retries,proof,deadline)
+    result = dict(valid=True,mps_verified=True,mode=mode,job_id=job_id,ipc='pipe-only',teardown=teardown,
                   server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train' if profile else 'early']['workers'],
                   snapshots=proof,control_retries=retries,diagnostic_only=profile)
     with out.open('xb') as f:

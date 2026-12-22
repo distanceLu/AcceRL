@@ -183,6 +183,32 @@ class StaticProbeTests(unittest.TestCase):
             birth.side_effect=[self.owned[v] for v in set(self.owned)]+[(31,9999,'pid:[1234]')]
             with self.assertRaises(ValueError):p._snapshot(short,auth,[],7,self.ready)
 
+    def test_drain_waits_for_exact_witnesses_and_two_empty_reads(self):
+        import subprocess
+        auth={'server':{'pid':17}}
+        proof={'a':dict(workers=self.check_workers())}
+        short=SimpleNamespace(mps_agent=SimpleNamespace(identity=lambda pid:dict(uid=1004,birth_ticks=1000)))
+        retries=[]
+        with patch.object(p,'_clients',side_effect=[{131},set(),set(),set(),set()]),patch.object(
+                p,'_apps',side_effect=[{17,131},subprocess.TimeoutExpired('apps',8),{17,131},{17},{17}]),patch.object(
+                p.time,'sleep'),patch.object(p.os,'getuid',return_value=1004,create=True):
+            result=p._drain(short,auth,retries,proof,1e20)
+        self.assertEqual((result['reads'],result['quiet']),(5,2))
+        self.assertTrue(any(x['reason']=='query_timeout' for x in retries))
+
+    def test_drain_rejects_foreign_reused_or_lingering(self):
+        short=SimpleNamespace(mps_agent=SimpleNamespace(identity=lambda pid:dict(uid=1004,birth_ticks=222)))
+        auth={'server':{'pid':17}}
+        proof={'a':dict(workers=self.check_workers())}
+        for clients,apps in [({722},{17}),(set(),{722}),({131},{17})]:
+            with patch.object(p,'_clients',return_value=clients),patch.object(p,'_apps',return_value=apps),patch.object(
+                    p.os,'getuid',return_value=1004,create=True),self.assertRaises(ValueError):
+                p._drain(short,auth,[],proof,1e20)
+        short.mps_agent.identity=lambda pid:None
+        with patch.object(p,'_clients',return_value={131}),patch.object(p,'_apps',return_value={17}),patch.object(
+                p.time,'sleep'),patch.object(p.time,'monotonic',side_effect=[0,1,2,151,152]),self.assertRaises(TimeoutError):
+            p._drain(short,auth,[],proof,120)
+
     def test_no_physical_gpu_zero_to_three_query(self):
         def query(argv):
             self.assertIn('--id='+','.join(self.uuids),argv)
