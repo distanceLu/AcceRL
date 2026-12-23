@@ -28,6 +28,14 @@ class OfficialQueueTest(unittest.TestCase):
         answer = dict(valid=True, cuda_initialized=False, mode=mode, rlinf_git_commit=RLINF_COMMIT)
         return "CPU diagnostics\n" + json.dumps({**answer, **changes})
 
+    def test_renderer_eval_is_explicit(self):
+        mode='official-spatial-checkpoint-render3'
+        self.assertIn(mode,queue.OFFICIAL_JOBS)
+        self.assertEqual(queue.TIMEOUT_BY_MODE[mode],10800)
+        self.assertTrue(queue.accepts_checkpoint(mode,'spatial10-seed-delay4-live-balance-render3-export'))
+        self.assertFalse(queue.accepts_checkpoint(mode,'spatial10-profile-terminal4-frame-align'))
+        with self.assertRaises(ValueError):
+            self.admit(mode,"no_source")
     def test_bounded_projection_probe(self):
         mode='spatial10-profile-projection-integrity'
         answer=self.response(mode,diagnostic_only=True,client_caps=[60,75,100],green=[24,48,56])

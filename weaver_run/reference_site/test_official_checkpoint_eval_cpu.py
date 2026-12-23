@@ -129,6 +129,33 @@ class CheckpointEvaluation(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.summarize([rounds[0], rounds[0]])
 
+    def test_renderer_eval_records_both_decoders_without_modifying_weights(self):
+        weights=self.root/'frozen.pt'
+        weights.write_bytes(b'fixed')
+        route=dict(width=25,assignment=[0,34,33,33])
+        checked=dict(source_commit='a'*40,source_job_id='source',source_mode='spatial10-seed-delay4-live-balance-export',
+                     source_evidence_retry=False,weights=str(weights),weights_sha256='b'*64,render_route=route,
+                     release={},checkpoint={},loader_sha256=c.HF_SHA)
+        spec=dict(git_commit='c'*40,job=dict(timeout_seconds=10800),admission=checked)
+        host=SimpleNamespace(write_result=lambda p,r:p.write_text(json.dumps(r)))
+        def run(folder,mode,*,gpu,checkpoint,renderer):
+            self.assertEqual(checkpoint,weights)
+            self.assertEqual(renderer,route)
+            self.assertEqual(mode,c.DECODERS[folder.name])
+            self.assertTrue(gpu)
+            (folder/'driver.log').write_text(self.log)
+            return dict(self.result,sources=['driver'])
+        with patch.object(c.t,'verify_lease',return_value=(spec,'id'))as lease,\
+             patch.object(c,'admission',return_value=checked),patch.object(c.ev,'run_in_namespace',side_effect=run),\
+             patch.object(c,'cpu_read',return_value=self.events),\
+             patch('weaver_run.reference_site.rlinf_compact.render_route.evidence',return_value={'valid':True})as verify:
+            out=c.run(self.root,'sample',9,host,execution=c.RENDER_MODE)
+        self.assertEqual(lease.call_args.kwargs['mode'],c.RENDER_MODE)
+        self.assertTrue(out['complete'])
+        self.assertEqual(verify.call_count,2)
+        self.assertEqual(set(out['renderer']),set(c.DECODERS))
+        self.assertEqual(weights.read_bytes(),b'fixed')
+
     def test_queue_wrapper_writes_separate_cases_and_checks_admission(self):
         weights = self.root/'actor.pt'
         weights.write_bytes(b'test')

@@ -16,7 +16,12 @@ class Renderer(unittest.TestCase):
             self.assertIn(mode,variants.EXPORT)
             self.assertIn(mode,variants.LIVE)
             self.assertIn(mode,variants.BALANCE)
-            self.assertNotIn(mode,variants.MPS)
+            for pool in (variants.MPS,variants.SHARE,variants.PACED,variants.FORECAST,variants.WINDOWS,
+                         variants.ACTOR_FEEDBACK,variants.GUARDED,variants.ACTIVE_FEEDBACK,variants.RESTORE_MODES):
+                self.assertEqual(mode in pool,source in pool)
+            self.assertEqual(variants.SHARE.get(mode),variants.SHARE.get(source))
+            self.assertNotIn(mode,variants.TRACES)
+        self.assertEqual(len(variants.REDIRECT),9)
 
     def test_scoped_child_and_ledger(self):
         with tempfile.TemporaryDirectory()as tmp:

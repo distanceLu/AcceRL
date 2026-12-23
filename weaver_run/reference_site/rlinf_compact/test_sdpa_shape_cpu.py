@@ -52,7 +52,8 @@ class Attention(TestCase):
         with self.assertRaises(ValueError):s.attention(q,q,q,attn_mask=None,dropout_p=0.,is_causal=False)
 
     def test_only_approved_variant(self):
-        self.assertEqual(v.WINDOWS,{v.WINDOW,v.RESTORE_ATTN})
+        self.assertEqual(v.WINDOWS,{v.WINDOW,v.RESTORE_ATTN,v.DISPLACED_ATTN})
+        self.assertEqual(v.RESTORE_MODES,{v.RESTORE_ATTN,v.DISPLACED_ATTN})
         self.assertEqual(v.EXPORT[v.WINDOW],v.EXPORT[v.RESTORE_ATTN])
         self.assertNotIn(v.RESTORE_ATTN,v.MPS|v.PACED)
         self.assertEqual(v.protocol(v.RESTORE_ATTN),v.DELAY)

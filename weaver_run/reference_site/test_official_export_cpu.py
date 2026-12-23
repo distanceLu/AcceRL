@@ -50,7 +50,7 @@ class FrozenOnly(TestCase):
                     self.assertNotIn(base,r.control.MODES)
                     base='spatial10-seed-prefetch4-mps-live-balance'
                     self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
-                if mode in r.control.variants.REDIRECT:
+                if mode in r.control.variants.REDIRECT and mode not in r.control.variants.SHARE and mode not in r.control.variants.WINDOWS:
                     self.assertNotIn(base,r.control.MODES)
                     self.assertNotIn(mode,r.control.variants.MPS)
                     base=r.control.variants.REDIRECT[mode].removesuffix('-export')

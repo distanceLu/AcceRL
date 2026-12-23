@@ -20,6 +20,7 @@ import time
 
 FILE = Path(__file__).resolve()
 MODE = 'official-spatial-checkpoint'
+RENDER_MODE = MODE+'-render3'
 DECODERS = {'greedy':'official-spatial-sft', 'stochastic':'official-spatial-grpo'}
 HISTORICAL = '261210_tri_grpo_sync41_480k'
 HISTORICAL_COMMIT = 'a467df425f55ced354edbcdc1c5094f3bad28f42'
@@ -175,8 +176,19 @@ def cpu_read(work, host, provenance, *, decoder=None):
     return json.loads(raw.strip().splitlines()[-1])
 
 
-def admission(label, step, host):
+def admission(label, step, host, *, execution=MODE):
+    require(execution in (MODE,RENDER_MODE),'unknown evaluator')
     provenance, previous = source_details(label, step, host)
+    if execution==RENDER_MODE:
+        from weaver_run.reference_site.rlinf_compact import matched,render_route
+        require(step==9 and provenance['source_mode']in resume.control.variants.EXPORT,
+                'renderer control limited to frozen S9 exports')
+        source=ev.SOURCE/matched.FILES['reset'][0]
+        require(source.resolve(strict=True)==source,'redirected LIBERO source')
+        payload=render_route.patch(source.read_bytes(),25)
+        provenance['render_route']=dict(width=25,assignment=[0,34,33,33],
+             module_sha256=hashlib.sha256(Path(render_route.__file__).read_bytes()).hexdigest(),
+             patch_sha256=hashlib.sha256(payload).hexdigest())
     release = ev.verify_snapshot(t.SFT)
     worker = ev.SOURCE/'rlinf/workers/rollout/hf/huggingface_worker.py'
     require(hashlib.sha256(worker.read_bytes()).hexdigest() == HF_SHA, 'changed upstream checkpoint loader')
@@ -188,7 +200,7 @@ def admission(label, step, host):
     saved = status['checkpoint']
     check_weights(saved, previous, step)
     require(saved['full_weights'] == provenance['weights'], 'unexpected actor path')
-    return dict(provenance, **status, release=release, mode=MODE, valid=True, cuda_initialized=False,
+    return dict(provenance, **status, release=release, mode=execution, valid=True, cuda_initialized=False,
                 rlinf_git_commit=ev.COMMIT, weights_sha256=saved['sha256'], loader_sha256=HF_SHA)
 
 
@@ -199,23 +211,26 @@ def summarize(rounds):
                                tri_episodes=150) for r in rounds}
 
 
-def run(root, label, step, host):
-    spec, job_id = t.verify_lease(root, ev, host, mode=MODE, runner=FILE,
+def run(root, label, step, host, *, execution=MODE):
+    require(execution in (MODE,RENDER_MODE),'unknown evaluator')
+    spec, job_id = t.verify_lease(root, ev, host, mode=execution, runner=FILE,
                                   extra=['--source',label,'--step',str(step)])
     require(spec['job']['timeout_seconds'] == 10800, 'expected three-hour lease')
     output = root/'official_results.json'
     require(not output.exists(), 'checkpoint evaluation output already exists')
-    report = dict(mode=MODE, source_label=label, target_step=step, git_commit=spec['git_commit'],
+    report = dict(mode=execution, source_label=label, target_step=step, git_commit=spec['git_commit'],
                   rlinf_git_commit=ev.COMMIT, job_id=job_id, complete=False, state='running',
                   phase='admission', rounds=[], started_ns=time.time_ns())
     try:
         host.write_result(output, report)
-        check = admission(label, step, host)
+        check = admission(label, step, host, execution=execution)
         require(check == spec['admission'], 'trained actor or evaluation admission changed')
         report.update({k:check[k] for k in ('source_commit','source_job_id','source_mode','source_evidence_retry',
                                            'weights','weights_sha256','release','checkpoint','loader_sha256')})
         if 'window_diagnostics_replay'in check:
             report['window_diagnostics_replay']=check['window_diagnostics_replay']
+        if execution==RENDER_MODE:
+            report.update(render_route=check['render_route'],renderer={})
         weights = Path(check['weights'])
         initial = weights.stat()
         for decoder, mode in DECODERS.items():
@@ -223,7 +238,12 @@ def run(root, label, step, host):
             work.mkdir()
             report['phase'] = decoder
             host.write_result(output, report)
-            cases = ev.run_in_namespace(work, mode, gpu=True, checkpoint=weights)
+            if execution==RENDER_MODE:
+                from weaver_run.reference_site.rlinf_compact import render_route
+                cases=ev.run_in_namespace(work,mode,gpu=True,checkpoint=weights,renderer=check['render_route'])
+                report['renderer'][decoder]=render_route.evidence(work,25)
+            else:
+                cases = ev.run_in_namespace(work, mode, gpu=True, checkpoint=weights)
             host.write_result(work/'cases.json', cases)
             current = weights.stat()
             require((initial.st_ino,initial.st_size,initial.st_mtime_ns)
@@ -246,7 +266,7 @@ def run(root, label, step, host):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', required=True, choices=[MODE])
+    parser.add_argument('--mode', required=True, choices=[MODE,RENDER_MODE])
     parser.add_argument('--source', required=True)
     parser.add_argument('--step', required=True, type=int)
     parser.add_argument('--output', required=True, type=Path)
@@ -257,7 +277,8 @@ def main():
     root = args.output.resolve()
     require(root == args.output and root.parent == ev.HOME/'experiments' and root.name != args.source
             and host.RLINF_COMMIT == ev.COMMIT, 'expected a new output at the original site')
-    result = admission(args.source, args.step, host) if args.check_only else run(root,args.source,args.step,host)
+    result = (admission(args.source,args.step,host,execution=args.mode)if args.check_only else
+              run(root,args.source,args.step,host,execution=args.mode))
     print(json.dumps(result, allow_nan=False), flush=True)
 
 

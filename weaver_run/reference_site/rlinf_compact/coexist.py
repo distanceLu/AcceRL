@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, TWO_WAY
+from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, ACTIVE_FEEDBACK
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -139,7 +139,7 @@ class Recorder:
         self.actor_control=None
         if mode in ACTOR_FEEDBACK and role=='actor':
             from .actor_lane import Control
-            self.actor_control=Control(obj,root,self.rank,mode==TWO_WAY)
+            self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK)
         if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
@@ -270,10 +270,10 @@ def evidence(work,mode):
     result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
     if mode in PACED:
         from .pace import verify
-        result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode==TWO_WAY)
+        result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK)
         if mode in ACTOR_FEEDBACK:
             from .actor_lane import verify as check_actor
-            result['actor_lane']=check_actor(root,_rows,mode==TWO_WAY)
+            result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK)
         for row in result['pacing']['ranks']:
             lane=json.loads((root/f"lanes{row['rank']}.json").read_bytes())
             _check(lane['rank']==row['rank'] and lane['sm']==[24,48] and

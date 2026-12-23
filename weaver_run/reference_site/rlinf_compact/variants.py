@@ -83,9 +83,25 @@ for _mode,_base in INTERLEAVE.items():
 REDIRECT={DELAY+'-live-balance-render3-export':DELAY+'-live-balance-export',
           FRESH+'-live-balance-render3-export':FRESH+'-live-balance-export',
           DELAY+'-live-balance-render3-sgo-export':SERIAL_SGO}
+def with_render3(base):
+    return base.replace('-live-balance-','-live-balance-render3-')
+
+DISPLACED_SHADOW=with_render3(SHADOW_SGO)
+DISPLACED_TURN=with_render3(TWO_WAY)
+DISPLACED_ATTN=with_render3(RESTORE_ATTN)
+RESTORE_MODES={RESTORE_ATTN,DISPLACED_ATTN}
+WINDOWS.add(DISPLACED_ATTN)
+ACTIVE_FEEDBACK={TWO_WAY,DISPLACED_TURN}
+ACTOR_FEEDBACK=(*ACTOR_FEEDBACK,DISPLACED_SHADOW,DISPLACED_TURN)
+for _base in (PACE,GUARDED_PACE,SHADOW_SGO,TWO_WAY,RESTORE_ATTN,_BASE+'-a100i75-guard-export'):
+    REDIRECT[with_render3(_base)]=_base
 for _mode,_base in REDIRECT.items():
     EXPORT[_mode]=EXPERIMENTS[_mode]=EXPERIMENTS[_base]
-    if _base in RESIDENT:RESIDENT[_mode]=_mode.replace('-sgo-export','-export')
+    if _base in RESIDENT:RESIDENT[_mode]=with_render3(RESIDENT[_base])
+    if _base in PACED:PACED.add(_mode)
+    if _base in FORECAST:FORECAST.add(_mode)
+    if _base in SHARE:SHARE[_mode]=SHARE[_base]
+    if _base in GUARDED:GUARDED[_mode]=GUARDED[_base]
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

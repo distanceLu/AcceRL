@@ -10,12 +10,13 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 
 PROFILE = "rlinf_spatial10"
 PROJECTION_CHECK = "spatial10-profile-projection-integrity"
+RENDER_EVAL = "official-spatial-checkpoint-render3"
 
 
 def accepts_checkpoint(mode, source_mode):
     if mode in FOLLOW:
         return source_mode in (mode.replace('-follow-','-seed-'),mode)
-    if mode=='official-spatial-checkpoint' and source_mode in COMPACT_MODES:
+    if mode in ('official-spatial-checkpoint',RENDER_EVAL) and source_mode in COMPACT_MODES:
         return source_mode not in PROFILE_MODES
     return source_mode in (OFFICIAL_TRAIN_MODE,'official-spatial-resume')
 
@@ -23,6 +24,7 @@ def accepts_checkpoint(mode, source_mode):
 OFFICIAL_EVAL_MODES = ("official-spatial-grpo", "official-spatial-sft", "official-spatial-sft-sample")
 OFFICIAL_TRAIN_MODE = "official-spatial-train1"
 OFFICIAL_JOBS = {"official-spatial-resume": "rlinf_official_resume.py",
+                 RENDER_EVAL: "rlinf_official_checkpoint_eval.py",
                  **{mode: "rlinf_official_resume.py" for mode in COMPACT_MODES},
                  "official-spatial-checkpoint": "rlinf_official_checkpoint_eval.py"}
 OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE, *OFFICIAL_JOBS)
@@ -43,6 +45,7 @@ TIMEOUT_BY_MODE = {
     **{mode: (10 if mode == "spatial10-compact-series" or mode in LAG_SERIES else 5) * 60 * 60
        for mode in COMPACT_MODES},
     "official-spatial-checkpoint": 3 * 60 * 60,
+    RENDER_EVAL: 3 * 60 * 60,
     "speed-sweep": 3 * 60 * 60,
     "train-1m": 12 * 60 * 60,
 }

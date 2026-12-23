@@ -363,7 +363,7 @@ def admission(work, model, source, dist, commit, p):
                         'missing action window')
                 from transformers.models.llama.modeling_llama import LlamaSdpaAttention
                 require(getattr(LlamaSdpaAttention,'_weaver_sdpa_shape',None)==(
-                        (352,440) if mode==control.variants.RESTORE_ATTN else None),
+                        (352,440) if mode in control.variants.RESTORE_MODES else None),
                         'unexpected SDPA restore setting')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
@@ -561,7 +561,7 @@ def execute(root,ev,host,p,record,temp=None):
         if mode in control.variants.PACED:
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
         if mode in control.variants.ACTOR_FEEDBACK:
-            receipt['actor_feedback']=dict(apply=mode==control.variants.TWO_WAY,sm=56)
+            receipt['actor_feedback']=dict(apply=mode in control.variants.ACTIVE_FEEDBACK,sm=56)
     try:
         host.write_result(output,receipt)
         status = preflight(work,ev,host,p,record)

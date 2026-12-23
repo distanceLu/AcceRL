@@ -201,7 +201,7 @@ def collect(work):
     return result
 
 
-def run_in_namespace(work, mode, *, gpu, checkpoint=None):
+def run_in_namespace(work, mode, *, gpu, checkpoint=None,renderer=None):
     from weaver_run.reference_site import rlinf_task0_run as host
     for d in ['home', 'tmp', 'cache', 'libero-config']:
         (work/d).mkdir()
@@ -229,6 +229,18 @@ def run_in_namespace(work, mode, *, gpu, checkpoint=None):
         '"--format=csv,noheader"],text=True).strip())'], env=env, text=True)
     host.check_card_order(inventory)
     host.write_result(work/'gpu_binding.json', dict(devices=inventory.splitlines()))
+    if renderer is not None:
+        from weaver_run.reference_site.rlinf_compact import render_route,matched
+        require(checkpoint is not None and renderer['width']==25 and renderer['assignment']==[0,34,33,33]
+                and hashlib.sha256(Path(render_route.__file__).read_bytes()).hexdigest()==renderer['module_sha256'],
+                'unexpected evaluation placement')
+        src=SOURCE/matched.FILES['reset'][0]
+        require(src.resolve(strict=True)==src,'redirected renderer module')
+        payload=render_route.patch(src.read_bytes(),25)
+        require(hashlib.sha256(payload).hexdigest()==renderer['patch_sha256'],'changed renderer module')
+        route=work/'render_venv.py'
+        with route.open('xb')as f:f.write(payload)
+        prefix=[*prefix[:-2],'--ro-bind',str(route),str(src),*prefix[-2:]]
     argv = [*prefix, str(ENTRY), '--config-path', str(config), '--config-name', 'official_spatial',
             *overrides(mode, work, checkpoint=checkpoint)]
     host.write_result(work/'invocation.json', dict(entry=str(ENTRY), args=argv[len(prefix)+1:],
