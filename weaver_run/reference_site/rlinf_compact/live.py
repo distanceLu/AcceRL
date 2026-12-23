@@ -127,9 +127,11 @@ def predict(worker,request,trace,source,wave,chunk,call):
     from .terminal import eligible
     check(eligible(worker,trace['seed']),'ineligible training model or environment')
     current=trace.setdefault('_slots',{})
-    active=advance(current,source,wave,chunk,request.dones)
+    dual=getattr(worker,'_weaver_interleave',False)
+    lane=f'{source}/{wave%2}' if dual else source
+    active=advance(current,lane,wave,chunk,request.dones)
     if not hasattr(worker,'_weaver_last_logits'):worker._weaver_last_logits={}
-    previous=worker._weaver_last_logits.pop(source,None)
+    previous=worker._weaver_last_logits.pop(lane,None)
     check((chunk==0)==(previous is None),'stale logits across waves')
     frame=Frame(active,previous)
     model=worker.hf_model
@@ -151,8 +153,9 @@ def predict(worker,request,trace,source,wave,chunk,call):
     finally:
         del model._weaver_live_frame
     check(frame.restored,'policy did not consume frame')
-    if chunk<63:worker._weaver_last_logits[source]=frame.cache
+    if chunk<63:worker._weaver_last_logits[lane]=frame.cache
     row=dict(active=active,physical=len(frame.take),predict_ns=time.monotonic_ns()-start)
+    if dual:row.update(predict_start_ns=start,bank=wave%2)
     if gate is not None:row['gate']=gate
     if shadow:
         probes[key]=chunk

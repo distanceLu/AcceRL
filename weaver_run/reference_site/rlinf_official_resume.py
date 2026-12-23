@@ -296,6 +296,11 @@ def admission(work, model, source, dist, commit, p):
                     and bool(getattr(EmbodiedFSDPActor,'_weaver_mps_peer',False))==
                     bool(getattr(MultiStepRolloutWorker,'_weaver_mps_peer',False))==(mode in control.variants.MPS),
                     'incompatible resource scheduling hooks')
+            if mode in control.variants.INTERLEAVE:
+                from rlinf.workers.env.env_worker import EnvWorker
+                require(EnvWorker._weaver_match==(mode,p['training_seed']) and all(
+                        cls._weaver_interleave for cls in (EnvWorker,MultiStepRolloutWorker,RolloutOutput)),
+                        'missing environment interleave or ordered collector')
             if mode in control.variants.SHARE:
                 from rlinf.scheduler.cluster.cluster import Cluster
                 require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),

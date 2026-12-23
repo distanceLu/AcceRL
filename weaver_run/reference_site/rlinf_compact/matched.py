@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, GUARDED, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
+from .variants import BALANCE, CALIBRATE, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -24,6 +24,12 @@ FILES={
     'worker': ('rlinf/workers/rollout/hf/huggingface_worker.py','MultiStepRolloutWorker',
                'd33a2bdb46ea383335fd5127fcf3c730b7135933700d24b49a7b641bf50dbc47'),
 }
+
+
+def targets(mode):
+    if mode not in INTERLEAVE:return FILES
+    from .interleave import ENV_WORKER
+    return dict(FILES,coordinator=ENV_WORKER)
 
 
 def check(ok,why):
@@ -123,7 +129,9 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         for name in ('interference.py','interference_actor.py','interference_infer.py','align.py'):
             module_hashes[name]=sha((HERE/name).read_bytes())
         if mode==interference.MPS100:module_hashes['static_probe.py']=sha((HERE/'static_probe.py').read_bytes())
-    for key,(rel,cls,digest) in FILES.items():
+    if mode in INTERLEAVE:
+        module_hashes['interleave.py']=sha((HERE/'interleave.py').read_bytes())
+    for key,(rel,cls,digest) in targets(mode).items():
         raw=(source/rel).read_bytes()
         check(sha(raw)==digest,'unverified upstream '+rel)
         original[rel]=digest
@@ -158,7 +166,7 @@ def mount(prefix,work,source,mode=None):
         target=source/interference.RUNNER
         check(patch.is_file()and patch.resolve()==patch and target.resolve()==target,'invalid runner mount')
         args.extend(['--ro-bind',str(patch),str(target)])
-    for key,(rel,_,_) in FILES.items():
+    for key,(rel,_,_) in targets(mode).items():
         target=source/rel
         overlay=work/'compact'/f'{key}.py'
         check(overlay.is_file() and overlay.resolve()==overlay and target.resolve()==target,'unexpected overlay path')
@@ -207,7 +215,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
             resume_stream.install(cls,seed,start)
         group_trace.install_env(cls)
     else:
-        check(key=='source','unknown module')
+        check(key=='source'or (key=='coordinator'and mode in INTERLEAVE),'unknown module')
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
         (lag_trace.install_actor if key=='actor' else lag_trace.install_worker)(cls,protocol(mode))
@@ -224,6 +232,9 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         if mode==WINDOW:
             from . import oft_window
             oft_window.install(cls,key)
+    if mode in INTERLEAVE and key in ('worker','source','coordinator'):
+        from . import interleave
+        interleave.install(key,cls)
     cls._weaver_match=(mode,seed)
 
 
@@ -276,6 +287,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             try:
                 from . import live
                 result['live']=live.evidence(work,steps)
+                if mode in INTERLEAVE:
+                    from . import interleave
+                    result['interleave']=interleave.evidence(work)
                 if mode==WINDOW:
                     from . import oft_window
                     result['oft_window']=oft_window.evidence(work,result)

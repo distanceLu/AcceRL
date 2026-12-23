@@ -50,6 +50,11 @@ class FrozenOnly(TestCase):
                     self.assertNotIn(base,r.control.MODES)
                     base='spatial10-seed-prefetch4-mps-live-balance'
                     self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
+                if mode in r.control.variants.INTERLEAVE:
+                    self.assertNotIn(base,r.control.MODES)
+                    self.assertNotIn(mode,r.control.variants.MPS)
+                    base=r.control.variants.INTERLEAVE[mode]
+                    self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
                 if mode==r.control.variants.WINDOW:
                     self.assertNotIn(base,r.control.MODES)
                     base='spatial10-seed-delay4-live-balance'

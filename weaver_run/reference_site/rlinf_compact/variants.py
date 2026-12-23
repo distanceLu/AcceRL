@@ -56,6 +56,12 @@ EXPORT[SERIAL_SGO]=EXPERIMENTS[SERIAL_SGO]=EXPERIMENTS[RESIDENT[SERIAL_SGO]]
 # Standalone work-removal control paired with the serial stale-policy arm.
 WINDOW = DELAY+'-live-balance-oft40-export'
 EXPORT[WINDOW]=EXPERIMENTS[WINDOW]=EXPERIMENTS[DELAY+'-live-balance']
+# Two independent physical vectors, one logical route per rank. First
+# measure the producer pipeline in isolation under both policy versions.
+INTERLEAVE={base+'-live-balance-interleave-export':base+'-live-balance'
+            for base in (DELAY,FRESH)}
+for _mode,_base in INTERLEAVE.items():
+    EXPORT[_mode]=EXPERIMENTS[_mode]=EXPERIMENTS[_base]
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
