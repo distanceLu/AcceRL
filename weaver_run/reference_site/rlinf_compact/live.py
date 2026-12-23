@@ -160,7 +160,15 @@ def predict(worker,request,trace,source,wave,chunk,call):
         target=torch.cuda.get_rng_state()
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             torch.cuda.set_rng_state(initial)
-            ref=call()
+            original_length=getattr(worker,'_weaver_window',None)==40
+            if original_length:
+                check(getattr(model,'_weaver_window',None)==40 and not hasattr(model,'_weaver_full_reference'),
+                      'unverified original-length reference')
+                model._weaver_full_reference=True
+            try:ref=call()
+            finally:
+                if original_length:del model._weaver_full_reference
+            if original_length:row['full_reference']=True
             check(torch.equal(torch.cuda.get_rng_state(),target),'shadow used different CUDA stream length')
             row['shadow']=compare(result[1],ref[1],active)
             del ref

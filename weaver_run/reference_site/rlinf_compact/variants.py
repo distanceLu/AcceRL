@@ -40,6 +40,9 @@ SHARE = {
 }
 for _name in SHARE:
     EXPORT[_name]=EXPERIMENTS[_name]=EXPERIMENTS[_BASE]
+# Standalone work-removal control paired with the serial stale-policy arm.
+WINDOW = DELAY+'-live-balance-oft40-export'
+EXPORT[WINDOW]=EXPERIMENTS[WINDOW]=EXPERIMENTS[DELAY+'-live-balance']
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACE, REPLAYS, SERIES, SHARE, STRICT, protocol
+from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACE, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -69,7 +69,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
     if mode in LIVE:
         from . import live
-        payload=live.patch((source/seeded_rollout.MODEL).read_bytes())
+        patch=live.patch
+        if mode==WINDOW:
+            from . import oft_window
+            module_hashes['oft_window.py']=sha((HERE/'oft_window.py').read_bytes())
+            patch=oft_window.patch
+        payload=patch((source/seeded_rollout.MODEL).read_bytes())
         with (destination/'live_model.py').open('xb') as f:f.write(payload)
         overlay[seeded_rollout.MODEL]=sha(payload)
         module_hashes['live.py']=sha((HERE/'live.py').read_bytes())
@@ -209,6 +214,9 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         if mode in SHARE:
             from . import coexist
             coexist.install(cls,key,mode)
+        if mode==WINDOW:
+            from . import oft_window
+            oft_window.install(cls,key)
     cls._weaver_match=(mode,seed)
 
 
@@ -258,6 +266,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             try:
                 from . import live
                 result['live']=live.evidence(work,steps)
+                if mode==WINDOW:
+                    from . import oft_window
+                    result['oft_window']=oft_window.evidence(work,result)
             except Exception as exc:
                 result['live']=dict(valid=False,error=str(exc)[:500])
                 result['diagnostics_ok']=False

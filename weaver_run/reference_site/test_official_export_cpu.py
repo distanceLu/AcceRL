@@ -35,6 +35,10 @@ class FrozenOnly(TestCase):
                     self.assertNotIn(base,r.control.MODES)
                     base='spatial10-seed-prefetch4-mps-live-balance'
                     self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
+                if mode==r.control.variants.WINDOW:
+                    self.assertNotIn(base,r.control.MODES)
+                    base='spatial10-seed-delay4-live-balance'
+                    self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
                 native=r.plan(parent.name,9,row,mode=base,training_seed=401)
                 self.assertNotIn('evaluation_only',native)
                 self.assertEqual(r.arguments(parent,'model',spec),r.arguments(parent,'model',native))
