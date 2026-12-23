@@ -140,14 +140,20 @@ def predict(worker,request,trace,source,wave,chunk,call):
     shadow=0<len(active)<16 and key not in probes and chunk>=8+16*(wave%2)
     if shadow:initial=torch.cuda.get_rng_state()
     model._weaver_live_frame=frame
+    gate=None
     start=time.monotonic_ns()
     try:
-        result=call()
+        control=getattr(getattr(worker,'_weaver_recorder',None),'control',None)
+        if control is None or trace['step']!=9:
+            result=call()
+        else:
+            result,gate=control.run(wave,chunk,len(frame.take),call)
     finally:
         del model._weaver_live_frame
     check(frame.restored,'policy did not consume frame')
     if chunk<63:worker._weaver_last_logits[source]=frame.cache
     row=dict(active=active,physical=len(frame.take),predict_ns=time.monotonic_ns()-start)
+    if gate is not None:row['gate']=gate
     if shadow:
         probes[key]=chunk
         begin=time.monotonic_ns()

@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import SHARE, TRACE
+from .variants import PACE, SHARE, TRACE
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -135,6 +135,17 @@ class Recorder:
         self.output=root/f'{role}{self.rank}.jsonl'
         _check(not os.path.lexists(self.output),'stale events')
         self.window=Window(root,role) if mode==TRACE and self.rank==0 else None
+        self.control=None
+        if mode==PACE and role=='infer':
+            from .pace import Feedback, Streams
+            stamp=time.monotonic_ns()
+            self.control=Feedback(root,self.rank)
+            # Prove both descriptors before committing to the first rollout.
+            # D8 never uses them. Startup is charged to the end-to-end time.
+            self.control.lanes=Streams()
+            with (root/f'lanes{self.rank}.json').open('x',encoding='ascii')as f:
+                json.dump(dict(rank=self.rank,sm=sorted(self.control.lanes.streams),
+                               creation_ns=time.monotonic_ns()-stamp),f)
 
     def begin(self,step):
         profiled=bool(self.window and step==(8 if self.role=='actor'else 9)
@@ -146,6 +157,7 @@ class Recorder:
         if row['nvtx']:self.window.end()
         self.index+=1
         row.update(extra)
+        if self.control is not None:self.control.finish(row)
         self.buffer.append(json.dumps(row,allow_nan=False,separators=(',',':'))+'\n')
         if flush or len(self.buffer)>=32:
             with self.output.open('a',encoding='ascii')as stream:
@@ -169,10 +181,16 @@ def install(cls,key,mode):
             batch=self._weaver_lag_batches[0]
             pos=len(batch['micro'])
             rec=_rec(self,'actor',mode)
+            extra={}
+            if mode==PACE and batch['step']==8:
+                from .pace import actor
+                n=global_batch_rows//32
+                extra['publish']=actor(rec,batch['index'],pos,n)
             row=rec.begin(batch['step'])
             result=train(self,micro_batch,metrics,is_last=is_last,global_batch_rows=global_batch_rows)
             rec.end(row,is_last,update=batch['index'],micro=pos,last=is_last,
-                    actions=batch['micro'][pos]['valid_actions'])
+                    actions=batch['micro'][pos]['valid_actions'],**extra)
+            if extra and batch['index']==3 and is_last:actor(rec,3,n,n)
             return result
         cls.train_micro_batch=measured
     else:
@@ -191,7 +209,8 @@ def install(cls,key,mode):
             evt=self._weaver_draws['draws'][-1]
             info=evt['live']
             rec.end(row,evt['chunk']==63,source=evt['source'],wave=evt['epoch'],chunk=evt['chunk'],
-                    active=info['physical'],predict_ns=info['predict_ns'],shadow_ns=info.get('shadow_ns',0))
+                    active=info['physical'],predict_ns=info['predict_ns'],shadow_ns=info.get('shadow_ns',0),
+                    **({'gate':info['gate']}if mode==PACE and row['step']==9 else {}))
             return result
         cls._predict_rollout_actions=timed
     cls._weaver_share=mode
@@ -234,4 +253,13 @@ def evidence(work,mode):
         for role in ('actor','infer'):
             report=root/(role+'.nsys-rep')
             reports[role]=report.stat().st_size if report.is_file() and report.resolve()==report else 0
-    return dict(valid=True,events=counts,diagnostic=mode==TRACE,nsys_bytes=reports)
+    result=dict(valid=True,events=counts,diagnostic=mode==TRACE,nsys_bytes=reports)
+    if mode==PACE:
+        from .pace import verify
+        result['pacing']=verify(root,_rows)
+        for row in result['pacing']['ranks']:
+            lane=json.loads((root/f"lanes{row['rank']}.json").read_bytes())
+            _check(lane['rank']==row['rank'] and lane['sm']==[24,48] and
+                   lane['creation_ns']>0 and row['setup_s']==0.,'provisioning outside D8')
+            row['creation_s']=lane['creation_ns']/1e9
+    return result

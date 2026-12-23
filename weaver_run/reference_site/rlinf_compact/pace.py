@@ -1,0 +1,218 @@
+"""Throttle ready OFT calls without holding a request to wait for a batch.
+
+D8 supplies a cost curve. On D9 the frontier is the earlier of local Actor
+progress and the slowest recently observed rollout. Spend any lead first on
+protecting collectives from the numerous narrow calls. All controller inputs
+are snapshots. Nobody waits for a peer to publish. Keep A9 and all sampling
+outside the overlapping interval on the original stream.
+"""
+from collections import Counter
+import ctypes
+import json
+import os
+from pathlib import Path
+from statistics import median
+import time
+
+SIZES=(24,48)
+FULL=78
+MAX_AGE=45_000_000_000
+
+
+def _check(test,why):
+    if not test:raise ValueError('infer pace: '+why)
+
+
+def prices(ends):
+    """Median local D8 completion interval at each of 64 chunk positions."""
+    _check(len(ends)==1024 and all(x<y for x,y in zip(ends,ends[1:])),'incomplete D8 history')
+    point=[median(ends[j]-ends[j-1] for j in range(k or 64,1024,64))for k in range(64)]
+    return [sum(point[:k])/sum(point)for k in range(65)]
+
+
+def fraction(price,completed):
+    _check(0<=completed<=1024,'progress range')
+    return (completed//64+price[completed%64])/16
+
+
+def choose(active,ahead_a,ahead_r,n):
+    """One micro of slack buys a narrow cap. Two buy the wider cap."""
+    _check(0<=active<=16 and 0<=n<=128,'batch or progress geometry')
+    if active==0 or not n:return FULL
+    margin=1/(4*n)
+    lead=max(ahead_a,ahead_r)
+    if active<=3 and lead>margin:return SIZES[0]
+    if lead>2*margin:return SIZES[1]
+    return FULL
+
+
+def _path(root,role,r):
+    return root/f'progress-{role}-{r}.json'
+
+
+def _emit(root,role,r,item):
+    path=_path(root,role,r)
+    tmp=path.with_suffix('.writing')
+    # There is exactly one writer per role and rank, inside the leased job.
+    with tmp.open('x',encoding='ascii')as f:f.write(json.dumps(item,allow_nan=False))
+    tmp.replace(path)
+
+
+def _get(root,role,r):
+    path=_path(root,role,r)
+    try:data=path.read_bytes()
+    except FileNotFoundError:return None
+    return json.loads(data)
+
+
+def actor(rec,idx,pos,n):
+    _check(0<=idx<4 and 0<=pos<=n and 1<=n<=128,'actor progress')
+    done=idx==3 and pos==n
+    msg=dict(seq=rec.index,progress=(idx+pos/n)/4,n=0 if done else n,stamp=time.monotonic_ns())
+    _emit(rec.output.parent,'actor',rec.rank,msg)
+    return msg
+
+
+class Resource(ctypes.Structure):
+    # CUdevResource_v1, CUDA 12.8 / 13.0. Read-only ABI. Only sm.smCount
+    # is common to both SDKs. Extra descriptor fields remain opaque.
+    _fields_=[('kind',ctypes.c_uint),('padding',ctypes.c_ubyte*92),
+              ('count',ctypes.c_uint),('reserved',ctypes.c_ubyte*44)]
+
+
+def bound_sms(driver,stream):
+    _check(Resource.count.offset==96 and ctypes.sizeof(Resource)==144,'resource ABI')
+    green=ctypes.c_void_p()
+    raw=ctypes.c_void_p(stream.cuda_stream)
+    _check(raw.value and driver.cuStreamGetGreenCtx(raw,ctypes.byref(green))==0 and green.value,
+           'green stream identity')
+    data=Resource()
+    _check(driver.cuGreenCtxGetDevResource(green,ctypes.byref(data),ctypes.c_int(1))==0 and
+           data.kind==1,'green SM descriptor')
+    return int(data.count)
+
+
+class Streams:
+    """Two side streams. Do not change current context, weights or RNG."""
+    def __init__(self):
+        import torch
+        self.device=torch.cuda.current_device()
+        self.driver=ctypes.CDLL('libcuda.so.1')
+        _check(torch.cuda.green_contexts.SUPPORTED and
+               torch.cuda.get_device_properties(self.device).multi_processor_count==FULL and
+               os.environ.get('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE')=='100','unexpected base device')
+        self.ctx={};self.streams={}
+        for size in SIZES:
+            green=torch.cuda.GreenContext.create(size,self.device)
+            lane=green.Stream()
+            _check(lane.device.index==self.device and bound_sms(self.driver,lane)==size,'incorrect stream size')
+            self.ctx[size]=green
+            self.streams[size]=lane
+        _check(len({x.cuda_stream for x in self.streams.values()})==2,'aliased lanes')
+
+    def run(self,sm,call):
+        import torch
+        lane=self.streams[sm]
+        base=torch.cuda.current_stream()
+        _check(base.device.index==self.device and base.cuda_stream!=lane.cuda_stream,'wrong parent stream')
+        lane.wait_stream(base)
+        try:
+            with torch.cuda.stream(lane):
+                current=torch.cuda.current_stream()
+                actual=bound_sms(self.driver,current)
+                _check(current.cuda_stream==lane.cuda_stream and actual==sm,'wrong execution lane')
+                answer=call()
+                _check(torch.cuda.current_stream().cuda_stream==lane.cuda_stream,'changed inference stream')
+        finally:
+            base.wait_stream(lane)
+        _check(torch.cuda.current_stream().cuda_stream==base.cuda_stream,'did not restore stream')
+        return answer,actual
+
+
+class Feedback:
+    def __init__(self,root,rank):
+        self.root,self.rank=root,rank
+        self.ends=[]
+        self.price=None
+        self.lanes=None
+
+    def finish(self,row):
+        if row['step']==8:
+            _check(len(self.ends)==row['seq']==row['wave']*64+row['chunk'],'D8 sequence')
+            self.ends.append(row['end_ns'])
+            if len(self.ends)==1024:self.price=prices(self.ends)
+            return
+        n=row['seq']-1024+1
+        _check(row['step']==9 and n-1==row['wave']*64+row['chunk'],'D9 progress')
+        _emit(self.root,'infer',self.rank,dict(seq=n,progress=fraction(self.price,n),stamp=row['end_ns']))
+
+    def run(self,wave,chunk,active,call):
+        _check(self.price is not None,'no preceding D8')
+        start=time.monotonic_ns()
+        own=fraction(self.price,wave*64+chunk)
+        a=_get(self.root,'actor',self.rank)
+        peers=[_get(self.root,'infer',r)for r in range(4)if r!=self.rank]
+        t=time.monotonic_ns()
+        have=lambda x:x and 0<=t-x['stamp']<=MAX_AGE
+        a=a if have(a)else None
+        slow=min([own]+[x['progress']for x in peers if have(x)])
+        selected=choose(active,own-a['progress'],own-slow,a['n'])if a else FULL
+        setup=0
+        if selected!=FULL and self.lanes is None:
+            init=time.monotonic_ns()
+            self.lanes=Streams()
+            setup=time.monotonic_ns()-init
+        record=dict(own=own,slow=slow,actor=a,peers=peers,stamp=t,selected=selected,
+                    lookup_ns=t-start,setup_ns=setup)
+        begin=time.monotonic_ns()
+        if selected==FULL:
+            result=call()
+            actual=FULL
+        else:
+            result,actual=self.lanes.run(selected,call)
+        record.update(bound=actual,call_ns=time.monotonic_ns()-begin)
+        return result,record
+
+
+def verify(root,read):
+    """Replay each decision using only the peer progress preceding the call."""
+    actors=[read(root/f'actor{r}.jsonl')for r in range(4)]
+    workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
+    cost=[prices([x['end_ns']for x in rows[:1024]])for rows in workers]
+    by_rank=[]
+    for r,rows in enumerate(workers):
+        aa={x['seq']:x['publish']for x in actors[r]if x['step']==8}
+        _check(len(aa)==len([x for x in actors[r]if x['step']==8]),'missing training progress')
+        for pos,item in aa.items():
+            e=actors[r][pos]
+            _check(item['stamp']<=e['start_ns'] and item['seq']==pos and
+                   item['progress']==(e['update']+e['micro']/item['n'])/4,'training progress mismatch')
+        counts=Counter()
+        total=setup=0
+        for i,row in enumerate(rows[1024:]):
+            g=row['gate']
+            _check(row['step']==9 and row['seq']==i+1024 and row['source']==r and
+                   i==row['wave']*64+row['chunk'] and row['start_ns']<=g['stamp']<=row['end_ns'],
+                   'changed order or gate outside request')
+            own=fraction(cost[r],i)
+            p=[own]
+            t=g['stamp']
+            for k,peer in zip((x for x in range(4)if x!=r),g['peers'],strict=True):
+                if peer is None:continue
+                n=peer['seq']
+                _check(1<=n<=1024 and peer['stamp']==workers[k][1024+n-1]['end_ns']<=t and
+                       peer['progress']==fraction(cost[k],n),'peer progress mismatch')
+                if t-peer['stamp']<=MAX_AGE:p.append(peer['progress'])
+            a=g['actor']
+            if a is not None:
+                _check(0<=t-a['stamp']<=MAX_AGE and (aa.get(a['seq'])==a or
+                       a['seq']==len(aa) and a['progress']==1. and not a['n']),'unverified frontier')
+            expected=choose(row['active'],own-a['progress'],own-min(p),a['n'])if a else FULL
+            _check(expected==g['selected']==g['bound']and own==g['own']and min(p)==g['slow']and
+                   0<g['call_ns']<=row['predict_ns'],'mismatched replay, time or descriptor')
+            counts[str(expected)]+=1
+            setup+=g['setup_ns'];total+=g['lookup_ns']
+        _check(sum(counts.values())==1024 and 0<counts[str(FULL)]<1024,
+               'inert controller or missing unconstrained work')
+        by_rank.append(dict(rank=r,decisions=dict(counts),setup_s=setup/1e9,lookup_s=total/1e9))
+    return dict(valid=True,ranks=by_rank)

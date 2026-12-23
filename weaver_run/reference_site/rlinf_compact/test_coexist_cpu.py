@@ -28,7 +28,7 @@ class ShareTests(unittest.TestCase):
             self.assertNotIn(mode,v.SERIES)
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
             self.assertEqual(v.protocol(mode),v.PREFETCH)
-            self.assertNotEqual(caps,(100,100))
+            self.assertEqual(caps==(100,100),mode==v.PACE)
             for rank in range(4):
                 for group,role in c.GROUPS.items():
                     env={'RANK':str(rank),'GROUP_NAME':group,'WORLD_SIZE':'4',c.CAP:'100'}
@@ -122,7 +122,7 @@ class ShareTests(unittest.TestCase):
             path.write_text(''.join(json.dumps(v)+'\n' for v in rows))
         def span(i,step,**v):
             return dict(seq=i,step=step,nvtx=False,start_ns=10*i+1,end_ns=10*i+8,**v)
-        k=next(k for k in v.SHARE if k!=v.TRACE)
+        k=next(k for k in v.SHARE if k not in (v.TRACE,v.PACE))
         for r in range(4):
             write(self.root/'lag'/f'actor{r}.jsonl',
                   [dict(event='update',step=8+i//4,index=i%4,micro=[dict(valid_actions=40)])for i in range(8)])

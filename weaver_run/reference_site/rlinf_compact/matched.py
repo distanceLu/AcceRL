@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, REPLAYS, SERIES, SHARE, STRICT, protocol
+from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACE, REPLAYS, SERIES, SHARE, STRICT, protocol
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -89,6 +89,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         payload=coexist.prepare(source,mode)
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
+        if mode==PACE:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
         original.update(coexist.PIN)
         overlay[coexist.CLUSTER]=sha(payload)
     if mode in LAG:

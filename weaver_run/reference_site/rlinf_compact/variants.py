@@ -29,10 +29,14 @@ EXPERIMENTS.update(SERIES)
 # the second the Rollout worker's. Never modify the server-wide MPS limit.
 _BASE = PREFETCH+'-mps-live-balance'
 TRACE = _BASE+'-a75i100-trace-export'
+PACE = _BASE+'-green-pace-export'
 SHARE = {
     TRACE: (75,100),
     _BASE+'-a75i100-export': (75,100),
     _BASE+'-a100i60-export': (100,60),
+    # The two clients see the full device as the parent. Actual D9 forwards
+    # must switch between full and provisioned streams or fail the audit.
+    PACE: (100,100),
 }
 for _name in SHARE:
     EXPORT[_name]=EXPERIMENTS[_name]=EXPERIMENTS[_BASE]
