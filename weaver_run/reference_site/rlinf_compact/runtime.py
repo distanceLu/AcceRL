@@ -5,11 +5,14 @@ from pathlib import Path
 import time
 
 
-def activate(cls, variant, strategy, *, balance_rows=False, probe_balance=False, probe_repeat=False):
+def activate(cls, variant, strategy, *, balance_rows=False, probe_balance=False, probe_repeat=False,
+             strict_update=False):
     from .compact import install
     if variant == 'align' or probe_balance:
         from .align import probe  # Check dependencies in the CPU namespace, before collecting trajectories.
         assert callable(probe)
+    if strict_update and not probe_repeat:
+        raise RuntimeError('strict replay must be explicitly requested')
     if probe_repeat:
         from .repeat import probe
         if variant!='compact' or balance_rows or probe_balance or not callable(probe):
@@ -47,5 +50,6 @@ def activate(cls, variant, strategy, *, balance_rows=False, probe_balance=False,
     install(cls, variant, emit, balance_rows=balance_rows,probe_balance=probe_balance)
     cls._weaver_probe_balance = probe_balance
     cls._weaver_probe_repeat = probe_repeat
+    cls._weaver_strict_update = strict_update
     cls._weaver_compact = (variant, strategy)
     cls._weaver_balance_rows = balance_rows

@@ -5,10 +5,14 @@ determinism requested in warn-only mode B/B, A/B and the return to A.
 Record the actual attention backward nodes, then isolate a single attention
 call with fixed inputs and output gradient on each rank. Only statistics
 leave the process. A changed computation path is not numerical equivalence.
+An explicit strict-update arm replays the entire first optimizer partition,
+with strict determinism in B, and compares private rounded optimizer steps.
 """
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
+import os
+import math
 import warnings
 
 import torch
@@ -133,22 +137,26 @@ class Attention:
         return data
 
 
-def probe(actor,physical,train,emit,*,rows=4096):
+def probe(actor,physical,train,emit,*,rows=4096,strict_update=False):
     params=[p for g in actor.optimizer.param_groups for p in g['params']]
     grid=align._Grid(actor,params[0].device)
     steps=grid.local(lambda:align._check_optimizer(actor,params,grid),'repeat optimizer')
     grid.check(len(physical)>=2 and not flags()[0],'invalid repeat prefix or initial policy')
-    phases={}; pairs={}; refs={}
+    phases={}; pairs={}; refs={}; shadow_refs={}
     initial=flags()
+    workspace=os.getenv('CUBLAS_WORKSPACE_CONFIG')
+    if strict_update and grid.device.type=='cuda':
+        grid.check(workspace==':4096:8','strict replay requires a configured cuBLAS workspace')
     saved=align._Replay(actor.model,grid.device)
     record=dict(event='backward_repeat',rank=grid.rank,phases=phases,pairs=pairs,
+                scope='strict_update'if strict_update else 'warn_prefix',workspace=workspace,
                 optimizer_before=list(steps),initial_flags=initial,restored=False)
-    prefix=physical[:2]
+    prefix=physical if strict_update else physical[:2]
     try:
         for label in ('a1','a2','b1','b2','a3'):
             grid.local(saved.restore,'restore RNG and buffers')
-            mode='warn' if label.startswith('b')else 'native'
-            trace=Attention(label=='a1')
+            mode=('strict'if strict_update else 'warn') if label.startswith('b')else 'native'
+            trace=Attention(label=='a1'and not strict_update)
             with warnings.catch_warnings(record=True)as warning_log,policy(mode),trace.watch():
                 warnings.simplefilter('once')
                 observed=flags()
@@ -161,9 +169,9 @@ def probe(actor,physical,train,emit,*,rows=4096):
             grads=[p.grad.detach()for p in params]
             if label in ('a1','b1'):
                 refs[label]=([g.clone()for g in grads],logp)
-            if label!='a1':
-                source='b1'if label=='b2'else 'a1'
-                name={'a2':'aa','b1':'ab','b2':'bb','a3':'return'}[label]
+            source='b1'if label=='b2'else 'a1'
+            name={'a2':'aa','b1':'ab','b2':'bb','a3':'return'}.get(label)
+            if name:
                 g,r=refs[source]
                 gd=align._compare(grid,g,grads)
                 gd.pop('per_shard',None)
@@ -171,8 +179,23 @@ def probe(actor,physical,train,emit,*,rows=4096):
                 del g,r
                 if label=='b2':del refs['b1']
             del grads
+            if strict_update:
+                # Clip after recording the original gradients. The same native
+                # Adam implementation and parameters are used on both sides.
+                norm=float(actor._strategy.clip_grad_norm_(model=actor.model))
+                grid.check(math.isfinite(norm) and norm>0,'nonfinite gradient norm')
+                phases[label]['unclipped_grad_norm']=norm
+                update=grid.local(lambda:align._shadow_step(actor.optimizer,params),'repeat shadow Adam')
+                if name:
+                    diff=align._compare(grid,shadow_refs[source],update,params)
+                    diff.pop('per_shard',None)
+                    pairs[name]['update']=diff
+                if label in ('a1','b1'):shadow_refs[label]=update
+                if label=='b2':del shadow_refs['b1']
+                del update
             emit(dict(event='repeat_phase',rank=grid.rank,phase=label,**phases[label]))
         refs.clear()
+        shadow_refs.clear()
         actor.optimizer.zero_grad(set_to_none=True)
         record['attention']=grid.local(tape.isolated,'isolated attention')
     finally:

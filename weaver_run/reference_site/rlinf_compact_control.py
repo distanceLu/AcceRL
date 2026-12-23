@@ -35,7 +35,7 @@ variants = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(variants)
 LAG = variants.LAG
 PROFILE[variants.CALIBRATE]='fixed4'
-PROFILE[variants.REPEAT]='fixed4'
+PROFILE.update({k:'fixed4'for k in variants.REPLAYS})
 SEEDED.update({m:'fixed4' for m in LAG})
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
@@ -127,7 +127,7 @@ def valid_cycles(mode, n):
 def verify_repeat(events,mode):
     runs=[r for r in events if r['event']=='backward_repeat']
     phases=[r for r in events if r['event']=='repeat_phase']
-    if mode!=variants.REPEAT:
+    if mode not in variants.REPLAYS:
         require(not runs and not phases,'repeat outside disposable diagnostic')
         return
     require(len(runs)==1 and [r['phase']for r in phases]==['a1','a2','b1','b2','a3'],
@@ -137,16 +137,24 @@ def verify_repeat(events,mode):
             set(r['optimizer_before'])=={28} and not r['initial_flags'][0] and
             set(r['pairs'])=={'aa','bb','ab','return'},'optimizer or probe state changed')
     valid=r['phases']['a1']['valid_actions']
+    strict=mode==variants.STRICT
+    width=2
+    if strict:
+        first=next(v for v in events if v['event']=='batch')
+        width=first['micro_batches']
+        require(width>2 and first['index']==0 and r['workspace']==':4096:8' and
+                r['scope']=='strict_update','strict replay scope')
     for row in phases:
         phase=row['phase']
         item=r['phases'][phase]
-        require(item['micro_batches']==2 and item['valid_actions']==valid and valid>0 and
+        require(item['micro_batches']==width and item['valid_actions']==valid and valid>0 and
                 all(row[k]==v for k,v in item.items())and
-                item['flags']==([True,True]if phase.startswith('b')else r['initial_flags']),
+                item['flags']==([True,not strict]if phase.startswith('b')else r['initial_flags']),
                 'invalid prefix geometry or determinism policy')
     for pair in r['pairs'].values():
         require(pair['gradient']['count']==7541237184 and pair['logprobs']['count']==7*valid,
                 'not all parameters or active tokens were compared')
+        if strict:require(pair['update']['count']==7541237184,'missing shadow update')
 
 
 def evidence(work, mode, expected_actions):
@@ -224,7 +232,7 @@ def evidence(work, mode, expected_actions):
     if variant == 'dense':
         require(counts['original_rows'] == counts['physical_rows'], 'dense control lost rows')
     return dict(**counts, micro_batches_per_rank=widths[0], variant=variant, sharding=strategy,
-                diagnostic=variant=='align' or mode in (variants.CALIBRATE,variants.REPEAT),
+                diagnostic=variant=='align' or mode in (variants.CALIBRATE,*variants.REPLAYS),
                 metric_buckets='physical_micro_batches',
                 **({'cycles':cycles} if mode==SERIES or mode in SEEDED else {}),
                 rank_log_sha256=[digest(p.read_bytes()) for p in paths])

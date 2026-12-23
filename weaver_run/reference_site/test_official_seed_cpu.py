@@ -140,5 +140,11 @@ class MatchedSeed(unittest.TestCase):
         self.assertIn('+env.train.skip_intermediate_renders=true',r.arguments(self.root,'model',p))
         with self.assertRaises(ValueError):r.plan(root.name,9,parent,mode=name,training_seed=503)
         with self.assertRaises(ValueError):r.plan(self.label,8,self.parent,mode=name,training_seed=503)
+        strict=r.control.variants.STRICT
+        s=r.plan(root.name,8,parent,mode=strict,training_seed=503)
+        self.assertEqual(dict(p,experiment=strict),s)
+        self.assertFalse(queue.accepts_checkpoint('official-spatial-checkpoint',strict))
+        self.assertEqual(r.arguments(self.root,'model',p),r.arguments(self.root,'model',s))
+        with self.assertRaises(ValueError):r.plan(root.name,9,parent,mode=strict,training_seed=503)
 
 if __name__=='__main__':unittest.main()

@@ -8,7 +8,7 @@ own keyed CUDA RNG. Do not activate on a generic unseeded rollout worker.
 from functools import wraps
 import json
 from pathlib import Path
-from .variants import CALIBRATE,LAG,REPEAT
+from .variants import CALIBRATE,LAG,REPLAYS
 
 INTERVAL=128
 MODEL='rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model'
@@ -19,7 +19,7 @@ MODES={'spatial10-seed-terminal','spatial10-seed-terminal2','spatial10-seed-term
 
 def applies(mode):
     # These stages differ in checkpoint retention and stream offset only.
-    return (mode in (CALIBRATE,REPEAT,'spatial10-profile-interference','spatial10-profile-interference-mps100') or
+    return (mode in (CALIBRATE,*REPLAYS,'spatial10-profile-interference','spatial10-profile-interference-mps100') or
             (mode or '').replace('-profile-','-seed-').replace('-follow-','-seed-') in MODES)
 
 

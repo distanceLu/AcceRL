@@ -277,7 +277,7 @@ def install(actor_cls, mode, emit, *, balance_rows=False, probe_balance=False):
                 del local, reference
             if getattr(self,'_weaver_probe_repeat',False) and i==0 and not getattr(self,'_weaver_probed',False):
                 from .repeat import probe
-                probe(self,physical,train.__get__(self),emit)
+                probe(self,physical,train.__get__(self),emit,strict_update=self._weaver_strict_update)
                 self._weaver_probed=True
             self._weaver_physical_rows = len(indices)
             self._weaver_finite = True

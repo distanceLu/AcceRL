@@ -27,6 +27,14 @@ def _worker(rank,path):
         assert all(x['gradient']['differing']==0 for x in item['pairs'].values())
         assert item['pairs']['aa']['logprobs']['count']==7*item['phases']['a1']['valid_actions']
         assert all(v['step'].item()==1 for v in actor.optimizer.state.values())
+        # The strict variant must replay a full update, including one rank with
+        # no effective rows and a real all-gather/reduce-scatter path.
+        dense,_,_=_batches(torch.bfloat16,rank)
+        strict=[]
+        repeat.probe(actor,dense,actor.train,strict.append,rows=16,strict_update=True)
+        assert strict[-1]['pairs']['bb']['gradient']['differing']==0
+        assert strict[-1]['pairs']['bb']['update']['differing']==0
+        assert strict[-1]['phases']['b1']['micro_batches']==4
         actor.real_step(packed)
         assert all(v['step'].item()==2 for v in actor.optimizer.state.values())
     finally:
@@ -122,6 +130,45 @@ class Repeat(unittest.TestCase):
         self.assertNotIn(m,variants.BALANCE)
         self.assertFalse(control.valid_cycles(m,2))
         self.assertTrue(control.valid_cycles(m,1))
+
+    def test_strict_update_covers_all_microbatches_and_rounded_adam(self):
+        m=variants.STRICT
+        self.assertIn(m,control.PROFILE)
+        self.assertIn(m,variants.END_FRAME)
+        self.assertTrue(terminal.applies(m))
+        self.assertNotIn(m,variants.LAG)
+        self.assertNotIn(m,variants.BALANCE)
+        a=ToyActor(torch.bfloat16)
+        dense,_,_=_batches(torch.bfloat16)
+        events=[]
+        initial=repeat.flags()
+        before=[p.detach().clone()for p in a.model.parameters()]
+        repeat.probe(a,dense,a.train,events.append,rows=16,strict_update=True)
+        self.assertEqual(repeat.flags(),initial)
+        record=events[-1]
+        self.assertEqual(record['scope'],'strict_update')
+        self.assertEqual(len(a.traces),5*len(dense))
+        self.assertTrue(all(x['micro_batches']==len(dense)for x in record['phases'].values()))
+        self.assertEqual(record['phases']['b1']['flags'],(True,False))
+        self.assertEqual(record['phases']['a3']['flags'],initial)
+        self.assertEqual(record['pairs']['bb']['update']['differing'],0)
+        self.assertEqual(record['pairs']['return']['gradient']['differing'],0)
+        self.assertTrue(all(torch.equal(p,q)for p,q in zip(before,a.model.parameters())))
+        self.assertTrue(all(v['step'].item()==1 for v in a.optimizer.state.values()))
+        self.assertTrue(all(p.grad is None for p in a.model.parameters()))
+        json.dumps(record,allow_nan=False)
+        sample=json.loads(json.dumps(events))
+        payload=sample[-1]
+        payload.update(optimizer_before=[28]*36,optimizer_after=[28]*36,workspace=':4096:8')
+        for v in payload['pairs'].values():
+            v['gradient']['count']=v['update']['count']=7541237184
+        sample.insert(0,dict(event='batch',index=0,micro_batches=4))
+        control.verify_repeat(sample,variants.STRICT)
+        with self.assertRaises(ValueError):control.verify_repeat(sample,variants.REPEAT)
+        sample[0]['micro_batches']=37
+        with self.assertRaises(ValueError):control.verify_repeat(sample,variants.STRICT)
+        a.real_step(dense)
+        self.assertTrue(all(v['step'].item()==2 for v in a.optimizer.state.values()))
 
     @unittest.skipUnless(os.environ.get('WEAVER_ALIGN_TEST_FSDP')=='1','four-rank CPU test')
     def test_four_rank_replay(self):
