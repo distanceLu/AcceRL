@@ -28,7 +28,14 @@ class FrozenOnly(TestCase):
                 self.assertNotIn(mode,r.control.PROFILE)
                 self.assertTrue(q.accepts_checkpoint('official-spatial-checkpoint',mode))
                 with self.assertRaises(ValueError):r.plan(parent.name,8,row,mode=mode,training_seed=401)
-                native=r.plan(parent.name,9,row,mode=mode.removesuffix('-export'),training_seed=401)
+                base=mode.removesuffix('-export')
+                if mode in r.control.variants.SHARE:
+                    # The two-cycle caps are frozen-only. Compare to the
+                    # original balanced runner with identical training arguments.
+                    self.assertNotIn(base,r.control.MODES)
+                    base='spatial10-seed-prefetch4-mps-live-balance'
+                    self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
+                native=r.plan(parent.name,9,row,mode=base,training_seed=401)
                 self.assertNotIn('evaluation_only',native)
                 self.assertEqual(r.arguments(parent,'model',spec),r.arguments(parent,'model',native))
 

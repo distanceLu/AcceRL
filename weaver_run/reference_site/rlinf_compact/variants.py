@@ -25,6 +25,17 @@ EXPERIMENTS.update(EXPORT)
 SERIES = {name+'-frame-series':axes for name,axes in EXPERIMENTS.items()
           if name.endswith('-live-balance')}
 EXPERIMENTS.update(SERIES)
+# These are separate two-cycle arms. The first observed cap is the Actor's,
+# the second the Rollout worker's. Never modify the server-wide MPS limit.
+_BASE = PREFETCH+'-mps-live-balance'
+TRACE = _BASE+'-a75i100-trace-export'
+SHARE = {
+    TRACE: (75,100),
+    _BASE+'-a75i100-export': (75,100),
+    _BASE+'-a100i60-export': (100,60),
+}
+for _name in SHARE:
+    EXPORT[_name]=EXPERIMENTS[_name]=EXPERIMENTS[_BASE]
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

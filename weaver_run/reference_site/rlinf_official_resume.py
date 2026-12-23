@@ -296,6 +296,10 @@ def admission(work, model, source, dist, commit, p):
                     and bool(getattr(EmbodiedFSDPActor,'_weaver_mps_peer',False))==
                     bool(getattr(MultiStepRolloutWorker,'_weaver_mps_peer',False))==(mode in control.variants.MPS),
                     'incompatible resource scheduling hooks')
+            if mode in control.variants.SHARE:
+                from rlinf.scheduler.cluster.cluster import Cluster
+                require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),
+                        'missing role-specific worker setup')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
         if mode in control.FOLLOW:
@@ -483,6 +487,10 @@ def execute(root,ev,host,p,record,temp=None):
     output = root/'official_results.json'
     if mode in control.PROBES or mode in (control.variants.CALIBRATE,*control.variants.REPLAYS):
         receipt.update(diagnostic_only=True,comparable_training_time=False)
+    if mode in control.variants.SHARE:
+        receipt['requested_caps']=dict(zip(('actor','infer'),control.variants.SHARE[mode]))
+        if mode==control.variants.TRACE:
+            receipt.update(profiled_rank=0,comparable_training_time=False)
     try:
         host.write_result(output,receipt)
         status = preflight(work,ev,host,p,record)

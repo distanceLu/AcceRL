@@ -1,4 +1,4 @@
-"""Host-only E3 guard. Attach to the queue's existing MPS server at 100/100.
+"""Host-only guard. Attach to the queue's existing, unmodified MPS server.
 
 No control command here starts/stops a daemon, changes a cap or modifies a
 client. Keep the GPU namespace and private shm, sharing only the authorized
@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 
 from .interference import MPS100, PARTIES as PEERS
-from .variants import EXPORT,MPS,SERIES
+from .variants import EXPORT,MPS,SERIES,SHARE
 
 CONCURRENT = ('E2a','E2b')
 
@@ -197,28 +197,37 @@ def _birth(short,pid,leader):
     return local,birth,ns
 
 
-def _workers(ready,owned,devices,uuids):
+def _workers(ready,owned,devices,uuids,caps=None):
     _check(set(ready)==set(PEERS) and len(set(uuids))==4,'missing peers or cards')
+    _check(caps is None or caps in SHARE.values(),'unknown client limits')
+    requested=dict(zip(('actor','infer'),caps or (100,100)))
     by_local = {v[0]:pid for pid,v in owned.items()}
     _check(len(by_local)==len(owned) and len({v[2] for v in owned.values()})==1,'mixed PID namespace')
     out = []
     for role,rank in PEERS:
         rec = ready[role,rank]
         local = rec['pid']
+        cap,sm=requested[role],rec['sm_count']
+        # MPS rounds down to supported SM counts. Reject a full device for a
+        # capped worker even if the environment advertises the requested limit.
+        _check(type(sm)is int and (sm==78 if cap==100 else
+               0<sm<78 and 0<=78*cap-100*sm<400),'effective device size')
         _check(rec['role']==role and rec['rank']==rank and type(local) is int and local in by_local
-               and rec['sm_count']==78 and str(rec['client_cap'])=='100'
+               and str(rec['client_cap'])==str(cap)
                and _uuid(rec['device'])==_uuid(uuids[rank]),'role, device, client or visible SM mismatch')
         host = by_local[local]
         _check({x for x in devices if x[0]==host}=={(host,local,uuids[rank])},
                'client not registered solely on assigned GPU')
         out.append(dict(role=role,rank=rank,gpu_index=4+rank,device=uuids[rank],host_pid=host,
                         pid=local,birth_ticks=owned[host][1],namespace=owned[host][2],
-                        sm_count=78,client_cap_pct=100))
+                        sm_count=sm,client_cap_pct=cap))
     _check(len({x['host_pid'] for x in out})==8,'duplicate worker PID')
+    _check(all(len({x['sm_count']for x in out if x['role']==role})==1
+               for role in requested),'inconsistent effective SM counts by role')
     return out
 
 
-def _snapshot(short,auth,retries,leader,ready):
+def _snapshot(short,auth,retries,leader,ready,caps=None):
     """Reject direct CUDA fallback, foreign clients and torn registrations."""
     sid = auth['server']['pid']
     start = time.monotonic_ns()
@@ -228,7 +237,7 @@ def _snapshot(short,auth,retries,leader,ready):
     ps = short.control(f'ps -p {sid}',auth,retries)
     devices = short.clients_by_device(ps,sid,{k:v[0] for k,v in owned.items()},short.mps_agent.GPUS)
     _check(not (_apps(short)-ids-{sid}),'non-MPS compute application')
-    workers = _workers(ready,owned,devices,short.mps_agent.GPUS)
+    workers = _workers(ready,owned,devices,short.mps_agent.GPUS,caps)
     _check(ids==_clients(short,auth,retries) and
            all(_birth(short,pid,leader)==v for pid,v in owned.items()),'unstable client snapshot')
     return dict(start_ns=start,end_ns=time.monotonic_ns(),workers=workers,job_client_count=len(ids))
@@ -310,6 +319,11 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
     _check(pipe.resolve(strict=True)==pipe and pipe.is_dir() and pipe.stat().st_uid==os.getuid()
            and auth['pipe']==str(pipe),'invalid authorized pipe')
     cmd,settings = _mount(prefix,env,str(pipe))
+    caps=SHARE.get(mode)
+    if caps:
+        directory=work/'timeline'
+        directory.mkdir()
+        settings['WEAVER_SHARE_ROOT']=str(directory)
     retries = []
     _idle(short,auth,retries)
     with subprocess.Popen([*cmd,*argv],env=settings,stdout=log,stderr=subprocess.STDOUT) as child:
@@ -319,7 +333,7 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
             else:
                 from .joint_mps import monitor
                 target=_read(work.parent/'experiment.json')['settings']['target_step']if mode in SERIES else 9
-                proof = monitor(child,folder,short,auth,retries,deadline,target)
+                proof = monitor(child,folder,short,auth,retries,deadline,target,caps=caps)
         finally:
             # Only the subprocess we created. Never signal a server or client
             # selected from the MPS control listing.
@@ -335,7 +349,8 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
                            allow_nan=False).encode())
     teardown = _drain(short,auth,retries,proof,deadline)
     result = dict(valid=True,mps_verified=True,mode=mode,job_id=job_id,ipc='pipe-only',teardown=teardown,
-                  server=auth['server']['pid'],client_cap_pct=100,workers=proof['warm_train' if profile else 'early']['workers'],
+                  server=auth['server']['pid'],client_cap_pct=(dict(zip(('actor','infer'),caps))if caps else 100),
+                  workers=proof['warm_train' if profile else 'early']['workers'],
                   snapshots=proof,control_retries=retries,diagnostic_only=profile)
     with out.open('xb') as f:
         f.write(json.dumps(result,allow_nan=False).encode())

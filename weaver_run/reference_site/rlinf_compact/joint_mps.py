@@ -79,7 +79,7 @@ def _verify_window(folder,rollout_step,prefix,a,b):
                'MPS registration outside concurrent peer intervals')
 
 
-def monitor(child,folder,short,auth,retries,deadline,target=9):
+def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None):
     proof={}
     _check(type(target)is int and target in (9,11,13),'MPS window count')
     next_check=0.
@@ -99,7 +99,7 @@ def monitor(child,folder,short,auth,retries,deadline,target=9):
             if time.monotonic_ns()>=last+gap*10**9:
                 tag=prefix+('early'if early else 'late')
                 try:
-                    observed=_snapshot(short,auth,retries,child.pid,ready)
+                    observed=_snapshot(short,auth,retries,child.pid,ready,caps)
                     proof[tag]=observed
                     _write(folder/f'{tag}.json',observed)
                 except subprocess.TimeoutExpired:

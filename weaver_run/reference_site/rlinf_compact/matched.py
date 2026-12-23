@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, REPLAYS, SERIES, STRICT, protocol
+from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, REPLAYS, SERIES, SHARE, STRICT, protocol
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -84,6 +84,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     if mode in MPS:
         for name in ('static_probe.py','joint_mps.py','interference.py'):
             module_hashes[name]=sha((HERE/name).read_bytes())
+    if mode in SHARE:
+        from . import coexist
+        payload=coexist.prepare(source,mode)
+        with (destination/'cluster.py').open('xb')as f:f.write(payload)
+        module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
+        original.update(coexist.PIN)
+        overlay[coexist.CLUSTER]=sha(payload)
     if mode in LAG:
         check(variant=='compact' and schedule=='fixed4'and start is None,'unsupported overlap geometry')
         src=source/interference.RUNNER
@@ -125,6 +132,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
 def mount(prefix,work,source,mode=None):
     from . import interference,seeded_rollout
     args=[]
+    if mode in SHARE:
+        from .coexist import CLUSTER
+        patch=work/'compact'/'cluster.py'
+        target=source/CLUSTER
+        check(patch.is_file()and patch.resolve()==patch and target.resolve()==target,'invalid cluster mount')
+        args.extend(['--ro-bind',str(patch),str(target)])
     if mode in LIVE:
         patch=work/'compact'/'live_model.py'
         target=source/seeded_rollout.MODEL
@@ -192,6 +205,9 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         if mode in MPS:
             from .joint_mps import observe
             observe(cls,key,series=mode in SERIES)
+        if mode in SHARE:
+            from . import coexist
+            coexist.install(cls,key,mode)
     cls._weaver_match=(mode,seed)
 
 
@@ -230,6 +246,13 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end)
         result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE,series_end=end)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
+        if mode in SHARE:
+            try:
+                from . import coexist
+                result['timeline']=coexist.evidence(work,mode)
+            except Exception as exc:
+                result['timeline']=dict(valid=False,error=str(exc)[:500])
+                result['diagnostics_ok']=False
         if mode in LIVE:
             try:
                 from . import live
