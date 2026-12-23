@@ -152,7 +152,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         if mode in REDIRECT and key=='reset':
             from . import render_route
             module_hashes['render_route.py']=sha((HERE/'render_route.py').read_bytes())
-            raw=render_route.patch(raw,16)
+            raw=render_route.patch(raw,32 if mode in INTERLEAVE else 16)
         original[rel]=digest
         hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
               'try:\n    from rlinf_compact.matched import activate as _weaver_matched\n'
@@ -295,7 +295,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             result['diagnostics_ok']=False
     if mode in REDIRECT:
         from . import render_route
-        result['renderer']=render_route.evidence(work,16)
+        result['renderer']=render_route.evidence(work,32 if mode in INTERLEAVE else 16)
     if mode in LAG:
         from . import lag_runner,lag_trace
         end=steps[-1]['step'] if mode in SERIES else None

@@ -1,4 +1,4 @@
-"""Reroute only the 16 or 25 spawned LIBERO simulation children of local
+"""Reroute only the 16, paired 16, or 25 spawned LIBERO children of local
 rank 0. All four CUDA model workers and all environment coordinators keep
 their original devices. A separate mode records this change in provenance.
 """
@@ -15,7 +15,7 @@ def need(ok,reason):
 
 
 def destination(rank,slot,width):
-    need(type(slot)is int and type(rank)is int and width in (16,25)
+    need(type(slot)is int and type(rank)is int and width in (16,25,32)
          and rank in range(4)and slot in range(width),'unsupported vector')
     return rank if rank else 1+slot%3
 
@@ -49,14 +49,25 @@ def child(slot,width):
 def patch(raw,width):
     from .matched import FILES,replace_once
     name,_,digest=FILES['reset']
-    need(width in (16,25)and hashlib.sha256(raw).hexdigest()==digest,'different upstream LIBERO implementation')
+    need(width in (16,25,32)and hashlib.sha256(raw).hexdigest()==digest,'different upstream LIBERO implementation')
     src=raw.decode('utf8')
     src=replace_once(src,'        is_libero_mem: bool = False,\n    ):\n        ctx = multiprocessing.get_context("spawn")',
        '        is_libero_mem: bool = False,\n        renderer_slot: int = -1,\n    ):\n        ctx = multiprocessing.get_context("spawn")')
     src=replace_once(src,'        self.process = ctx.Process(target=_worker, args=args, daemon=True)',
        '        self.process = ctx.Process(target=_weaver_renderer, args=(renderer_slot,*args), daemon=True)')
     key='        def worker_fn(fn: Callable[[], gym.Env]) -> ReconfigureSubprocEnvWorker:'
-    src=replace_once(src,key,f'        assert len(env_fns)=={width}\n        slots=iter(range({width}))\n'+key)
+    if width==32:
+        # One Ray environment actor owns both B16 vectors. Never infer the
+        # bank from child PIDs or from the order in which they finish.
+        src=replace_once(src,key,
+            '        bank = ReconfigureSubprocEnv._weaver_bank_count\n'
+            '        if len(env_fns)!=16 or bank not in (0,1):\n'
+            '            raise ValueError("unexpected renderer bank")\n'
+            '        ReconfigureSubprocEnv._weaver_bank_count += 1\n'
+            '        slots = iter(range(16*bank,16*(bank+1)))\n'+key)
+        src+='\nReconfigureSubprocEnv._weaver_bank_count=0\n'
+    else:
+        src=replace_once(src,key,f'        assert len(env_fns)=={width}\n        slots=iter(range({width}))\n'+key)
     src=replace_once(src,'                fn, share_memory=False, is_libero_mem=is_libero_mem',
                          '                fn, share_memory=False, is_libero_mem=is_libero_mem, renderer_slot=next(slots)')
     here=Path(__file__).resolve().parent.parent

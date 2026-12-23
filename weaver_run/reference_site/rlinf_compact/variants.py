@@ -93,6 +93,9 @@ RESTORE_MODES={RESTORE_ATTN,DISPLACED_ATTN}
 WINDOWS.add(DISPLACED_ATTN)
 ACTIVE_FEEDBACK={TWO_WAY,DISPLACED_TURN}
 ACTOR_FEEDBACK=(*ACTOR_FEEDBACK,DISPLACED_SHADOW,DISPLACED_TURN)
+for _original,_control in tuple(INTERLEAVE.items()):
+    REDIRECT[with_render3(_original)]=_original
+    INTERLEAVE[with_render3(_original)]=_control
 for _base in (PACE,GUARDED_PACE,SHADOW_SGO,TWO_WAY,RESTORE_ATTN,_BASE+'-a100i75-guard-export'):
     REDIRECT[with_render3(_base)]=_base
 for _mode,_base in REDIRECT.items():
