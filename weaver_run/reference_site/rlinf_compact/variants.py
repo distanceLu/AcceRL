@@ -69,6 +69,9 @@ EXPORT[SERIAL_SGO]=EXPERIMENTS[SERIAL_SGO]=EXPERIMENTS[RESIDENT[SERIAL_SGO]]
 # Standalone work-removal control paired with the serial stale-policy arm.
 WINDOW = DELAY+'-live-balance-oft40-export'
 EXPORT[WINDOW]=EXPERIMENTS[WINDOW]=EXPERIMENTS[DELAY+'-live-balance']
+RESTORE_ATTN=DELAY+'-live-balance-oft40-attn440-export'
+WINDOWS={WINDOW,RESTORE_ATTN}
+EXPORT[RESTORE_ATTN]=EXPERIMENTS[RESTORE_ATTN]=EXPERIMENTS[WINDOW]
 # Two independent physical vectors, one logical route per rank. First
 # measure the producer pipeline in isolation under both policy versions.
 INTERLEAVE={base+'-live-balance-interleave-export':base+'-live-balance'

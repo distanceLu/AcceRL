@@ -121,7 +121,32 @@ def install(cls,key):
     cls._weaver_window=40
 
 
-def evidence(work,matched):
+def validate_count(log,key,calls,rows,probes,shadows,restored):
+    """Terminal value probes still run OFT on the original 16 logical lanes.
+
+    They are recorded as unkeyed forwards by the sampler, separately from
+    keyed actions. Whole-batch action shadows take the *untrimmed* path.
+    A missing decision cannot be traded against a fallback row.
+    """
+    check(key in ('worker','actor')and calls>0 and rows>0 and 0<=probes and 0<=shadows,
+          'unverified ledger')
+    check(key=='worker'or not(probes or shadows),'unexpected actor probe')
+    n=calls+probes
+    b=rows+16*probes
+    expected=dict(calls=n,rows=b)
+    if restored:
+        count=log.get('restored_sdpa',0)
+        if key=='actor':
+            check(32*n<=count<=64*n and b==32*n,'decoder depth or checkpoint replay')
+            expected.update(restored_sdpa=count,restored_rows=32*count)
+        else:
+            expected.update(restored_sdpa=32*n,restored_rows=32*b)
+            if shadows:expected.update(original_sdpa=32*shadows)
+    check(log==expected,'coverage or fallback')
+
+
+def evidence(work,matched,*,restored=False):
+    from .terminal import verify
     total=Counter()
     for i,step in enumerate((8,9)):
         batches=sum(x['micro_batches_per_rank']for x in matched['lag_trace']['cycles'][i]['updates'])
@@ -130,10 +155,20 @@ def evidence(work,matched):
             draws=[e['live']for e in events['draws']]
             check(all(e.get('full_reference')is True for e in draws if 'shadow'in e),'shadow reference')
             sizes=[e['physical']for e in draws if e['physical']]
+            unkeyed=verify(events)['probes']
+            shadows=sum('shadow'in x for x in draws)
+            total['probe_calls']+=unkeyed
+            total['probe_rows']+=16*unkeyed
             for key,n,rows in (('actor',batches,batches*32),('worker',len(sizes),sum(sizes))):
                 path=work/'oft_window'/f'{key}-{rank}-{step}.json'
-                check(path.resolve(strict=True)==path and json.loads(path.read_bytes())==dict(calls=n,rows=rows),
-                      'coverage or fallback')
+                check(path.resolve(strict=True)==path,'redirected window receipt')
+                ledger=json.loads(path.read_bytes())
+                validate_count(ledger,key,n,rows,unkeyed if key=='worker'else 0,
+                               shadows if key=='worker'else 0,restored)
+                if restored:
+                    total[key+'_restored_sdpa']+=ledger['restored_sdpa']
+                    total[key+'_original_sdpa']+=ledger.get('original_sdpa',0)
                 total[key+'_calls']+=n
                 total[key+'_rows']+=rows
-    return dict(valid=True,prompt=40,length=352,projection_positions=[295,351],**total)
+    return dict(valid=True,prompt=40,length=352,attention_length=440 if restored else 352,
+                projection_positions=[295,351],**total)

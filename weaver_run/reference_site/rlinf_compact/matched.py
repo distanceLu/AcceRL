@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
+from .variants import BALANCE, CALIBRATE, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_ATTN, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -80,10 +80,17 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
             from . import sampler_guard
             module_hashes['sampler_guard.py']=sha((HERE/'sampler_guard.py').read_bytes())
             patch=sampler_guard.patch
-        if mode==WINDOW:
+        if mode in WINDOWS:
             from . import oft_window
             module_hashes['oft_window.py']=sha((HERE/'oft_window.py').read_bytes())
             patch=oft_window.patch
+            if mode==RESTORE_ATTN:
+                from . import sdpa_shape
+                module_hashes['sdpa_shape.py']=sha((HERE/'sdpa_shape.py').read_bytes())
+                adapted=sdpa_shape.patch(oft_window.HF.read_bytes())
+                with (destination/'llama_sdpa.py').open('xb')as f:f.write(adapted)
+                original[str(oft_window.HF)]=oft_window.SHA
+                overlay[str(oft_window.HF)]=sha(adapted)
         payload=patch((source/seeded_rollout.MODEL).read_bytes())
         with (destination/'live_model.py').open('xb') as f:f.write(payload)
         overlay[seeded_rollout.MODEL]=sha(payload)
@@ -157,6 +164,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
 def mount(prefix,work,source,mode=None):
     from . import interference,seeded_rollout
     args=[]
+    if mode==RESTORE_ATTN:
+        from .oft_window import HF,SHA
+        patch=work/'compact'/'llama_sdpa.py'
+        check(patch.resolve(strict=True)==patch and patch.is_file()and HF.resolve(strict=True)==HF and
+              sha(HF.read_bytes())==SHA,'changed or redirected attention source')
+        args.extend(['--ro-bind',str(patch),str(HF)])
     if mode in SHARE:
         from .coexist import CLUSTER
         patch=work/'compact'/'cluster.py'
@@ -236,7 +249,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
             if mode in GUARDED and key=='worker':
                 from . import sampler_guard
                 sampler_guard.install(cls,mode)
-        if mode==WINDOW:
+        if mode in WINDOWS:
             from . import oft_window
             oft_window.install(cls,key)
     if mode in INTERLEAVE and key in ('worker','source','coordinator'):
@@ -297,9 +310,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
                 if mode in INTERLEAVE:
                     from . import interleave
                     result['interleave']=interleave.evidence(work)
-                if mode==WINDOW:
+                if mode in WINDOWS:
                     from . import oft_window
-                    result['oft_window']=oft_window.evidence(work,result)
+                    result['oft_window']=oft_window.evidence(work,result,restored=mode==RESTORE_ATTN)
             except Exception as exc:
                 result['live']=dict(valid=False,error=str(exc)[:500])
                 result['diagnostics_ok']=False

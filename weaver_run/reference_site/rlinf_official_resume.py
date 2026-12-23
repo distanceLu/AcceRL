@@ -309,11 +309,15 @@ def admission(work, model, source, dist, commit, p):
                 from rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model import OpenVLAOFTForRLActionPrediction
                 require(MultiStepRolloutWorker._weaver_guard and OpenVLAOFTForRLActionPrediction._weaver_guard,
                         'missing pre-sampler checks')
-            if mode==control.variants.WINDOW:
+            if mode in control.variants.WINDOWS:
                 from rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model import OpenVLAOFTForRLActionPrediction
                 require(all(cls._weaver_window==40 for cls in
                             (OpenVLAOFTForRLActionPrediction,EmbodiedFSDPActor,MultiStepRolloutWorker)),
                         'missing action window')
+                from transformers.models.llama.modeling_llama import LlamaSdpaAttention
+                require(getattr(LlamaSdpaAttention,'_weaver_sdpa_shape',None)==(
+                        (352,440) if mode==control.variants.RESTORE_ATTN else None),
+                        'unexpected SDPA restore setting')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
         if mode in control.FOLLOW:
