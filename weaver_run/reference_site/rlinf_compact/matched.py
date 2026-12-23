@@ -105,6 +105,8 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
         if mode in PACED:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
+        from .variants import GUARDED_PACE
+        if mode==GUARDED_PACE:module_hashes['slack.py']=sha((HERE/'slack.py').read_bytes())
         original.update(coexist.PIN)
         overlay[coexist.CLUSTER]=sha(payload)
     if mode in LAG:

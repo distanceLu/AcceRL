@@ -135,6 +135,7 @@ class Feedback:
         self.ends=[]
         self.price=None
         self.lanes=None
+        self.protector=None
 
     def finish(self,row):
         if row['step']==8:
@@ -149,6 +150,8 @@ class Feedback:
     def run(self,wave,chunk,active,call):
         _check(self.price is not None,'no preceding D8')
         start=time.monotonic_ns()
+        if self.protector is not None:
+            self.protector.prepare(wave*64+chunk)
         own=fraction(self.price,wave*64+chunk)
         a=_get(self.root,'actor',self.rank)
         peers=[_get(self.root,'infer',r)for r in range(4)if r!=self.rank]
@@ -157,6 +160,10 @@ class Feedback:
         a=a if have(a)else None
         slow=min([own]+[x['progress']for x in peers if have(x)])
         selected=choose(active,own-a['progress'],own-slow,a['n'])if a else FULL
+        if self.protector is not None:
+            from .slack import assess
+            selected,screen=assess(self.protector.curves,self.protector.model,self.rank,wave*64+chunk,
+                                   active,selected,a,peers,t,MAX_AGE)
         setup=0
         if selected!=FULL and self.lanes is None:
             init=time.monotonic_ns()
@@ -164,6 +171,8 @@ class Feedback:
             setup=time.monotonic_ns()-init
         record=dict(own=own,slow=slow,actor=a,peers=peers,stamp=t,selected=selected,
                     lookup_ns=t-start,setup_ns=setup)
+        if self.protector is not None:
+            record.update(screen=screen,lookup_ns=time.monotonic_ns()-start)
         begin=time.monotonic_ns()
         if selected==FULL:
             result=call()
@@ -174,11 +183,14 @@ class Feedback:
         return result,record
 
 
-def verify(root,read):
+def verify(root,read,*,protect=False):
     """Replay each decision using only the peer progress preceding the call."""
     actors=[read(root/f'actor{r}.jsonl')for r in range(4)]
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
     cost=[prices([x['end_ns']for x in rows[:1024]])for rows in workers]
+    if protect:
+        from .slack import assess,confirm
+        curves,model,init=confirm(root,workers)
     by_rank=[]
     for r,rows in enumerate(workers):
         aa={x['seq']:x['publish']for x in actors[r]if x['step']==8}
@@ -188,6 +200,7 @@ def verify(root,read):
             _check(item['stamp']<=e['start_ns'] and item['seq']==pos and
                    item['progress']==(e['update']+e['micro']/item['n'])/4,'training progress mismatch')
         counts=Counter()
+        proposals=vetoed=0
         total=setup=0
         for i,row in enumerate(rows[1024:]):
             g=row['gate']
@@ -208,11 +221,24 @@ def verify(root,read):
                 _check(0<=t-a['stamp']<=MAX_AGE and (aa.get(a['seq'])==a or
                        a['seq']==len(aa) and a['progress']==1. and not a['n']),'unverified frontier')
             expected=choose(row['active'],own-a['progress'],own-min(p),a['n'])if a else FULL
+            if protect:
+                expected,screen=assess(curves,model,r,i,row['active'],expected,a,g['peers'],t,MAX_AGE)
+                _check(g['screen']==screen,'changed slack decision')
+                proposals+=int(screen is not None)
+                vetoed+=int(screen is not None and not screen['allowed'])
             _check(expected==g['selected']==g['bound']and own==g['own']and min(p)==g['slow']and
                    0<g['call_ns']<=row['predict_ns'],'mismatched replay, time or descriptor')
             counts[str(expected)]+=1
             setup+=g['setup_ns'];total+=g['lookup_ns']
-        _check(sum(counts.values())==1024 and 0<counts[str(FULL)]<1024,
+        _check(sum(counts.values())==1024 and counts[str(FULL)]>0
+               and (protect or counts[str(FULL)]<1024),
                'inert controller or missing unconstrained work')
         by_rank.append(dict(rank=r,decisions=dict(counts),setup_s=setup/1e9,lookup_s=total/1e9))
+        if protect:
+            _check(proposals-vetoed==1024-counts[str(FULL)],'unexplained throttling')
+            by_rank[-1].update(proposals=proposals,vetoed=vetoed,fit_s=init[r])
+    if protect:
+        _check(sum(x['vetoed']for x in by_rank)>0 and sum(x['proposals']-x['vetoed']for x in by_rank)>0,
+               'no interventions or no vetoes')
+        return dict(valid=True,ranks=by_rank,forecast=model)
     return dict(valid=True,ranks=by_rank)

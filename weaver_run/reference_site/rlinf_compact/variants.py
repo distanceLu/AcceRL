@@ -46,6 +46,9 @@ for _name,_ref in RESIDENT.items():
     SHARE[_name]=SHARE[_ref]
 TRACES = {TRACE,*(name for name,base in RESIDENT.items()if base==TRACE)}
 PACED = {PACE,*(name for name,base in RESIDENT.items()if base==PACE)}
+GUARDED_PACE=_BASE+'-green-slack-export'
+SHARE[GUARDED_PACE]=SHARE[PACE]
+PACED.add(GUARDED_PACE)
 GUARDED = {_BASE+f'-a100i{cap}-guard-export':(100,cap) for cap in (60,75)}
 SHARE.update(GUARDED)
 for _name in SHARE:
