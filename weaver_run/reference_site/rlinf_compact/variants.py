@@ -85,7 +85,7 @@ REDIRECT={DELAY+'-live-balance-render3-export':DELAY+'-live-balance-export',
           DELAY+'-live-balance-render3-sgo-export':SERIAL_SGO}
 for _mode,_base in REDIRECT.items():
     EXPORT[_mode]=EXPERIMENTS[_mode]=EXPERIMENTS[_base]
-    if _base in RESIDENT:RESIDENT[_mode]=_base
+    if _base in RESIDENT:RESIDENT[_mode]=_mode.replace('-sgo-export','-export')
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
