@@ -40,7 +40,7 @@ SEEDED.update({m:'fixed4' for m in LAG})
 SEEDED.update(FOLLOW)
 SEEDED.update(PROFILE)
 MODES = {
-    **{k: ('dense' if k.endswith('dense') else 'compact','full_shard') for k in SEEDED},
+    **{k: ('dense' if k.endswith('dense') else 'compact',variants.sharding(k)) for k in SEEDED},
     SERIES: ('compact','full_shard'),
     'spatial10-align': ('align', 'full_shard'),
     'spatial10-groups': ('group', 'full_shard'),

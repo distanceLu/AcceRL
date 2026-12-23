@@ -28,13 +28,13 @@ class ShareTests(unittest.TestCase):
             self.assertNotIn(mode,v.SERIES)
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
             self.assertEqual(v.protocol(mode),v.PREFETCH)
-            self.assertEqual(caps==(100,100),mode==v.PACE)
+            self.assertEqual(caps==(100,100),mode in v.PACED)
             for rank in range(4):
                 for group,role in c.GROUPS.items():
                     env={'RANK':str(rank),'GROUP_NAME':group,'WORLD_SIZE':'4',c.CAP:'100'}
                     exe=c.allocate(env,rank,'/bin/python',mode)
                     self.assertEqual(env[c.CAP],str(caps[role=='infer']))
-                    if rank==0 and mode==v.TRACE:
+                    if rank==0 and mode in v.TRACES:
                         parts=shlex.split(exe)
                         self.assertEqual(parts[:2],[c.NSYS,'profile'])
                         self.assertIn('--output='+str(self.folder/role),parts)
@@ -98,7 +98,7 @@ class ShareTests(unittest.TestCase):
                     self._weaver_draws['draws'].append(dict(source=0,epoch=15,chunk=63,
                         live=dict(physical=1,predict_ns=1,shadow_ns=1)))
                 return kw
-        mode=next(k for k,z in v.SHARE.items() if z==(75,100) and k!=v.TRACE)
+        mode=next(k for k,z in v.SHARE.items() if z==(75,100) and k not in v.TRACES)
         a,w=Actor(),Worker()
         a.cfg=w.cfg=S(runner=S(logger=S(log_path=str(self.root/'results'))))
         a._rank=w._rank=0
@@ -122,7 +122,7 @@ class ShareTests(unittest.TestCase):
             path.write_text(''.join(json.dumps(v)+'\n' for v in rows))
         def span(i,step,**v):
             return dict(seq=i,step=step,nvtx=False,start_ns=10*i+1,end_ns=10*i+8,**v)
-        k=next(k for k in v.SHARE if k not in (v.TRACE,v.PACE))
+        k=next(k for k in v.SHARE if k not in v.TRACES|v.PACED)
         for r in range(4):
             write(self.root/'lag'/f'actor{r}.jsonl',
                   [dict(event='update',step=8+i//4,index=i%4,micro=[dict(valid_actions=40)])for i in range(8)])

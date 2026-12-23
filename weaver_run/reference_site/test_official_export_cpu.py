@@ -29,6 +29,21 @@ class FrozenOnly(TestCase):
                 self.assertTrue(q.accepts_checkpoint('official-spatial-checkpoint',mode))
                 with self.assertRaises(ValueError):r.plan(parent.name,8,row,mode=mode,training_seed=401)
                 base=mode.removesuffix('-export')
+                if mode in r.control.variants.RESIDENT:
+                    self.assertNotIn(base,r.control.MODES)
+                    ref=r.control.variants.RESIDENT[mode]
+                    paired=r.plan(parent.name,9,row,mode=ref,training_seed=401)
+                    self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPORT[ref])
+                    self.assertEqual(r.control.variants.SHARE.get(mode),r.control.variants.SHARE.get(ref))
+                    self.assertEqual(mode in r.control.variants.TRACES,ref in r.control.variants.TRACES)
+                    self.assertEqual(mode in r.control.variants.PACED,ref in r.control.variants.PACED)
+                    self.assertEqual(r.checks(spec)['sharding'],'shard_grad_op')
+                    self.assertEqual(r.checks(paired)['sharding'],'full_shard')
+                    args=r.arguments(parent,'model',spec)
+                    self.assertEqual(args.count('actor.fsdp_config.sharding_strategy=shard_grad_op'),1)
+                    args.remove('actor.fsdp_config.sharding_strategy=shard_grad_op')
+                    self.assertEqual(args,r.arguments(parent,'model',paired))
+                    continue
                 if mode in r.control.variants.SHARE:
                     # The two-cycle caps are frozen-only. Compare to the
                     # original balanced runner with identical training arguments.

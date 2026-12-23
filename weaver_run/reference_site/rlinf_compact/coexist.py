@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACE, SHARE, TRACE
+from .variants import PACED, SHARE, TRACES
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -42,7 +42,7 @@ def prepare(source,mode):
     _check(mode in SHARE,'unknown mode')
     for name,digest in PIN.items():
         _check(_hash((source/name).read_bytes())==digest,'source drift in '+name)
-    if mode==TRACE:
+    if mode in TRACES:
         for name,digest in TOOLS.items():
             _check(_hash(Path(name).read_bytes())==digest,'tool drift in '+name)
     anchor='        runtime_env_vars = {\n            key: value\n            for key, value in merged_env_vars.items()'
@@ -75,7 +75,7 @@ def allocate(env,rank,python,mode):
     _check(mode in SHARE and type(rank)is int and rank in range(4)and
            (env.get('RANK'),env.get('WORLD_SIZE'))==(str(rank),'4'),'unexpected placement')
     env[CAP]=str(SHARE[mode][role=='infer'])
-    if mode!=TRACE or rank!=0:return python
+    if mode not in TRACES or rank!=0:return python
     _check(PurePosixPath(python).is_absolute() and len(shlex.split(python))==1,'nested profiler')
     env['NSYS_NVTX_PROFILER_REGISTER_ONLY']='0'
     return shlex.join([NSYS,'profile','--trace=cuda,nvtx','--sample=none','--cpuctxsw=none',
@@ -134,9 +134,9 @@ class Recorder:
                os.environ.get(CAP)==str(SHARE[mode][role=='infer']),'incorrect role at first call')
         self.output=root/f'{role}{self.rank}.jsonl'
         _check(not os.path.lexists(self.output),'stale events')
-        self.window=Window(root,role) if mode==TRACE and self.rank==0 else None
+        self.window=Window(root,role) if mode in TRACES and self.rank==0 else None
         self.control=None
-        if mode==PACE and role=='infer':
+        if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
             self.control=Feedback(root,self.rank)
@@ -182,7 +182,7 @@ def install(cls,key,mode):
             pos=len(batch['micro'])
             rec=_rec(self,'actor',mode)
             extra={}
-            if mode==PACE and batch['step']==8:
+            if mode in PACED and batch['step']==8:
                 from .pace import actor
                 n=global_batch_rows//32
                 extra['publish']=actor(rec,batch['index'],pos,n)
@@ -210,7 +210,7 @@ def install(cls,key,mode):
             info=evt['live']
             rec.end(row,evt['chunk']==63,source=evt['source'],wave=evt['epoch'],chunk=evt['chunk'],
                     active=info['physical'],predict_ns=info['predict_ns'],shadow_ns=info.get('shadow_ns',0),
-                    **({'gate':info['gate']}if mode==PACE and row['step']==9 else {}))
+                    **({'gate':info['gate']}if mode in PACED and row['step']==9 else {}))
             return result
         cls._predict_rollout_actions=timed
     cls._weaver_share=mode
@@ -246,15 +246,15 @@ def evidence(work,mode):
                        y.get('predict_ns',0)+y.get('shadow_ns',0)<=y['end_ns']-y['start_ns'],'bad timing')
                 last=y['end_ns']
             traced=sum(x['nvtx']for x in rows)
-            _check(bool(traced)==(mode==TRACE and rank==0),'unexpected NVTX range')
+            _check(bool(traced)==(mode in TRACES and rank==0),'unexpected NVTX range')
             counts[path.stem]=dict(events=len(rows),traced=traced,sha256=_hash(path.read_bytes()))
     reports={}
-    if mode==TRACE:
+    if mode in TRACES:
         for role in ('actor','infer'):
             report=root/(role+'.nsys-rep')
             reports[role]=report.stat().st_size if report.is_file() and report.resolve()==report else 0
-    result=dict(valid=True,events=counts,diagnostic=mode==TRACE,nsys_bytes=reports)
-    if mode==PACE:
+    result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
+    if mode in PACED:
         from .pace import verify
         result['pacing']=verify(root,_rows)
         for row in result['pacing']['ranks']:

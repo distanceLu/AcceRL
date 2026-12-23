@@ -38,8 +38,19 @@ SHARE = {
     # must switch between full and provisioned streams or fail the audit.
     PACE: (100,100),
 }
+# Separate, opt-in FSDP1 ablations. Keep all exposed scheduling knobs and
+# each corresponding trace protocol unchanged. No implicit strategy switch.
+_SG_BASES = (TRACE,PACE,_BASE+'-a75i100-export',_BASE+'-a100i60-export')
+RESIDENT = {base.removesuffix('-export')+'-sgo-export':base for base in _SG_BASES}
+for _name,_ref in RESIDENT.items():
+    SHARE[_name]=SHARE[_ref]
+TRACES = {TRACE,*(name for name,base in RESIDENT.items()if base==TRACE)}
+PACED = {PACE,*(name for name,base in RESIDENT.items()if base==PACE)}
 for _name in SHARE:
     EXPORT[_name]=EXPERIMENTS[_name]=EXPERIMENTS[_BASE]
+SERIAL_SGO = DELAY+'-live-balance-sgo-export'
+RESIDENT[SERIAL_SGO]=DELAY+'-live-balance-export'
+EXPORT[SERIAL_SGO]=EXPERIMENTS[SERIAL_SGO]=EXPERIMENTS[RESIDENT[SERIAL_SGO]]
 # Standalone work-removal control paired with the serial stale-policy arm.
 WINDOW = DELAY+'-live-balance-oft40-export'
 EXPORT[WINDOW]=EXPERIMENTS[WINDOW]=EXPERIMENTS[DELAY+'-live-balance']
@@ -57,3 +68,7 @@ END_FRAME = {CALIBRATE, *REPLAYS, *SERIES}
 
 def protocol(name):
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name
+
+
+def sharding(name):
+    return 'shard_grad_op' if name in RESIDENT else 'full_shard'

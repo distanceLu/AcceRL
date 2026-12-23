@@ -58,7 +58,7 @@ def _batches(dtype, rank=0):
 
 
 class ToyActor:
-    def __init__(self, dtype=torch.float32, distributed=False):
+    def __init__(self, dtype=torch.float32, distributed=False, strategy='FULL_SHARD'):
         self._world_size = dist.get_world_size() if distributed else 1
         self._rank = dist.get_rank() if distributed else 0
         self._strategy = SimpleNamespace(_dp_group=None, clip_grad_norm_=self.clip)
@@ -69,7 +69,9 @@ class ToyActor:
         self.model = ToyPolicy(dtype)
         if distributed:
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-            self.model = FSDP(self.model, device_id=torch.device("cpu"), use_orig_params=False)
+            from torch.distributed.fsdp import ShardingStrategy
+            self.model = FSDP(self.model, device_id=torch.device("cpu"), use_orig_params=False,
+                              sharding_strategy=ShardingStrategy[strategy])
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.005, fused=False)
         # Seed nonempty optimizer state with an actual preceding step.
         for p in self.model.parameters():

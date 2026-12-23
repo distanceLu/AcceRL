@@ -73,7 +73,8 @@ class Follow(unittest.TestCase):
         r.directory(p['root'],7).mkdir(parents=True)
         for name in r.control.LAG:
             self.assertTrue(terminal.applies(name))
-            self.assertEqual(r.control.MODES[name],('compact','full_shard'))
+            expected='shard_grad_op' if name.endswith('-sgo-export') else 'full_shard'
+            self.assertEqual(r.control.MODES[name],('compact',expected))
             self.assertEqual(r.control.SEEDED[name],'fixed4')
             spec=r.plan(p['root'].name,9,p,mode=name,training_seed=401)
             self.assertEqual(r.checks(spec)['interval'],9)

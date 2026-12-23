@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACE, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol
+from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -94,7 +94,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         payload=coexist.prepare(source,mode)
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
-        if mode==PACE:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
+        if mode in PACED:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
         original.update(coexist.PIN)
         overlay[coexist.CLUSTER]=sha(payload)
     if mode in LAG:
@@ -131,7 +131,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         compile(payload,rel,'exec')
         overlay[rel]=sha(payload)
         with (destination/f'{key}.py').open('xb') as f:f.write(payload)
-    return dict(variant=variant,sharding='full_shard',upstream=original,extension=module_hashes,
+    return dict(variant=variant,sharding=sharding(mode),upstream=original,extension=module_hashes,
                 patches=overlay,training_seed=seed,reset_policy=schedule,routing='env_rank_to_same_actor_rank')
 
 
@@ -168,7 +168,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
     if key=='actor':
         from . import runtime,group_trace
         group_trace.install_actor(cls)
-        runtime.activate(cls,variant,'full_shard',balance_rows=mode in BALANCE,
+        runtime.activate(cls,variant,sharding(mode),balance_rows=mode in BALANCE,
                          probe_balance=mode==CALIBRATE,probe_repeat=mode in REPLAYS,
                          strict_update=mode==STRICT)
         original=cls._order_training_batch

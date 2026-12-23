@@ -494,9 +494,9 @@ def execute(root,ev,host,p,record,temp=None):
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     if mode in control.variants.SHARE:
         receipt['requested_caps']=dict(zip(('actor','infer'),control.variants.SHARE[mode]))
-        if mode==control.variants.TRACE:
+        if mode in control.variants.TRACES:
             receipt.update(profiled_rank=0,comparable_training_time=False)
-        if mode==control.variants.PACE:
+        if mode in control.variants.PACED:
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
     try:
         host.write_result(output,receipt)
