@@ -60,6 +60,7 @@ def route(key,s):
 
 def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     from . import seeded_rollout,terminal,interference
+    from .variants import REDIRECT
     check(sha((source/seeded_rollout.MODEL).read_bytes())==seeded_rollout.MODEL_SHA,'policy source changed')
     check(type(seed) is int and 0<seed<=1_000_000,'matched training seed')
     destination=work/'compact'
@@ -148,6 +149,10 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     for key,(rel,cls,digest) in targets(mode).items():
         raw=(source/rel).read_bytes()
         check(sha(raw)==digest,'unverified upstream '+rel)
+        if mode in REDIRECT and key=='reset':
+            from . import render_route
+            module_hashes['render_route.py']=sha((HERE/'render_route.py').read_bytes())
+            raw=render_route.patch(raw,16)
         original[rel]=digest
         hook=(f'\n\nimport sys as _weaver_sys\n_weaver_sys.path.insert(0,{str(HERE.parent)!r})\n'
               'try:\n    from rlinf_compact.matched import activate as _weaver_matched\n'
@@ -260,6 +265,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
 
 def evidence(work,steps,seed,schedule,mode=None,start=None):
     from . import group_trace,rollout_schedule,seeded_rollout,terminal,interference
+    from .variants import REDIRECT
     result={}
     for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
                          ('draws',seeded_rollout.evidence,(seed,))]:
@@ -287,6 +293,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         except Exception as exc:
             result['terminal']=dict(valid=False,error=str(exc)[:500])
             result['diagnostics_ok']=False
+    if mode in REDIRECT:
+        from . import render_route
+        result['renderer']=render_route.evidence(work,16)
     if mode in LAG:
         from . import lag_runner,lag_trace
         end=steps[-1]['step'] if mode in SERIES else None

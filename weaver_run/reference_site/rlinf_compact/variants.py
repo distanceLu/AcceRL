@@ -78,6 +78,14 @@ INTERLEAVE={base+'-live-balance-interleave-export':base+'-live-balance'
             for base in (DELAY,FRESH)}
 for _mode,_base in INTERLEAVE.items():
     EXPORT[_mode]=EXPERIMENTS[_mode]=EXPERIMENTS[_base]
+# Explicit diagnostic placement for a device-local EGL stall. Keep all
+# policy and FSDP clients on their original GPUs. No implicit fallback.
+REDIRECT={DELAY+'-live-balance-render3-export':DELAY+'-live-balance-export',
+          FRESH+'-live-balance-render3-export':FRESH+'-live-balance-export',
+          DELAY+'-live-balance-render3-sgo-export':SERIAL_SGO}
+for _mode,_base in REDIRECT.items():
+    EXPORT[_mode]=EXPERIMENTS[_mode]=EXPERIMENTS[_base]
+    if _base in RESIDENT:RESIDENT[_mode]=_base
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

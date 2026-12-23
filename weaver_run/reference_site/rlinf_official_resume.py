@@ -367,6 +367,8 @@ def admission(work, model, source, dist, commit, p):
                         'unexpected SDPA restore setting')
         require(ReconfigureSubprocEnv._weaver_reset_schedule==control.SEEDED[mode],
                 'incorrect reset schedule')
+        require(getattr(ReconfigureSubprocEnv,'_weaver_redirect',None)==(16 if mode in control.variants.REDIRECT else None),
+                'unexpected simulator device route')
         if mode in control.FOLLOW:
             require(LiberoEnv._weaver_reset_stream==(p['training_seed'],p['source_step']),
                     'environment stream not positioned for continuation')
