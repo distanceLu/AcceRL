@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
+from .variants import BALANCE, CALIBRATE, GUARDED, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOW, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -70,6 +70,10 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     if mode in LIVE:
         from . import live
         patch=live.patch
+        if mode in GUARDED:
+            from . import sampler_guard
+            module_hashes['sampler_guard.py']=sha((HERE/'sampler_guard.py').read_bytes())
+            patch=sampler_guard.patch
         if mode==WINDOW:
             from . import oft_window
             module_hashes['oft_window.py']=sha((HERE/'oft_window.py').read_bytes())
@@ -214,6 +218,9 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         if mode in SHARE:
             from . import coexist
             coexist.install(cls,key,mode)
+            if mode in GUARDED and key=='worker':
+                from . import sampler_guard
+                sampler_guard.install(cls,mode)
         if mode==WINDOW:
             from . import oft_window
             oft_window.install(cls,key)
@@ -259,6 +266,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             try:
                 from . import coexist
                 result['timeline']=coexist.evidence(work,mode)
+                if mode in GUARDED:
+                    from . import sampler_guard
+                    result['sampler_guard']=sampler_guard.evidence(work,mode)
             except Exception as exc:
                 result['timeline']=dict(valid=False,error=str(exc)[:500])
                 result['diagnostics_ok']=False

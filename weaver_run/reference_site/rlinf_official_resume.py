@@ -300,6 +300,10 @@ def admission(work, model, source, dist, commit, p):
                 from rlinf.scheduler.cluster.cluster import Cluster
                 require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),
                         'missing role-specific worker setup')
+            if mode in control.variants.GUARDED:
+                from rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model import OpenVLAOFTForRLActionPrediction
+                require(MultiStepRolloutWorker._weaver_guard and OpenVLAOFTForRLActionPrediction._weaver_guard,
+                        'missing pre-sampler checks')
             if mode==control.variants.WINDOW:
                 from rlinf.models.embodiment.openvla_oft.rlinf.openvla_oft_action_model import OpenVLAOFTForRLActionPrediction
                 require(all(cls._weaver_window==40 for cls in
