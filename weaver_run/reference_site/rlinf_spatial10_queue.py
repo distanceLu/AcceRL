@@ -9,6 +9,7 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 
 
 PROFILE = "rlinf_spatial10"
+PROJECTION_CHECK = "spatial10-profile-projection-integrity"
 
 
 def accepts_checkpoint(mode, source_mode):
@@ -26,6 +27,7 @@ OFFICIAL_JOBS = {"official-spatial-resume": "rlinf_official_resume.py",
                  "official-spatial-checkpoint": "rlinf_official_checkpoint_eval.py"}
 OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE, *OFFICIAL_JOBS)
 TIMEOUT_BY_MODE = {
+    PROJECTION_CHECK: 900,
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
     "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
@@ -104,6 +106,9 @@ def submit(
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
     if mode in SEEDED:
         cli.require(type(training_seed) is int and 0 < training_seed <= 1_000_000, "Matched seed required")
+    if mode==PROJECTION_CHECK:
+        cli.require(training_seed is None and native_recipe=="reference"and not match_generated_actions,
+                    "Projection check has no training settings")
     if mode in OFFICIAL_JOBS:
         cli.require(isinstance(official_source, str) and cli.LABEL.fullmatch(official_source)
                     and official_source != label and type(official_step) is int and official_step > 0,
@@ -123,7 +128,7 @@ def submit(
                         "Wrong official checkpoint identity")
     else:
         cli.require(official_step is None and official_source is None, "Source and step only for official checkpoint jobs")
-    if mode == "grpo-cross-eval" or mode in OFFICIAL_MODES:
+    if mode in ("grpo-cross-eval",PROJECTION_CHECK) or mode in OFFICIAL_MODES:
         cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir is not None, temperature_train is not None,
                              update_epoch is not None, staleness_threshold is not None, save_interval is not None,
                              target_env_steps != 1_000_000, eval_batch_size != 1, critic_warmup_steps != 10)),
@@ -362,7 +367,10 @@ def submit(
     if source_root is not None:
         argv += ["--evaluate-from", str(source_root)]
 
-    if mode in FAIR_MODES:
+    if mode==PROJECTION_CHECK:
+        runner=runtime/"weaver_run/reference_site/rlinf_projection_probe.py"
+        argv=[cli.PYTHON,"-I","-B",str(runner),"--mode",mode,"--output",str(root)]
+    elif mode in FAIR_MODES:
         runner = runtime / "weaver_run/reference_site/spatial_fair.py"
         argv = [cli.PYTHON, "-I", "-B", str(runner), "--mode", mode, "--output", str(root)]
     elif mode == "grpo-cross-eval":
@@ -382,6 +390,10 @@ def submit(
                      timeout=1200 if mode in ("fair-short-batch", *OFFICIAL_MODES) else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
+    if mode==PROJECTION_CHECK:
+        cli.require(admission.get('mode')==mode and admission.get('diagnostic_only')is True and
+                    admission.get('client_caps')==[60,75,100] and admission.get('green')==[24,48,56],
+                    "Invalid projection check admission")
     if mode in OFFICIAL_MODES:
         cli.require(admission.get("mode") == mode, "CPU admission selected a different official checkpoint")
     if mode in OFFICIAL_JOBS:

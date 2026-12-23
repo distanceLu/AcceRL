@@ -28,6 +28,20 @@ class OfficialQueueTest(unittest.TestCase):
         answer = dict(valid=True, cuda_initialized=False, mode=mode, rlinf_git_commit=RLINF_COMMIT)
         return "CPU diagnostics\n" + json.dumps({**answer, **changes})
 
+    def test_bounded_projection_probe(self):
+        mode='spatial10-profile-projection-integrity'
+        answer=self.response(mode,diagnostic_only=True,client_caps=[60,75,100],green=[24,48,56])
+        with patch.object(self.cli,"cpu",return_value=answer):
+            self.admit(mode,'projection')
+            job=self.cli.created[-1]
+            self.assertEqual(job['timeout_seconds'],900)
+            self.assertEqual(Path(job['argv'][3]).name,'rlinf_projection_probe.py')
+            self.assertNotIn('--source',job['argv'])
+            with self.assertRaises(ValueError):
+                self.admit(mode,'wrong_source',official_source='some',official_step=7)
+            with self.assertRaises(ValueError):
+                self.admit(mode,'seeded',training_seed=401)
+
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
         for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:
