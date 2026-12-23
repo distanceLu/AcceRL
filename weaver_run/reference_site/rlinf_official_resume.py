@@ -40,6 +40,48 @@ def directory(root, step):
     return root/'train1/results'/t.NAME/'checkpoints'/f'global_step_{step}'
 
 
+WINDOW_REPORT='cfbcbe0ff80a8f9420217cd3f16487b0a2753517ee625cfe4dca37d51561d613'
+
+
+def replay_window(root,report):
+    """Re-verify the one affected S9 export, including all terminal forwards.
+
+    The old OFT counter included terminal probes but its verifier did not.
+    Keep the native report intact. Rebuild every diagnostic from raw logs and
+    require an exact match outside the two entries affected by that error.
+    This is available only to the frozen evaluator, never for continuation.
+    """
+    from weaver_run.reference_site.rlinf_compact import matched
+    raw=(root/'official_results.json').read_bytes()
+    mode=control.variants.WINDOW
+    require(root.name=='261223_g401_oft40' and report['mode']==mode
+            and report['git_commit']=='6213ae256c3e72ec1ef2c453cedb934fc3d96eae'
+            and report['job_id']=='c251fcd687fb459e89c63dd5affa15c2'
+            and report['training_seed']==401 and report['evaluation_only']is True
+            and (report['source_step'],report['target_step'])==(7,9)
+            and hashlib.sha256(raw).hexdigest()==WINDOW_REPORT and json.loads(raw)==report,
+            'unrecognized window export')
+    old=report['matched']
+    require(old['diagnostics_ok']is False and 'oft_window'not in old
+            and old['live']==dict(valid=False,error='OFT action window: coverage or fallback'),
+            'unexpected window diagnostics')
+    result=matched.evidence(root/'train1',report['per_step'],401,'fixed4',mode=mode)
+    require(result.get('diagnostics_ok')is True and result.get('live',{}).get('valid')is True
+            and result.get('oft_window',{}).get('valid')is True,
+            'incomplete window reconstruction')
+    def other(m):
+        return {k:v for k,v in m.items()if k not in ('live','diagnostics_ok','oft_window')}
+    w=result['oft_window']
+    require(other(result)==other(old)and w['probe_calls']==sum(x['probes']for x in old['terminal']['cycles'])==55
+            and w['probe_rows']==16*w['probe_calls']and (w['worker_calls'],w['worker_rows'])==(7404,57278)
+            and (w['actor_calls'],w['actor_rows'])==(1020,32640)and w['projection_positions']==[295,351]
+            and (w['prompt'],w['length'],w['attention_length'])==(40,352,352),
+            'window reconstruction disagrees with the recorded work')
+    payload=json.dumps(result,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
+    return dict(verified=True,native_verified=False,source_sha256=WINDOW_REPORT,
+                replay_sha256=hashlib.sha256(payload).hexdigest(),probe_calls=w['probe_calls'],probe_rows=w['probe_rows'])
+
+
 def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,follow=False):
     """Check a finished upstream training job's identities. Check the DCP separately."""
     from weaver_run.reference_site import rlinf_task0_run as host
@@ -93,17 +135,22 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,fol
         require(evaluation and not follow and report['milestones']==series_points(report)
                 and report['checkpoint']==report['per_step'][-1]['checkpoint'],
                 'unverified multi-round milestones')
+    extra={}
     if mode in control.variants.EXPORT:
         require(evaluation and not follow and a['evaluation_only'] and report['evaluation_only']
-                and start==7 and end==9 and report['matched']['diagnostics_ok']
+                and start==7 and end==9
                 and report['checkpoint']==report['per_step'][-1]['checkpoint']
                 and re.fullmatch('[0-9a-f]{64}',report['checkpoint']['counter_sha256']),
                 'ineligible frozen-only endpoint')
+        if report['matched']['diagnostics_ok']is not True:
+            require(mode==control.variants.WINDOW and allow_evidence_retry,
+                    'ineligible frozen-only endpoint')
+            extra['window_diagnostics_replay']=replay_window(root,report)
     if done:
         require(report['checkpoint']['full_weights'] == str(directory(root,end)/'actor/model_state_dict/full_weights.pt'),
                 'wrong final checkpoint path')
     return dict(mode=mode, root=root, job_id=report['job_id'], git_commit=commit, source_step=start,
-                target_step=end, report=report, needs_recheck=not done)
+                target_step=end, report=report, needs_recheck=not done,**extra)
 
 
 def plan(label, target, record=None, *, mode=MODE, training_seed=None):

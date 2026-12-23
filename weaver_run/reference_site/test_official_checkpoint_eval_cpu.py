@@ -1,5 +1,7 @@
 """No CUDA, training, or queue writes."""
 import json
+import copy
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -10,6 +12,47 @@ from weaver_run.reference_site import rlinf_official_checkpoint_eval as c
 
 
 class CheckpointEvaluation(unittest.TestCase):
+    def test_legacy_window_requires_unchanged_export_and_a_full_replay(self):
+        reader=c.resume
+        original=dict(diagnostics_ok=False,live=dict(valid=False,error='OFT action window: coverage or fallback'),
+                      reset={'hash':'pinned'},groups={'valid':True},
+                      terminal={'cycles':[{'probes':27},{'probes':28}]})
+        mode=reader.control.variants.WINDOW
+        source=self.root/'261223_g401_oft40'
+        source.mkdir()
+        obj=dict(mode=mode,git_commit='6213ae256c3e72ec1ef2c453cedb934fc3d96eae',
+                 job_id='c251fcd687fb459e89c63dd5affa15c2',training_seed=401,per_step=[{'step':8},{'step':9}],
+                 evaluation_only=True,matched=original,source_step=7,target_step=9)
+        path=source/'official_results.json'
+        raw=json.dumps(obj).encode()
+        path.write_bytes(raw)
+        counter=dict(valid=True,prompt=40,length=352,attention_length=352,
+            probe_calls=55,probe_rows=880,actor_calls=1020,actor_rows=32640,
+            worker_calls=7404,worker_rows=57278,projection_positions=[295,351])
+        new=dict(original,diagnostics_ok=True,live={'valid':True},oft_window=counter)
+        with patch.object(reader,'WINDOW_REPORT',hashlib.sha256(raw).hexdigest()), \
+             patch('weaver_run.reference_site.rlinf_compact.matched.evidence',return_value=new)as run:
+            proof=reader.replay_window(source,obj)
+            self.assertEqual(proof['probe_calls'],55)
+            self.assertTrue(proof['verified'])
+            self.assertFalse(proof['native_verified'])
+            run.assert_called_once_with(source/'train1',obj['per_step'],401,'fixed4',mode=mode)
+            self.assertEqual(json.dumps(obj).encode(),raw)
+            self.assertEqual(path.read_bytes(),raw)
+            for change in [dict(diagnostics_ok=False),dict(reset={'hash':'changed'}),
+                           dict(live={'valid':False}),dict(oft_window=dict(counter,probe_rows=879)),
+                           dict(oft_window=dict(counter,probe_calls=54)),dict(unrelated='unchecked')]:
+                run.return_value=dict(new,**change)
+                with self.assertRaises(ValueError):reader.replay_window(source,obj)
+            run.return_value=new
+            changed=copy.deepcopy(obj)
+            changed['matched']['live']['error']='missing trace'
+            for bad in [changed,dict(obj,mode='other'),dict(obj,training_seed=402),
+                        dict(obj,git_commit='c'*40),dict(obj,job_id='other'),dict(obj,evaluation_only=False)]:
+                with self.assertRaises(ValueError):reader.replay_window(source,bad)
+            path.write_bytes(raw+b' ')
+            with self.assertRaises(ValueError):reader.replay_window(source,obj)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

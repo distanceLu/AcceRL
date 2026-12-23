@@ -105,6 +105,8 @@ def source_details(label, step, host):
     if source['mode'] in resume.control.variants.EXPORT:
         require(step==9 and saved and source['report']['evaluation_only'],'frozen export scope')
         extra['evaluation_proof']={k:saved[k]for k in ('metadata_sha256','dcp_shards','counter_sha256')}
+        if 'window_diagnostics_replay'in source:
+            extra['window_diagnostics_replay']=source['window_diagnostics_replay']
     return dict(source_label=label, source_mode=source['mode'], source_job_id=source['job_id'],
                 source_commit=source['git_commit'], target_step=step, source_evidence_retry=source['needs_recheck'],
                 weights=str(weights),**extra), saved
@@ -212,6 +214,8 @@ def run(root, label, step, host):
         require(check == spec['admission'], 'trained actor or evaluation admission changed')
         report.update({k:check[k] for k in ('source_commit','source_job_id','source_mode','source_evidence_retry',
                                            'weights','weights_sha256','release','checkpoint','loader_sha256')})
+        if 'window_diagnostics_replay'in check:
+            report['window_diagnostics_replay']=check['window_diagnostics_replay']
         weights = Path(check['weights'])
         initial = weights.stat()
         for decoder, mode in DECODERS.items():
