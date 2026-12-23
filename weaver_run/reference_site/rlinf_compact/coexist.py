@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, GUARDED_PACE
+from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, TWO_WAY
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -136,11 +136,15 @@ class Recorder:
         _check(not os.path.lexists(self.output),'stale events')
         self.window=Window(root,role) if mode in TRACES and self.rank==0 else None
         self.control=None
+        self.actor_control=None
+        if mode in ACTOR_FEEDBACK and role=='actor':
+            from .actor_lane import Control
+            self.actor_control=Control(obj,root,self.rank,mode==TWO_WAY)
         if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
             self.control=Feedback(root,self.rank)
-            if mode==GUARDED_PACE:
+            if mode in FORECAST:
                 from .slack import Protect
                 self.control.protector=Protect(root,self.rank,obj._weaver_rollout_seed)
             # Prove both descriptors before committing to the first rollout.
@@ -185,15 +189,22 @@ def install(cls,key,mode):
             pos=len(batch['micro'])
             rec=_rec(self,'actor',mode)
             extra={}
+            sm=None
+            if rec.actor_control is not None:
+                tag=rec.actor_control.choose(batch['step'],batch['index'],pos,global_batch_rows//32)
+                sm=tag['rule']['selected']
+                extra['actor_lane']=tag
             if mode in PACED and batch['step']==8:
                 from .pace import actor
                 n=global_batch_rows//32
-                extra['publish']=actor(rec,batch['index'],pos,n)
+                extra['publish']=actor(rec,batch['index'],pos,n,lane=sm)
             row=rec.begin(batch['step'])
-            result=train(self,micro_batch,metrics,is_last=is_last,global_batch_rows=global_batch_rows)
+            def call():
+                return train(self,micro_batch,metrics,is_last=is_last,global_batch_rows=global_batch_rows)
+            result=call()if rec.actor_control is None else rec.actor_control.run(self,tag,call)
             rec.end(row,is_last,update=batch['index'],micro=pos,last=is_last,
                     actions=batch['micro'][pos]['valid_actions'],**extra)
-            if extra and batch['index']==3 and is_last:actor(rec,3,n,n)
+            if 'publish'in extra and batch['index']==3 and is_last:actor(rec,3,n,n)
             return result
         cls.train_micro_batch=measured
     else:
@@ -259,7 +270,10 @@ def evidence(work,mode):
     result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
     if mode in PACED:
         from .pace import verify
-        result['pacing']=verify(root,_rows,protect=mode==GUARDED_PACE)
+        result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode==TWO_WAY)
+        if mode in ACTOR_FEEDBACK:
+            from .actor_lane import verify as check_actor
+            result['actor_lane']=check_actor(root,_rows,mode==TWO_WAY)
         for row in result['pacing']['ranks']:
             lane=json.loads((root/f"lanes{row['rank']}.json").read_bytes())
             _check(lane['rank']==row['rank'] and lane['sm']==[24,48] and

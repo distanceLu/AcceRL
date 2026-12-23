@@ -134,8 +134,11 @@ def assess(curves,model,rank,index,active,base,actor,peers,stamp,max_age):
             check(1<=q['seq']<=1024,'peer outside route')
             credit.append(max(0.,curves[peer][q['seq']]-(stamp-q['stamp'])/1e9))
     slack=max(credit,default=0.)-curves[rank][index]
-    allow=slack>threshold
-    return base if allow else FULL,dict(proposed=base,allowed=allow,slack_s=slack,threshold_s=threshold)
+    training_limited=actor.get('actor_sms',FULL)<FULL
+    allow=slack>threshold and not training_limited
+    row=dict(proposed=base,allowed=allow,slack_s=slack,threshold_s=threshold)
+    if 'actor_sms'in actor:row['training_limited']=training_limited
+    return base if allow else FULL,row
 
 
 def confirm(root,workers):

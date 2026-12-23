@@ -507,6 +507,8 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(profiled_rank=0,comparable_training_time=False)
         if mode in control.variants.PACED:
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
+        if mode in control.variants.ACTOR_FEEDBACK:
+            receipt['actor_feedback']=dict(apply=mode==control.variants.TWO_WAY,sm=56)
     try:
         host.write_result(output,receipt)
         status = preflight(work,ev,host,p,record)

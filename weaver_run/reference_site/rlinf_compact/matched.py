@@ -105,8 +105,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
         if mode in PACED:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
-        from .variants import GUARDED_PACE
-        if mode==GUARDED_PACE:module_hashes['slack.py']=sha((HERE/'slack.py').read_bytes())
+        from .variants import ACTOR_FEEDBACK,FORECAST
+        if mode in FORECAST:module_hashes['slack.py']=sha((HERE/'slack.py').read_bytes())
+        if mode in ACTOR_FEEDBACK:
+            from . import actor_lane
+            module_hashes['actor_lane.py']=sha((HERE/'actor_lane.py').read_bytes())
+            check(sha((source/actor_lane.MANAGER).read_bytes())==actor_lane.PIN,'unknown no_sync control')
+            original[actor_lane.MANAGER]=actor_lane.PIN
         original.update(coexist.PIN)
         overlay[coexist.CLUSTER]=sha(payload)
     if mode in LAG:

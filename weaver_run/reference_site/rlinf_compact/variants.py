@@ -49,6 +49,16 @@ PACED = {PACE,*(name for name,base in RESIDENT.items()if base==PACE)}
 GUARDED_PACE=_BASE+'-green-slack-export'
 SHARE[GUARDED_PACE]=SHARE[PACE]
 PACED.add(GUARDED_PACE)
+# Same forecaster, physical layout and telemetry. Only the second arm
+# issues training micros on the additional provisioned stream.
+SHADOW_SGO=_BASE+'-green-slack-sgo-export'
+TWO_WAY=_BASE+'-green-turn-sgo-export'
+ACTOR_FEEDBACK=(SHADOW_SGO,TWO_WAY)
+FORECAST={GUARDED_PACE,*ACTOR_FEEDBACK}
+for _mode in ACTOR_FEEDBACK:
+    RESIDENT[_mode]=GUARDED_PACE
+    SHARE[_mode]=SHARE[PACE]
+    PACED.add(_mode)
 GUARDED = {_BASE+f'-a100i{cap}-guard-export':(100,cap) for cap in (60,75)}
 SHARE.update(GUARDED)
 for _name in SHARE:

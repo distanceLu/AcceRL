@@ -65,10 +65,13 @@ def _get(root,role,r):
     return json.loads(data)
 
 
-def actor(rec,idx,pos,n):
+def actor(rec,idx,pos,n,*,lane=None):
     _check(0<=idx<4 and 0<=pos<=n and 1<=n<=128,'actor progress')
     done=idx==3 and pos==n
     msg=dict(seq=rec.index,progress=(idx+pos/n)/4,n=0 if done else n,stamp=time.monotonic_ns())
+    if lane is not None:
+        _check(lane in (56,FULL)and (lane==FULL or 0<pos<n-1),'unsafe compute boundary')
+        msg['actor_sms']=lane
     _emit(rec.output.parent,'actor',rec.rank,msg)
     return msg
 
@@ -93,22 +96,23 @@ def bound_sms(driver,stream):
 
 
 class Streams:
-    """Two side streams. Do not change current context, weights or RNG."""
-    def __init__(self):
+    """Provisioned streams. Do not change current context, weights or RNG."""
+    def __init__(self,sizes=SIZES):
         import torch
+        _check(sizes in (SIZES,(56,)),'unapproved stream geometry')
         self.device=torch.cuda.current_device()
         self.driver=ctypes.CDLL('libcuda.so.1')
         _check(torch.cuda.green_contexts.SUPPORTED and
                torch.cuda.get_device_properties(self.device).multi_processor_count==FULL and
                os.environ.get('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE')=='100','unexpected base device')
         self.ctx={};self.streams={}
-        for size in SIZES:
+        for size in sizes:
             green=torch.cuda.GreenContext.create(size,self.device)
             lane=green.Stream()
             _check(lane.device.index==self.device and bound_sms(self.driver,lane)==size,'incorrect stream size')
             self.ctx[size]=green
             self.streams[size]=lane
-        _check(len({x.cuda_stream for x in self.streams.values()})==2,'aliased lanes')
+        _check(len({x.cuda_stream for x in self.streams.values()})==len(sizes),'aliased lanes')
 
     def run(self,sm,call):
         import torch
@@ -183,7 +187,7 @@ class Feedback:
         return result,record
 
 
-def verify(root,read,*,protect=False):
+def verify(root,read,*,protect=False,actor_applied=False):
     """Replay each decision using only the peer progress preceding the call."""
     actors=[read(root/f'actor{r}.jsonl')for r in range(4)]
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
@@ -238,7 +242,13 @@ def verify(root,read,*,protect=False):
             _check(proposals-vetoed==1024-counts[str(FULL)],'unexplained throttling')
             by_rank[-1].update(proposals=proposals,vetoed=vetoed,fit_s=init[r])
     if protect:
-        _check(sum(x['vetoed']for x in by_rank)>0 and sum(x['proposals']-x['vetoed']for x in by_rank)>0,
+        used=sum(x['proposals']-x['vetoed']for x in by_rank)
+        # With an independently verified applied Actor cap, a fully
+        # released Infer is a meaningful one-sided outcome. Never call it
+        # two-sided. The original Infer-only arm still has to switch.
+        _check(actor_applied or (sum(x['vetoed']for x in by_rank)>0 and used>0),
                'no interventions or no vetoes')
-        return dict(valid=True,ranks=by_rank,forecast=model)
+        result=dict(valid=True,ranks=by_rank,forecast=model)
+        if actor_applied:result['both_used']=used>0
+        return result
     return dict(valid=True,ranks=by_rank)
