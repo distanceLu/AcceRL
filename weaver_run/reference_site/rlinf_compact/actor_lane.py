@@ -7,6 +7,7 @@ private streams. The receipts certify streams at one real model layer in
 each direction; they do not certify exclusive use of particular SM IDs.
 """
 from collections import Counter
+import json
 import time
 
 from . import pace,slack
@@ -100,8 +101,36 @@ def check_reclaim(row,step,previous,selected,duration):
     return row['reserved']-row['after_reserved']
 
 
+def fixed_rule(step,update,i,n,finished,stamp):
+    """A phase arm without forecasts, feedback on progress or Infer limits."""
+    check(step in (8,9) and 0<=update<4 and 0<=i<n<=128,'geometry')
+    inner=step==8 and 0<i<n-1
+    check(type(finished)is bool and (inner or not finished),'unexpected completion flag')
+    request=inner and not finished
+    return dict(stamp=stamp,peer=None,inner=inner,finished=finished,
+                request=request,selected=LIMIT if request else FULL)
+
+
+def _worker_end(root,rank):
+    # The runner creates this file after the worker returns. On the hot path
+    # inspect existence only. The full, immutable receipt is checked offline.
+    return root.parent/'lag_runner'/f'worker-{rank}-9.json'
+
+
+def _fixed_end(root,rank,worker):
+    path=_worker_end(root,rank)
+    check(path.is_file() and path.resolve()==path,'missing or redirected D9 completion')
+    x=json.loads(path.read_bytes())
+    check((x['role'],x['rank'],x['step'])==('worker',rank,9) and len(worker)==2048 and
+          worker[-1]['end_ns']<=x['end_ns'] and all('gate'not in y for y in worker),
+          'incorrect local completion or unexpected Infer control')
+    return x['end_ns']
+
+
 class Control:
-    def __init__(self,obj,root,rank,apply,*,paired=False,reclaim=False):
+    def __init__(self,obj,root,rank,apply,*,paired=False,reclaim=False,fixed=False):
+        check(not fixed or (apply and not paired and not reclaim),'unsupported fixed-width variant')
+        self.fixed=fixed
         check(not reclaim or (apply and paired),'pressure relief requires two-bank feedback')
         self.reclaim=reclaim
         self.previous_width=FULL
@@ -119,15 +148,23 @@ class Control:
         self.root,self.rank,self.apply=root,rank,apply
         self.prior=False
         start=time.monotonic_ns()
-        self.curves,model=slack.load(root,slack.route(obj._weaver_match[1]),paired=paired)
-        self.model_key=model['curves_sha256']
+        if fixed:
+            self.model_key=None
+        else:
+            self.curves,model=slack.load(root,slack.route(obj._weaver_match[1]),paired=paired)
+            self.model_key=model['curves_sha256']
         self.lanes=pace.Streams((LIMIT,))if apply else None
         self.preparation_ns=time.monotonic_ns()-start
 
     def choose(self,step,u,i,n):
         before=time.monotonic_ns()
-        peer=pace._get(self.root,'infer',self.rank)if step==8 and 0<i<n-1 else None
-        z=decide(step,u,i,n,self.prior,self.curves,self.rank,peer,time.monotonic_ns(),self.apply)
+        inner=step==8 and 0<i<n-1
+        if self.fixed:
+            done=inner and _worker_end(self.root,self.rank).is_file()
+            z=fixed_rule(step,u,i,n,done,time.monotonic_ns())
+        else:
+            peer=pace._get(self.root,'infer',self.rank)if inner else None
+            z=decide(step,u,i,n,self.prior,self.curves,self.rank,peer,time.monotonic_ns(),self.apply)
         self.prior=z['request']
         self.step=step
         return dict(rule=z,model_key=self.model_key,lookup_ns=time.monotonic_ns()-before,
@@ -156,12 +193,16 @@ class Control:
         return answer
 
 
-def verify(root,read,mode_apply,*,paired=False,reclaim=False):
+def verify(root,read,mode_apply,*,paired=False,reclaim=False,fixed=False):
+    check(not fixed or (mode_apply and not paired and not reclaim),'unsupported fixed-width audit')
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
-    curves,model,_=slack.confirm(root,workers,paired=paired)
+    if not fixed:curves,model,_=slack.confirm(root,workers,paired=paired)
     out=[]
     for r in range(4):
         previous=False
+        if fixed:
+            finished_ns=_fixed_end(root,r,workers[r])
+            released=False
         events=read(root/f'actor{r}.jsonl')
         sizes=Counter((z['step'],z['update'])for z in events)
         check(set(sizes)=={(s,u)for s in (8,9)for u in range(4)},'missing update')
@@ -174,12 +215,23 @@ def verify(root,read,mode_apply,*,paired=False,reclaim=False):
             if peer is not None:
                 check(0<i<n-1 and step==8 and 1<=peer['seq']<=1024 and
                       peer['stamp']==workers[r][1024+peer['seq']-1]['end_ns'],'unverified peer timestamp')
-            planned=decide(step,u,i,n,previous,curves,r,peer,rule['stamp'],mode_apply)
-            check(planned==rule and z['model_key']==model['curves_sha256'],'decision')
+            if fixed:
+                done=rule['finished']
+                planned=fixed_rule(step,u,i,n,done,rule['stamp'])
+                check(z['model_key']is None and 'publish'not in row and planned==rule,'fixed-width decision')
+                if planned['inner']:
+                    check((not done or finished_ns<=rule['stamp']) and (not released or done),
+                          'premature or reversed release')
+                    check(done or rule['stamp']-z['lookup_ns']<finished_ns+pace.MAX_AGE,
+                          'stale local completion')
+                    released=done
+            else:
+                planned=decide(step,u,i,n,previous,curves,r,peer,rule['stamp'],mode_apply)
+                check(planned==rule and z['model_key']==model['curves_sha256'],'decision')
             check(rule['stamp']<=row['start_ns']and (idx==0 or events[idx-1]['end_ns']<=rule['stamp']),
                   'noncausal decision timestamp')
             check((idx==0)==(z['preparation_ns']>0)and z['lookup_ns']>=0,'incorrect setup or lookup')
-            if step==8:
+            if step==8 and not fixed:
                 check(row['publish']['actor_sms']==rule['selected']and rule['stamp']<=row['publish']['stamp'],
                       'mismatched published decision')
             seen=z['observed']
@@ -210,4 +262,6 @@ def verify(root,read,mode_apply,*,paired=False,reclaim=False):
         if reclaim:
             out[-1]['cache']={k:totals[k]for k in ('checks','trims','released_bytes','duration_ns')}
     check(sum(z['limited']for z in out)>0 if mode_apply else not any(z['limited']for z in out),'no actual change')
-    return dict(valid=True,apply=mode_apply,ranks=out,sm=LIMIT,first_last_protected=True)
+    result=dict(valid=True,apply=mode_apply,ranks=out,sm=LIMIT,first_last_protected=True)
+    if fixed:result['policy']='fixed56_until_local_D9_end'
+    return result

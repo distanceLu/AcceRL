@@ -49,7 +49,7 @@ class ShareTests(unittest.TestCase):
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
             self.assertEqual(v.protocol(mode),v.PREFETCH)
             static=mode in (v.STATIC_FULL,v.STATIC_FULL.removesuffix('-export')+'-sgo-export',
-                            v.PAIR_FULL,v.PAIR_STATIC)
+                            v.PAIR_FULL,v.PAIR_STATIC,v.FIXED56)
             self.assertEqual(caps==(100,100),mode in v.PACED or static)
             self.assertFalse(static and mode in v.PACED)
             for rank in range(4):

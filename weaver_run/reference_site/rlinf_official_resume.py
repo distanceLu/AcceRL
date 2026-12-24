@@ -563,6 +563,8 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(profiled_rank=0,comparable_training_time=False)
         if mode in control.variants.PACED:
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
+        if mode==control.variants.FIXED56:
+            receipt['actor_feedback']=dict(apply=True,sm=56,policy='fixed56_until_local_D9_end')
         if mode in control.variants.ACTOR_FEEDBACK:
             receipt['actor_feedback']=dict(apply=mode in control.variants.ACTIVE_FEEDBACK,sm=56)
             if mode==control.variants.PAIR_RECLAIM:
