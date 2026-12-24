@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS
+from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PAIR_RECLAIM
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -139,7 +139,8 @@ class Recorder:
         self.actor_control=None
         if mode in ACTOR_FEEDBACK and role=='actor':
             from .actor_lane import Control
-            self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
+            self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK,
+                                       paired=mode in PAIR_MPS,reclaim=mode==PAIR_RECLAIM)
         if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
@@ -273,7 +274,8 @@ def evidence(work,mode):
         result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
         if mode in ACTOR_FEEDBACK:
             from .actor_lane import verify as check_actor
-            result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
+            result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK,
+                                            paired=mode in PAIR_MPS,reclaim=mode==PAIR_RECLAIM)
         for row in result['pacing']['ranks']:
             lane=json.loads((root/f"lanes{row['rank']}.json").read_bytes())
             _check(lane['rank']==row['rank'] and lane['sm']==[24,48] and

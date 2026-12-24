@@ -58,8 +58,53 @@ def witness(layer,root,call,current):
     finally:token.remove()
 
 
+# Empirical headroom from the H20-3e two-stream trace. The first switch
+# asked for ~25 GiB of extra reservation. Allow for FSDP's next collective.
+GiB = 1 << 30
+
+
+def should_reclaim(step,previous,selected,reserved,allocated,free):
+    check(step in (8,9) and previous in (FULL,LIMIT) and selected in (FULL,LIMIT)
+          and 0<=allocated<=reserved and free>=0,'invalid allocator sample')
+    return (step==8 and previous!=selected and reserved-allocated>=16*GiB
+            and (free<32*GiB or reserved>=80*GiB))
+
+
+def transition(cuda,device,step,previous,selected):
+    """Trim only the current Actor's idle blocks, never tensors or peer memory."""
+    if step!=8 or previous==selected:return None
+    start=time.monotonic_ns()
+    reserved=cuda.memory_reserved(device)
+    allocated=cuda.memory_allocated(device)
+    free,_=cuda.mem_get_info(device)
+    release=should_reclaim(step,previous,selected,reserved,allocated,free)
+    if release:
+        check(cuda.current_device()==device and not cuda.is_current_stream_capturing(),
+              'unexpected device or captured stream')
+        cuda.empty_cache()
+    return dict(previous=previous,selected=selected,reserved=reserved,allocated=allocated,
+                free=free,reclaimed=release,after_reserved=cuda.memory_reserved(device),
+                after_allocated=cuda.memory_allocated(device),elapsed_ns=time.monotonic_ns()-start)
+
+
+def check_reclaim(row,step,previous,selected,duration):
+    expected=step==8 and previous!=selected
+    check((row is not None)==expected,'missing or spurious transition')
+    if not expected:return 0
+    check((row['previous'],row['selected'])==(previous,selected)
+          and 0<row['elapsed_ns']<=duration,'wrong stream transition')
+    triggered=should_reclaim(step,previous,selected,row['reserved'],row['allocated'],row['free'])
+    check(triggered==row['reclaimed'] and row['after_allocated']==row['allocated']
+          and row['after_allocated']<=row['after_reserved']<=row['reserved'],'cache or live allocation mismatch')
+    check(triggered or row['after_reserved']==row['reserved'],'release without pressure')
+    return row['reserved']-row['after_reserved']
+
+
 class Control:
-    def __init__(self,obj,root,rank,apply,*,paired=False):
+    def __init__(self,obj,root,rank,apply,*,paired=False,reclaim=False):
+        check(not reclaim or (apply and paired),'pressure relief requires two-bank feedback')
+        self.reclaim=reclaim
+        self.previous_width=FULL
         import torch
         check(obj.model.sharding_strategy.name=='SHARD_GRAD_OP'and
               obj.cfg.actor.fsdp_config.enable_gradient_accumulation and hasattr(obj.model,'no_sync'),
@@ -84,12 +129,16 @@ class Control:
         peer=pace._get(self.root,'infer',self.rank)if step==8 and 0<i<n-1 else None
         z=decide(step,u,i,n,self.prior,self.curves,self.rank,peer,time.monotonic_ns(),self.apply)
         self.prior=z['request']
+        self.step=step
         return dict(rule=z,model_key=self.model_key,lookup_ns=time.monotonic_ns()-before,
                     preparation_ns=self.preparation_ns if step==8 and u==i==0 else 0)
 
     def run(self,obj,log,train):
         import torch
         sm=log['rule']['selected']
+        if self.reclaim:
+            log['cache']=transition(torch.cuda,self.device,self.step,self.previous_width,sm)
+            self.previous_width=sm
         base=torch.cuda.current_stream(self.device)
         target=base if sm==FULL else self.lanes.streams[sm]
         def current():
@@ -107,7 +156,7 @@ class Control:
         return answer
 
 
-def verify(root,read,mode_apply,*,paired=False):
+def verify(root,read,mode_apply,*,paired=False,reclaim=False):
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
     curves,model,_=slack.confirm(root,workers,paired=paired)
     out=[]
@@ -117,6 +166,7 @@ def verify(root,read,mode_apply,*,paired=False):
         sizes=Counter((z['step'],z['update'])for z in events)
         check(set(sizes)=={(s,u)for s in (8,9)for u in range(4)},'missing update')
         totals=Counter()
+        previous_width=FULL
         for idx,row in enumerate(events):
             z=row['actor_lane'];rule=z['rule'];step,u,i=row['step'],row['update'],row['micro']
             n=sizes[step,u];peer=rule['peer']
@@ -140,10 +190,24 @@ def verify(root,read,mode_apply,*,paired=False):
             if z['bound']!=FULL:
                 check(mode_apply and z['bound']==LIMIT and step==8 and 0<i<n-1 and not row['last'],'unsafe boundary')
                 totals['limited']+=1
+            if reclaim:
+                check(mode_apply and paired and 'cache'in z,'wrong pressure mode')
+                sample=z['cache']
+                totals['released_bytes']+=check_reclaim(sample,step,previous_width,z['bound'],
+                                                         row['end_ns']-row['start_ns'])
+                if sample:
+                    totals['checks']+=1
+                    totals['trims']+=int(sample['reclaimed'])
+                    totals['duration_ns']+=sample['elapsed_ns']
+            else:
+                check('cache'not in z,'unrequested pressure change')
+            previous_width=z['bound']
             totals['proposed']+=int(rule['request'])
             totals['transitions']+=int(previous!=rule['request'])
             previous=rule['request']
         out.append(dict(rank=r,micros=len(events),limited=totals['limited'],proposed=totals['proposed'],
                         transitions=totals['transitions'],peak_reserved=max(y['actor_lane']['reserved_bytes']for y in events)))
+        if reclaim:
+            out[-1]['cache']={k:totals[k]for k in ('checks','trims','released_bytes','duration_ns')}
     check(sum(z['limited']for z in out)>0 if mode_apply else not any(z['limited']for z in out),'no actual change')
     return dict(valid=True,apply=mode_apply,ranks=out,sm=LIMIT,first_last_protected=True)

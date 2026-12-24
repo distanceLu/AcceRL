@@ -565,6 +565,8 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
         if mode in control.variants.ACTOR_FEEDBACK:
             receipt['actor_feedback']=dict(apply=mode in control.variants.ACTIVE_FEEDBACK,sm=56)
+            if mode==control.variants.PAIR_RECLAIM:
+                receipt['actor_feedback']['cache_policy']='A8_transition_pressure'
     try:
         host.write_result(output,receipt)
         status = preflight(work,ev,host,p,record)
