@@ -65,6 +65,17 @@ class OfficialQueueTest(unittest.TestCase):
         with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[4,16]])):
             with self.assertRaises(ValueError):self.admit(mode,'no_control')
 
+    def test_render_pair_requires_serial_references(self):
+        mode='spatial10-profile-egl-pair'
+        good=self.response(mode,diagnostic_only=True,stages=[[5,1],[4,1],[4,1],[5,1],[4,4],[4,16]])
+        with patch.object(self.cli,'cpu',return_value=good):
+            self.admit(mode,'paired_egl')
+            job=self.cli.created[-1]
+            self.assertEqual(job['timeout_seconds'],480)
+            self.assertEqual(Path(job['argv'][3]).name,'rlinf_egl_probe.py')
+        with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[5,1],[4,1]])):
+            with self.assertRaises(ValueError):self.admit(mode,'not_paired')
+
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
         for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:

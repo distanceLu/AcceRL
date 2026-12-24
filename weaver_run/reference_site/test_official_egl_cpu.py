@@ -4,6 +4,34 @@ from weaver_run.reference_site import rlinf_egl_probe as e
 
 
 class RenderProbe(unittest.TestCase):
+    def test_pixel_and_physics_comparisons_are_independent(self):
+        import numpy as np
+        x=np.zeros((34,2,3,3,3),dtype='uint8')
+        original=dict(pixels=x,q=np.zeros((34,7)),geo=np.zeros((34,8)),
+                      repeat=np.stack([x[0],x[0]]),appearance=np.array(['a']))
+        other={k:v.copy()for k,v in original.items()}
+        diff=e.difference(original,other)
+        self.assertTrue(diff['equal'])
+        other['pixels'][3,0,1,1]=[1,9,0]
+        other['q'][3,0]=.012
+        diff=e.difference(original,other)
+        self.assertEqual((diff['different_pixels'],diff['different_channels'],diff['max_abs']),(1,2,9))
+        self.assertEqual(diff['first_frame'],3)
+        self.assertFalse(diff['equal'])
+        self.assertEqual(diff['max_state_error'],.012)
+        self.assertTrue(diff['stable_static'])
+        other['repeat'][1,0,0,0,0]=2
+        self.assertFalse(e.difference(original,other)['stable_static'])
+        other['q'][0,0]=np.nan
+        with self.assertRaises(ValueError):e.difference(original,other)
+
+    def test_no_scale_up_on_unequal_controls(self):
+        ok=[dict(equal=True,stable_static=True)]*6
+        self.assertTrue(e.may_scale(ok))
+        self.assertFalse(e.may_scale(ok[:5]))
+        self.assertFalse(e.may_scale(ok[:5]+[dict(equal=False,stable_static=True)]))
+        self.assertFalse(e.may_scale(ok[:5]+[dict(equal=True,stable_static=False)]))
+
     def test_kernel_filter(self):
         lines=['[    1.0] boot','[ 2.000000] NVRM: Xid (PCI:0001:09:00): 31, pid=45, name=python,',
                '[3.0] NVRM: Xid (PCI:0001:7F:00): 109, pid=81, errorString CTX SWITCH TIMEOUT',

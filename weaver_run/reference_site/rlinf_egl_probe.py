@@ -21,7 +21,9 @@ from contextlib import closing
 FILE=Path(__file__).resolve()
 REPO=FILE.parents[2]
 MODE='spatial10-profile-egl-health'
+PAIR='spatial10-profile-egl-pair'
 STAGES=((5,1),(4,1),(4,4),(4,16))
+PAIRED=((5,1),(4,1),(4,1),(5,1),(4,4),(4,16))
 PCI={4:'0001:09:00.0',5:'0001:7f:00.0',6:'0001:a3:00.0',7:'0001:c7:00.0'}
 TASK=5
 FRAMES=34
@@ -102,7 +104,7 @@ def scene():
     return suite.get_task_bddl_file_path(TASK),suite.get_task_init_states(TASK)[0]
 
 
-def admission():
+def admission(mode=MODE):
     from weaver_run.reference_site import rlinf_task0_run as host,rlinf_official_eval as ev,rlinf_official_train as t
     need(tuple(PCI.values())==host.LEASED_PCI and ev.COMMIT==host.RLINF_COMMIT,'lease map or RLinf release')
     with tempfile.TemporaryDirectory(dir=ev.BUNDLE/'tmp',prefix='egl-admit-')as scratch:
@@ -125,8 +127,39 @@ print(json.dumps(dict(scene=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
         result=subprocess.check_output([*cmd,'-c',snippet,str(REPO)],env=env,text=True,timeout=95)
     proof=json.loads(result.strip().splitlines()[-1])
     need(proof['cuda_initialized']is False and proof['mujoco']=='3.3.7','unexpected admission')
-    return dict(**proof,valid=True,mode=MODE,rlinf_git_commit=ev.COMMIT,diagnostic_only=True,
-                task=TASK,stages=[list(v)for v in STAGES],probe_hash=hashlib.sha256(FILE.read_bytes()).hexdigest())
+    return dict(**proof,valid=True,mode=mode,rlinf_git_commit=ev.COMMIT,diagnostic_only=True,
+                task=TASK,stages=[list(v)for v in (PAIRED if mode==PAIR else STAGES)],
+                probe_hash=hashlib.sha256(FILE.read_bytes()).hexdigest())
+
+
+def difference(a,b):
+    """Count changed channels and pixels separately, on CPU only."""
+    import numpy as np
+    for k in ('pixels','repeat','q','geo','appearance'):
+        need(a[k].shape==b[k].shape and a[k].dtype==b[k].dtype,'different replay layouts')
+    need(a['pixels'].dtype==np.uint8 and a['pixels'].shape[:2]==(FRAMES,2)
+         and a['pixels'].shape[-1]==3 and a['repeat'].shape==(2,*a['pixels'].shape[1:]),'image layout')
+    def error(k):
+        need(all(np.isfinite(x[k]).all()for x in (a,b)),'nonfinite physics')
+        return float(np.abs(a[k]-b[k]).max())
+    q,geo=error('q'),error('geo')
+    appearance=bool(np.array_equal(a['appearance'],b['appearance']))
+    diff=np.abs(a['pixels'].astype(np.int16)-b['pixels'])
+    counts=np.count_nonzero(np.any(diff,axis=-1),axis=(2,3))
+    idx=np.flatnonzero(counts.sum(axis=1))
+    stable=all(np.array_equal(x['repeat'][0],x['repeat'][1])for x in (a,b))
+    equal_static=bool(np.array_equal(a['repeat'],b['repeat']))
+    return dict(equal=bool(not idx.size and q==geo==0 and appearance and equal_static),
+                stable_static=stable,same_static=equal_static,same_appearance=appearance,
+                max_state_error=q,max_geometry_error=geo,different_pixels=int(counts.sum()),
+                different_channels=int(np.count_nonzero(diff)),max_abs=int(diff.max()),
+                mean_abs=float(diff.mean()),first_frame=int(idx[0])if idx.size else None,
+                frames_changed=len(idx),changed_by_camera=counts.sum(axis=0).tolist(),
+                per_frame=counts.tolist())
+
+
+def may_scale(pairs):
+    return len(pairs)==6 and all(v['equal'] and v['stable_static']for v in pairs)
 
 
 def save(path,record):
@@ -151,6 +184,11 @@ def render(work,gpu,slot,uuid,proof):
          hashlib.sha256(np.asarray(initial).tobytes()).hexdigest()==proof['init'],'different scene')
     random.seed(401)
     np.random.seed(401)
+    paired=proof['mode']==PAIR
+    if paired:
+        import torch
+        torch.random.default_generator.manual_seed(401)
+        need(os.environ.get('PYTHONHASHSEED')=='401','unstable hash seed')
     start=time.monotonic()
     def progress(tag):
         save(work/'phase.json',dict(phase=tag,elapsed_s=time.monotonic()-start))
@@ -176,14 +214,29 @@ def render(work,gpu,slot,uuid,proof):
         digest=hashlib.sha256()
         times=[]
         count=0
+        pixels=[];q=[];geo=[];static=[];appearance=[]
         for iteration in range(2):
             progress('trajectory'+str(iteration))
             if iteration:
                 sim.reset()
                 state=sim.set_init_state(initial)
+            if paired:
+                model=sim.sim.model._model
+                appearance.append(hashlib.sha256(b''.join(
+                    getattr(model,name).tobytes()for name in ('mat_rgba','geom_rgba','tex_data'))).hexdigest())
+                if not iteration:
+                    for _ in range(2):
+                        static.append(np.stack([sim.sim.render(width=256,height=256,camera_name=name).copy()
+                                                for name in ('agentview','robot0_eye_in_hand')]))
             for i in range(17):
                 t=time.monotonic_ns()
                 if i:state=sim.step([0.,0.,0.,0.,0.,0.,-1.])[0]
+                if paired:
+                    q.append(sim.sim.get_state().flatten().copy())
+                    data=sim.sim.data._data
+                    geo.append(np.concatenate([getattr(data,k).ravel()for k in
+                                ('geom_xpos','geom_xmat','cam_xpos','cam_xmat')]))
+                    pixels.append(np.stack([state[k]for k in ('agentview_image','robot0_eye_in_hand_image')]))
                 for key in ('agentview_image','robot0_eye_in_hand_image'):
                     frame=np.asarray(state[key])
                     need(frame.shape==(256,256,3) and frame.dtype==np.uint8 and frame.max()>frame.min(),'invalid image')
@@ -194,6 +247,10 @@ def render(work,gpu,slot,uuid,proof):
         progress('close')
     finally:
         sim.close()
+    if paired:
+        need(len(pixels)==FRAMES and np.isfinite(q).all()and np.isfinite(geo).all(),'missing physics')
+        with (work/'replay.npz').open('xb')as f:
+            np.savez(f,pixels=pixels,q=q,geo=geo,repeat=static,appearance=appearance)
     save(work/'result.json',dict(slot=slot,gpu=gpu,ready_ns=ready,end_ns=end,frames=count,
             matched=True,digest=digest.hexdigest(),step_ns=times,elapsed_s=time.monotonic()-start))
     progress('done')
@@ -217,10 +274,10 @@ def inspect_future():
         need(re.search(r'GPU Recovery Action\s*:\s*None\s*$',info,re.M),'GPU recovery action required')
 
 
-def stage(root,gpu,count,reference,proof,host,ctx,deadline):
+def stage(root,gpu,count,reference,proof,host,ctx,deadline,serial=None):
     from weaver_run.reference_site import rlinf_official_train as t,rlinf_official_eval as ev
     floor=ctx['watermark']
-    work=root/f'gpu{gpu}_n{count}'
+    work=root/((f'run{serial}_'if serial is not None else '')+f'gpu{gpu}_n{count}')
     work.mkdir()
     launched=time.monotonic()
     ends=min(launched+(54 if count==1 else 100),deadline)
@@ -244,6 +301,7 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline):
             cmd,env=t.namespace(child,True,ev,host)
             for k in ('CUDA_VISIBLE_DEVICES','EGL_DEVICE_ID','MUJOCO_EGL_DEVICE_ID'):env[k]=str(gpu-4)
             env['MKL_NUM_THREADS']='1'
+            if serial is not None:env['PYTHONHASHSEED']='401'
             script=('import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);'
                     'from weaver_run.reference_site.rlinf_egl_probe import render;'
                     'render(Path.cwd(),int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],json.loads(sys.argv[5]))')
@@ -266,7 +324,12 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline):
             time.sleep(.08)
         check()
         rows=[json.loads((d/'result.json').read_bytes())for d in folders]
+        # A single trial is a measurement, not a successful cross-device
+        # comparison. Six independent checks below gate any scale-up.
+        if serial is not None and count==1:reference=rows[0]['digest']
         summary=verify(rows,gpu,count,reference)
+        if serial is not None:
+            summary['files']=[hashlib.sha256((d/'replay.npz').read_bytes()).hexdigest()for d in folders]
         summary.update(wall_s=time.monotonic()-launched,
                        load_s=[json.loads((d/'ready.json').read_bytes())['load_s']for d in folders],
                        total_steps=sum(len(r['step_ns'])for r in rows),
@@ -287,10 +350,10 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline):
              for i,(d,p)in enumerate(zip(folders,children))]
 
 
-def run(root):
+def run(root,mode=MODE):
     from weaver_run.reference_site import rlinf_task0_run as host,rlinf_official_eval as ev,rlinf_official_train as t
     from weaver_run.reference_site.green_probe_queue import DATABASE
-    spec,jid=t.verify_lease(root,ev,host,mode=MODE,runner=FILE)
+    spec,jid=t.verify_lease(root,ev,host,mode=mode,runner=FILE)
     need(os.getuid()==1004 and socket.gethostname()=='h20-xyff52ab-0001'and
          spec['job']['timeout_seconds']==480,'lease')
     with closing(sqlite3.connect(DATABASE.as_uri()+'?mode=ro',uri=True,timeout=3))as db:
@@ -299,11 +362,11 @@ def run(root):
     out=root/'official_results.json'
     need(not out.exists(),'existing output')
     deadline=time.monotonic()+430
-    result=dict(state='running',phase='checks',complete=False,mode=MODE,job_id=jid,git_commit=spec['git_commit'],
+    result=dict(state='running',phase='checks',complete=False,mode=mode,job_id=jid,git_commit=spec['git_commit'],
                 rlinf_git_commit=ev.COMMIT,started_ns=time.time_ns(),diagnostic_only=True,passes=[],healthy=False)
     try:
         host.write_result(out,result)
-        proof=admission()
+        proof=admission(mode)
         need(proof==spec['admission'],'different CPU admission')
         inspect_future()
         tmp=root/'inventory'
@@ -317,16 +380,32 @@ def run(root):
         host.write_result(root/'gpu_binding.json',dict(devices=text.splitlines()))
         result['watermark']=observe(0.)[0]
         reference=None
-        for gpu,count in STAGES:
-            result.update(phase=f'gpu{gpu}_n{count}',last_workers=[])
+        paired=mode==PAIR
+        for i,(gpu,count)in enumerate(PAIRED if paired else STAGES):
+            result.update(phase=(f'run{i}_'if paired else '')+f'gpu{gpu}_n{count}',last_workers=[])
             host.write_result(out,result)
-            record=stage(root,gpu,count,reference,proof,host,result,deadline)
+            record=stage(root,gpu,count,reference,proof,host,result,deadline,i if paired else None)
             result['passes'].append(record)
-            reference=record['digest']
+            if i==0:reference=record['digest']
+            if paired and i==3:
+                import itertools,numpy as np
+                traces=[]
+                for j,(g,n)in enumerate(PAIRED[:4]):
+                    path=root/f'run{j}_gpu{g}_n{n}'/'worker0'/'replay.npz'
+                    with np.load(path,allow_pickle=False)as data:traces.append(dict(data))
+                    need(hashlib.sha256(traces[-1]['pixels'].tobytes()).hexdigest()==result['passes'][j]['digest'],
+                         'replay disagrees with capture')
+                checks=[dict(before=u,after=v,**difference(traces[u],traces[v]))
+                        for u,v in itertools.combinations(range(4),2)]
+                result['pairs']=checks
+                result['allow_concurrent']=may_scale(checks)
+                host.write_result(out,result)
+                if not result['allow_concurrent']:break
         inspect_future()
         _,new=observe(result['watermark'])
         need(not new,'late driver event')
-        result.update(state='completed',phase='done',healthy=True,complete=True,finished_ns=time.time_ns())
+        good=not paired or (result.get('allow_concurrent')and len(result['passes'])==len(PAIRED))
+        result.update(state='completed',phase='done',healthy=bool(good),complete=True,finished_ns=time.time_ns())
         host.write_result(out,result)
         return result
     except BaseException as error:
@@ -337,14 +416,14 @@ def run(root):
 
 def main():
     p=argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument('--mode',required=True,choices=[MODE])
+    p.add_argument('--mode',required=True,choices=[MODE,PAIR])
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--check-only',action='store_true')
     args=p.parse_args()
     sys.path.insert(0,str(REPO))
     from weaver_run.reference_site import rlinf_official_eval as ev
     need(args.output.resolve()==args.output and args.output.parent==ev.HOME/'experiments','invalid output')
-    res=admission()if args.check_only else run(args.output)
+    res=admission(args.mode)if args.check_only else run(args.output,args.mode)
     print(json.dumps(res,allow_nan=False),flush=True)
 
 

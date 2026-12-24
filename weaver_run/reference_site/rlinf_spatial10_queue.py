@@ -11,6 +11,7 @@ from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVA
 PROFILE = "rlinf_spatial10"
 PROJECTION_CHECK = "spatial10-profile-projection-integrity"
 EGL_CHECK = "spatial10-profile-egl-health"
+EGL_PAIR = "spatial10-profile-egl-pair"
 RENDER_EVAL = "official-spatial-checkpoint-render3"
 
 
@@ -32,6 +33,7 @@ OFFICIAL_MODES = (*OFFICIAL_EVAL_MODES, OFFICIAL_TRAIN_MODE, *OFFICIAL_JOBS)
 TIMEOUT_BY_MODE = {
     PROJECTION_CHECK: 900,
     EGL_CHECK: 480,
+    EGL_PAIR: 480,
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
     "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
@@ -111,7 +113,7 @@ def submit(
     cli.require(mode in TIMEOUT_BY_MODE, f"Unsupported RLinf Spatial-10 mode: {mode!r}")
     if mode in SEEDED:
         cli.require(type(training_seed) is int and 0 < training_seed <= 1_000_000, "Matched seed required")
-    if mode in (PROJECTION_CHECK,EGL_CHECK):
+    if mode in (PROJECTION_CHECK,EGL_CHECK,EGL_PAIR):
         cli.require(training_seed is None and native_recipe=="reference"and not match_generated_actions,
                     "Device checks have no training settings")
     if mode in OFFICIAL_JOBS:
@@ -133,7 +135,7 @@ def submit(
                         "Wrong official checkpoint identity")
     else:
         cli.require(official_step is None and official_source is None, "Source and step only for official checkpoint jobs")
-    if mode in ("grpo-cross-eval",PROJECTION_CHECK,EGL_CHECK) or mode in OFFICIAL_MODES:
+    if mode in ("grpo-cross-eval",PROJECTION_CHECK,EGL_CHECK,EGL_PAIR) or mode in OFFICIAL_MODES:
         cli.require(not any((lr is not None, value_lr is not None, speed_sweep_dir is not None, temperature_train is not None,
                              update_epoch is not None, staleness_threshold is not None, save_interval is not None,
                              target_env_steps != 1_000_000, eval_batch_size != 1, critic_warmup_steps != 10)),
@@ -372,8 +374,8 @@ def submit(
     if source_root is not None:
         argv += ["--evaluate-from", str(source_root)]
 
-    if mode in (PROJECTION_CHECK,EGL_CHECK):
-        runner=runtime/"weaver_run/reference_site"/("rlinf_egl_probe.py"if mode==EGL_CHECK else "rlinf_projection_probe.py")
+    if mode in (PROJECTION_CHECK,EGL_CHECK,EGL_PAIR):
+        runner=runtime/"weaver_run/reference_site"/("rlinf_projection_probe.py"if mode==PROJECTION_CHECK else "rlinf_egl_probe.py")
         argv=[cli.PYTHON,"-I","-B",str(runner),"--mode",mode,"--output",str(root)]
     elif mode in FAIR_MODES:
         runner = runtime / "weaver_run/reference_site/spatial_fair.py"
@@ -395,9 +397,10 @@ def submit(
                      timeout=1200 if mode in ("fair-short-batch", *OFFICIAL_MODES) else 300).strip().splitlines()
     cli.require(output, "RLinf Spatial-10 CPU admission returned no result")
     admission = json.loads(output[-1])
-    if mode==EGL_CHECK:
+    if mode in (EGL_CHECK,EGL_PAIR):
+        stages=[[5,1],[4,1],[4,4],[4,16]] if mode==EGL_CHECK else [[5,1],[4,1],[4,1],[5,1],[4,4],[4,16]]
         cli.require(admission.get('mode')==mode and admission.get('diagnostic_only')is True and
-                    admission.get('stages')==[[5,1],[4,1],[4,4],[4,16]],
+                    admission.get('stages')==stages,
                     "Invalid renderer health admission")
     if mode==PROJECTION_CHECK:
         cli.require(admission.get('mode')==mode and admission.get('diagnostic_only')is True and
