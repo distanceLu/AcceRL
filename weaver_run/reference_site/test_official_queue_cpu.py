@@ -76,6 +76,17 @@ class OfficialQueueTest(unittest.TestCase):
         with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[5,1],[4,1]])):
             with self.assertRaises(ValueError):self.admit(mode,'not_paired')
 
+    def test_render_controls_repeat_each_active_renderer(self):
+        mode='spatial10-profile-egl-controls'
+        answer=self.response(mode,diagnostic_only=True,stages=[[5,1],[6,1],[7,1],[7,1],[6,1],[5,1]])
+        with patch.object(self.cli,'cpu',return_value=answer):
+            self.admit(mode,'render_controls')
+            job=self.cli.created[-1]
+            self.assertEqual(job['timeout_seconds'],480)
+            self.assertNotIn('--source',job['argv'])
+        with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[5,1],[6,1],[7,1]])):
+            with self.assertRaises(ValueError):self.admit(mode,'not_repeated')
+
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
         for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:

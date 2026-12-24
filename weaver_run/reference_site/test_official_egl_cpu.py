@@ -44,6 +44,14 @@ class RenderProbe(unittest.TestCase):
         with self.assertRaises(ValueError):e.parse_kernel('[ 2.00] lost',8.)
 
     def test_gl_uuid_and_drm(self):
+        e.confirm(6,'GPU-1234-abcd','1234abcd','0001:a3:00.0')
+        e.confirm(7,'GPU-1234-abcd','1234abcd','0001:c7:00.0')
+        self.assertEqual(e.CONTROLS,((5,1),(6,1),(7,1),(7,1),(6,1),(5,1)))
+        for gpu in (5,6,7):
+            row=dict(slot=0,gpu=gpu,ready_ns=1,end_ns=2,frames=34,digest='a'*64,matched=True,elapsed_s=1.)
+            self.assertEqual(e.verify([row],gpu,1,row['digest'])['gpu'],gpu)
+            if gpu!=5:
+                with self.assertRaises(ValueError):e.verify([row],gpu,1,None)
         e.confirm(4,'GPU-1234-abcd','1234abcd','0001:09:00.0')
         e.confirm(5,'GPU-1234-abcd',None,'0001:7f:00.0')
         e.confirm(4,'GPU-1234-abcd','1234abcd',None)

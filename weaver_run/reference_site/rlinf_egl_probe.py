@@ -1,6 +1,7 @@
 """Model-free LIBERO EGL diagnostic. Only under a native exclusive four-card lease.
 
-A known-good renderer first, then one GPU 4 context, four and sixteen.
+A reference renderer first, then one GPU 4 context, four and sixteen.
+The separate controls run two serial captures each on GPUs 5, 6, 7.
 A new driver fault, timeout, binding mismatch or frame mismatch is a stop
 condition. Never reset a GPU, alter a service or change a training recipe.
 """
@@ -22,8 +23,11 @@ FILE=Path(__file__).resolve()
 REPO=FILE.parents[2]
 MODE='spatial10-profile-egl-health'
 PAIR='spatial10-profile-egl-pair'
+CONTROL_MODE='spatial10-profile-egl-controls'
 STAGES=((5,1),(4,1),(4,4),(4,16))
 PAIRED=((5,1),(4,1),(4,1),(5,1),(4,4),(4,16))
+CONTROLS=((5,1),(6,1),(7,1),(7,1),(6,1),(5,1))
+PLANS={MODE:STAGES,PAIR:PAIRED,CONTROL_MODE:CONTROLS}
 PCI={4:'0001:09:00.0',5:'0001:7f:00.0',6:'0001:a3:00.0',7:'0001:c7:00.0'}
 TASK=5
 FRAMES=34
@@ -55,7 +59,7 @@ def observe(since):
 
 
 def confirm(gpu,expected,uuid,pci):
-    need(gpu in (4,5)and (uuid or pci),'missing physical GL identity')
+    need(gpu in PCI and (uuid or pci),'missing physical GL identity')
     if uuid:need(uuid.lower()==expected.lower().removeprefix('gpu-').replace('-',''),'wrong GL UUID')
     if pci:need(pci.lower()==PCI[gpu],'wrong DRM device')
 
@@ -128,7 +132,7 @@ print(json.dumps(dict(scene=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
     proof=json.loads(result.strip().splitlines()[-1])
     need(proof['cuda_initialized']is False and proof['mujoco']=='3.3.7','unexpected admission')
     return dict(**proof,valid=True,mode=mode,rlinf_git_commit=ev.COMMIT,diagnostic_only=True,
-                task=TASK,stages=[list(v)for v in (PAIRED if mode==PAIR else STAGES)],
+                task=TASK,stages=[list(v)for v in PLANS[mode]],
                 probe_hash=hashlib.sha256(FILE.read_bytes()).hexdigest())
 
 
@@ -173,7 +177,8 @@ def render(work,gpu,slot,uuid,proof):
     import random
     import resource
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    need(gpu in (4,5)and 0<=slot<16 and Path.cwd()==work and os.environ.get('MUJOCO_GL')=='egl'
+    need(any(gpu==g and 0<=slot<count for g,count in PLANS[proof['mode']])
+         and Path.cwd()==work and os.environ.get('MUJOCO_GL')=='egl'
          and all(os.environ.get(k)==str(gpu-4)for k in ('CUDA_VISIBLE_DEVICES','EGL_DEVICE_ID','MUJOCO_EGL_DEVICE_ID'))
          and set(x.name for x in Path('/dev').glob('nvidia[0-9]*'))=={'nvidia4','nvidia5','nvidia6','nvidia7'},
          'not in the leased rendering namespace')
@@ -184,7 +189,7 @@ def render(work,gpu,slot,uuid,proof):
          hashlib.sha256(np.asarray(initial).tobytes()).hexdigest()==proof['init'],'different scene')
     random.seed(401)
     np.random.seed(401)
-    paired=proof['mode']==PAIR
+    paired=proof['mode']in (PAIR,CONTROL_MODE)
     if paired:
         import torch
         torch.random.default_generator.manual_seed(401)
@@ -257,7 +262,7 @@ def render(work,gpu,slot,uuid,proof):
 
 
 def verify(rows,gpu,count,reference):
-    need((gpu,count)in STAGES and len(rows)==count and sorted(x['slot']for x in rows)==list(range(count)),
+    need((gpu,count)in STAGES+CONTROLS and len(rows)==count and sorted(x['slot']for x in rows)==list(range(count)),
          'missing or duplicate context')
     need(max(x['ready_ns']for x in rows)<min(x['end_ns']for x in rows),'contexts did not coexist')
     if gpu==5 and count==1 and reference is None:reference=rows[0]['digest']
@@ -267,9 +272,9 @@ def verify(rows,gpu,count,reference):
     return dict(gpu=gpu,count=count,digest=reference,frames=count*FRAMES,elapsed_s=max(v['elapsed_s']for v in rows))
 
 
-def inspect_future():
+def inspect_future(plan=STAGES):
     # A recorded health advisory is a reason to stop before creating any contexts.
-    for g in (4,5):
+    for g in sorted({g for g,_ in plan}):
         info=subprocess.check_output(['nvidia-smi','-i',str(g),'-q'],timeout=10,text=True)
         need(re.search(r'GPU Recovery Action\s*:\s*None\s*$',info,re.M),'GPU recovery action required')
 
@@ -368,7 +373,8 @@ def run(root,mode=MODE):
         host.write_result(out,result)
         proof=admission(mode)
         need(proof==spec['admission'],'different CPU admission')
-        inspect_future()
+        plan=PLANS[mode]
+        inspect_future(plan)
         tmp=root/'inventory'
         tmp.mkdir()
         t.prepare(tmp,ev)
@@ -380,31 +386,36 @@ def run(root,mode=MODE):
         host.write_result(root/'gpu_binding.json',dict(devices=text.splitlines()))
         result['watermark']=observe(0.)[0]
         reference=None
-        paired=mode==PAIR
-        for i,(gpu,count)in enumerate(PAIRED if paired else STAGES):
+        paired=mode in (PAIR,CONTROL_MODE)
+        samples=6 if mode==CONTROL_MODE else 4
+        for i,(gpu,count)in enumerate(plan):
             result.update(phase=(f'run{i}_'if paired else '')+f'gpu{gpu}_n{count}',last_workers=[])
             host.write_result(out,result)
             record=stage(root,gpu,count,reference,proof,host,result,deadline,i if paired else None)
             result['passes'].append(record)
             if i==0:reference=record['digest']
-            if paired and i==3:
+            if paired and i==samples-1:
                 import itertools,numpy as np
                 traces=[]
-                for j,(g,n)in enumerate(PAIRED[:4]):
+                for j,(g,n)in enumerate(plan[:samples]):
                     path=root/f'run{j}_gpu{g}_n{n}'/'worker0'/'replay.npz'
                     with np.load(path,allow_pickle=False)as data:traces.append(dict(data))
                     need(hashlib.sha256(traces[-1]['pixels'].tobytes()).hexdigest()==result['passes'][j]['digest'],
                          'replay disagrees with capture')
                 checks=[dict(before=u,after=v,**difference(traces[u],traces[v]))
-                        for u,v in itertools.combinations(range(4),2)]
+                        for u,v in itertools.combinations(range(samples),2)]
                 result['pairs']=checks
-                result['allow_concurrent']=may_scale(checks)
+                if mode==PAIR:result['allow_concurrent']=may_scale(checks)
+                else:
+                    result['consistent']=len(checks)==15 and all(z['equal']and z['stable_static']for z in checks)
+                    result['tested_cards']=[5,6,7]
                 host.write_result(out,result)
-                if not result['allow_concurrent']:break
-        inspect_future()
+                if mode==PAIR and not result['allow_concurrent']:break
+        inspect_future(plan)
         _,new=observe(result['watermark'])
         need(not new,'late driver event')
         good=not paired or (result.get('allow_concurrent')and len(result['passes'])==len(PAIRED))
+        if mode==CONTROL_MODE:good=result['consistent']
         result.update(state='completed',phase='done',healthy=bool(good),complete=True,finished_ns=time.time_ns())
         host.write_result(out,result)
         return result
@@ -416,7 +427,7 @@ def run(root,mode=MODE):
 
 def main():
     p=argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument('--mode',required=True,choices=[MODE,PAIR])
+    p.add_argument('--mode',required=True,choices=list(PLANS))
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--check-only',action='store_true')
     args=p.parse_args()
