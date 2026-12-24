@@ -51,8 +51,8 @@ class TestLane(TestCase):
             self.assertNotIn(k,v.TRACES)
             self.assertEqual(v.sharding(k),'shard_grad_op')
             self.assertEqual(v.protocol(k),v.PREFETCH)
-        self.assertEqual(set(v.ACTOR_FEEDBACK),{v.SHADOW_SGO,v.TWO_WAY,v.DISPLACED_SHADOW,v.DISPLACED_TURN})
-        self.assertEqual(v.ACTIVE_FEEDBACK,{v.TWO_WAY,v.DISPLACED_TURN})
+        self.assertEqual(set(v.ACTOR_FEEDBACK),{v.SHADOW_SGO,v.TWO_WAY,v.DISPLACED_SHADOW,v.DISPLACED_TURN,v.PAIR_SHADOW,v.PAIR_TURN})
+        self.assertEqual(v.ACTIVE_FEEDBACK,{v.TWO_WAY,v.DISPLACED_TURN,v.PAIR_TURN})
 
     def test_hysteresis_and_release(self):
         curves=[[1024-i for i in range(1025)]]*4

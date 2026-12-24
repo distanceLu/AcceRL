@@ -59,7 +59,7 @@ def witness(layer,root,call,current):
 
 
 class Control:
-    def __init__(self,obj,root,rank,apply):
+    def __init__(self,obj,root,rank,apply,*,paired=False):
         import torch
         check(obj.model.sharding_strategy.name=='SHARD_GRAD_OP'and
               obj.cfg.actor.fsdp_config.enable_gradient_accumulation and hasattr(obj.model,'no_sync'),
@@ -74,7 +74,7 @@ class Control:
         self.root,self.rank,self.apply=root,rank,apply
         self.prior=False
         start=time.monotonic_ns()
-        self.curves,model=slack.load(root,slack.route(obj._weaver_match[1]))
+        self.curves,model=slack.load(root,slack.route(obj._weaver_match[1]),paired=paired)
         self.model_key=model['curves_sha256']
         self.lanes=pace.Streams((LIMIT,))if apply else None
         self.preparation_ns=time.monotonic_ns()-start
@@ -107,9 +107,9 @@ class Control:
         return answer
 
 
-def verify(root,read,mode_apply):
+def verify(root,read,mode_apply,*,paired=False):
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
-    curves,model,_=slack.confirm(root,workers)
+    curves,model,_=slack.confirm(root,workers,paired=paired)
     out=[]
     for r in range(4):
         previous=False

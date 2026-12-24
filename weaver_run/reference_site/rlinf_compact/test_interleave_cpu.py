@@ -22,7 +22,10 @@ class Interleave(TestCase):
         for mode in v.LAG:
             self.assertEqual('coordinator'in matched.targets(mode),mode in v.INTERLEAVE)
         for mode,ref in v.INTERLEAVE.items():
-            self.assertNotIn(mode,v.MPS)
+            self.assertEqual(mode in v.MPS,mode in v.PAIR_MPS)
+            if mode in v.PAIR_MPS:
+                self.assertEqual(v.SHARE[mode],(100,100))
+                self.assertNotIn(mode,v.REDIRECT)
             self.assertEqual(v.protocol(mode),v.protocol(ref))
             self.assertTrue(mode in v.EXPORT and mode in v.LIVE and mode in v.BALANCE)
 

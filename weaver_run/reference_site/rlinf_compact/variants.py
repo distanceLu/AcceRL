@@ -113,6 +113,28 @@ for _mode,_base in REDIRECT.items():
     if _base in FORECAST:FORECAST.add(_mode)
     if _base in SHARE:SHARE[_mode]=SHARE[_base]
     if _base in GUARDED:GUARDED[_mode]=GUARDED[_base]
+# Two banks keep their logical trajectory and optimizer keys. Register these
+# after the render3 copies: they are explicitly for four healthy renderers.
+PAIR_SERIAL=DELAY+'-live-balance-interleave-sgo-export'
+INTERLEAVE[PAIR_SERIAL]=DELAY+'-live-balance'
+RESIDENT[PAIR_SERIAL]=DELAY+'-live-balance-interleave-export'
+EXPORT[PAIR_SERIAL]=EXPERIMENTS[PAIR_SERIAL]=EXPERIMENTS[RESIDENT[PAIR_SERIAL]]
+_PAIR=_BASE+'-interleave'
+PAIR_FULL=_PAIR+'-a100i100-export'
+PAIR_STATIC=_PAIR+'-a100i100-sgo-export'
+PAIR_SLACK=_PAIR+'-green-slack-export'
+PAIR_SHADOW=_PAIR+'-green-slack-sgo-export'
+PAIR_TURN=_PAIR+'-green-turn-sgo-export'
+PAIR_MPS={PAIR_FULL,PAIR_STATIC,PAIR_SLACK,PAIR_SHADOW,PAIR_TURN}
+for _name in sorted(PAIR_MPS):
+    INTERLEAVE[_name]=_BASE
+    EXPORT[_name]=EXPERIMENTS[_name]=EXPERIMENTS[_BASE]
+    SHARE[_name]=(100,100)
+RESIDENT.update({PAIR_STATIC:PAIR_FULL,PAIR_SHADOW:PAIR_SLACK,PAIR_TURN:PAIR_SLACK})
+PACED.update((PAIR_SLACK,PAIR_SHADOW,PAIR_TURN))
+FORECAST.update((PAIR_SLACK,PAIR_SHADOW,PAIR_TURN))
+ACTOR_FEEDBACK=(*ACTOR_FEEDBACK,PAIR_SHADOW,PAIR_TURN)
+ACTIVE_FEEDBACK.add(PAIR_TURN)
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}

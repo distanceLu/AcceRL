@@ -57,8 +57,8 @@ class FrozenOnly(TestCase):
                     base=r.control.variants.REDIRECT[mode].removesuffix('-export')
                     self.assertEqual(r.control.variants.EXPORT[mode],r.control.variants.EXPERIMENTS[base])
                 if mode in r.control.variants.INTERLEAVE:
-                    self.assertNotIn(base,r.control.MODES)
-                    self.assertNotIn(mode,r.control.variants.MPS)
+                    self.assertNotIn(mode.removesuffix('-export'),r.control.MODES)
+                    self.assertEqual(mode in r.control.variants.MPS,mode in r.control.variants.PAIR_MPS)
                     if mode in r.control.variants.REDIRECT:
                         old=r.control.variants.REDIRECT[mode]
                         self.assertIn(old,r.control.variants.INTERLEAVE)

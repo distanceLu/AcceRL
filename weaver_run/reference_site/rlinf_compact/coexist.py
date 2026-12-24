@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, ACTIVE_FEEDBACK
+from .variants import PACED, SHARE, TRACES, ACTOR_FEEDBACK, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -139,14 +139,14 @@ class Recorder:
         self.actor_control=None
         if mode in ACTOR_FEEDBACK and role=='actor':
             from .actor_lane import Control
-            self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK)
+            self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
         if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
-            self.control=Feedback(root,self.rank)
+            self.control=Feedback(root,self.rank,paired=mode in PAIR_MPS)
             if mode in FORECAST:
                 from .slack import Protect
-                self.control.protector=Protect(root,self.rank,obj._weaver_rollout_seed)
+                self.control.protector=Protect(root,self.rank,obj._weaver_rollout_seed,paired=mode in PAIR_MPS)
             # Prove both descriptors before committing to the first rollout.
             # D8 never uses them. Startup is charged to the end-to-end time.
             self.control.lanes=Streams()
@@ -270,10 +270,10 @@ def evidence(work,mode):
     result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
     if mode in PACED:
         from .pace import verify
-        result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK)
+        result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
         if mode in ACTOR_FEEDBACK:
             from .actor_lane import verify as check_actor
-            result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK)
+            result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)
         for row in result['pacing']['ranks']:
             lane=json.loads((root/f"lanes{row['rank']}.json").read_bytes())
             _check(lane['rank']==row['rank'] and lane['sm']==[24,48] and

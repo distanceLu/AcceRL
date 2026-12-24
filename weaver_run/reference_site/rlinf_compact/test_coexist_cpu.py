@@ -48,8 +48,8 @@ class ShareTests(unittest.TestCase):
             self.assertNotIn(mode,v.SERIES)
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
             self.assertEqual(v.protocol(mode),v.PREFETCH)
-            static=mode in ('spatial10-seed-prefetch4-mps-live-balance-a100i100-export',
-                            'spatial10-seed-prefetch4-mps-live-balance-a100i100-sgo-export')
+            static=mode in (v.STATIC_FULL,v.STATIC_FULL.removesuffix('-export')+'-sgo-export',
+                            v.PAIR_FULL,v.PAIR_STATIC)
             self.assertEqual(caps==(100,100),mode in v.PACED or static)
             self.assertFalse(static and mode in v.PACED)
             for rank in range(4):

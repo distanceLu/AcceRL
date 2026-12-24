@@ -23,16 +23,26 @@ def _check(test,why):
     if not test:raise ValueError('infer pace: '+why)
 
 
-def prices(ends):
-    """Median local D8 completion interval at each of 64 chunk positions."""
+def position(wave,chunk,*,paired=False):
+    """Map the logical request key to its physical dispatch ordinal."""
+    _check(0<=wave<16 and 0<=chunk<64,'invalid logical request key')
+    if paired:return (wave//2)*128+2*chunk+wave%2
+    return wave*64+chunk
+
+
+def prices(ends,*,paired=False):
+    """Median D8 completion intervals within a physical wave or pair."""
     _check(len(ends)==1024 and all(x<y for x,y in zip(ends,ends[1:])),'incomplete D8 history')
-    point=[median(ends[j]-ends[j-1] for j in range(k or 64,1024,64))for k in range(64)]
-    return [sum(point[:k])/sum(point)for k in range(65)]
+    period=128 if paired else 64
+    point=[median(ends[j]-ends[j-1] for j in range(k or period,1024,period))for k in range(period)]
+    return [sum(point[:k])/sum(point)for k in range(period+1)]
 
 
 def fraction(price,completed):
     _check(0<=completed<=1024,'progress range')
-    return (completed//64+price[completed%64])/16
+    period=len(price)-1
+    _check(period in (64,128),'price table length')
+    return (completed//period+price[completed%period])/(1024//period)
 
 
 def choose(active,ahead_a,ahead_r,n):
@@ -134,29 +144,31 @@ class Streams:
 
 
 class Feedback:
-    def __init__(self,root,rank):
-        self.root,self.rank=root,rank
+    def __init__(self,root,rank,*,paired=False):
+        self.root,self.rank,self.paired=root,rank,paired
         self.ends=[]
         self.price=None
         self.lanes=None
         self.protector=None
 
     def finish(self,row):
+        slot=position(row['wave'],row['chunk'],paired=self.paired)
         if row['step']==8:
-            _check(len(self.ends)==row['seq']==row['wave']*64+row['chunk'],'D8 sequence')
+            _check(len(self.ends)==row['seq']==slot,'D8 sequence')
             self.ends.append(row['end_ns'])
-            if len(self.ends)==1024:self.price=prices(self.ends)
+            if len(self.ends)==1024:self.price=prices(self.ends,paired=self.paired)
             return
         n=row['seq']-1024+1
-        _check(row['step']==9 and n-1==row['wave']*64+row['chunk'],'D9 progress')
+        _check(row['step']==9 and n-1==slot,'D9 progress')
         _emit(self.root,'infer',self.rank,dict(seq=n,progress=fraction(self.price,n),stamp=row['end_ns']))
 
     def run(self,wave,chunk,active,call):
         _check(self.price is not None,'no preceding D8')
         start=time.monotonic_ns()
+        slot=position(wave,chunk,paired=self.paired)
         if self.protector is not None:
-            self.protector.prepare(wave*64+chunk)
-        own=fraction(self.price,wave*64+chunk)
+            self.protector.prepare(slot)
+        own=fraction(self.price,slot)
         a=_get(self.root,'actor',self.rank)
         peers=[_get(self.root,'infer',r)for r in range(4)if r!=self.rank]
         t=time.monotonic_ns()
@@ -166,7 +178,7 @@ class Feedback:
         selected=choose(active,own-a['progress'],own-slow,a['n'])if a else FULL
         if self.protector is not None:
             from .slack import assess
-            selected,screen=assess(self.protector.curves,self.protector.model,self.rank,wave*64+chunk,
+            selected,screen=assess(self.protector.curves,self.protector.model,self.rank,slot,
                                    active,selected,a,peers,t,MAX_AGE)
         setup=0
         if selected!=FULL and self.lanes is None:
@@ -187,14 +199,19 @@ class Feedback:
         return result,record
 
 
-def verify(root,read,*,protect=False,actor_applied=False):
+def verify(root,read,*,protect=False,actor_applied=False,paired=False):
     """Replay each decision using only the peer progress preceding the call."""
     actors=[read(root/f'actor{r}.jsonl')for r in range(4)]
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
-    cost=[prices([x['end_ns']for x in rows[:1024]])for rows in workers]
+    if paired:
+        for r,rows in enumerate(workers):
+            _check(len(rows)==2048 and all(x['step']==8 and x['source']==r and
+                   x['seq']==i==position(x['wave'],x['chunk'],paired=True)
+                   for i,x in enumerate(rows[:1024])),'bad D8 bank ordering')
+    cost=[prices([x['end_ns']for x in rows[:1024]],paired=paired)for rows in workers]
     if protect:
         from .slack import assess,confirm
-        curves,model,init=confirm(root,workers)
+        curves,model,init=confirm(root,workers,paired=paired)
     by_rank=[]
     for r,rows in enumerate(workers):
         aa={x['seq']:x['publish']for x in actors[r]if x['step']==8}
@@ -209,7 +226,7 @@ def verify(root,read,*,protect=False,actor_applied=False):
         for i,row in enumerate(rows[1024:]):
             g=row['gate']
             _check(row['step']==9 and row['seq']==i+1024 and row['source']==r and
-                   i==row['wave']*64+row['chunk'] and row['start_ns']<=g['stamp']<=row['end_ns'],
+                   i==position(row['wave'],row['chunk'],paired=paired) and row['start_ns']<=g['stamp']<=row['end_ns'],
                    'changed order or gate outside request')
             own=fraction(cost[r],i)
             p=[own]

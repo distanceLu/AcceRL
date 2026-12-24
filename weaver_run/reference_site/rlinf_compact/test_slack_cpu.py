@@ -102,17 +102,25 @@ class Slack(TestCase):
             with self.assertRaisesRegex(ValueError,'forecast'):s.confirm(root,workers)
 
     def test_all_decisions_and_auditable_vetoes(self):
+        self._check_decisions(False)
+
+    def test_two_bank_replay_rejects_swapped_requests(self):
+        self._check_decisions(True)
+
+    def _check_decisions(self,paired):
+        from . import interleave
+        order=interleave.plan() if paired else [divmod(i,64)for i in range(1024)]
         with tempfile.TemporaryDirectory()as d:
             root=Path(d).resolve()/'timeline'
             fixture(root,401)
             data={};workers=[];marks={};recs=[]
             for r in range(4):
-                v=p.Feedback(root,r);v.protector=s.Protect(root,r,401)
+                v=p.Feedback(root,r,paired=paired);v.protector=s.Protect(root,r,401,paired=paired)
                 v.lanes=NS(run=lambda k,f:(f(),k))
                 data[f'actor{r}.jsonl']=[]
                 rows=data[f'infer{r}.jsonl']=s.prefix(root/f'infer{r}.jsonl',1024)
                 for j,x in enumerate(rows):
-                    x.update(wave=j//64,chunk=j%64)
+                    x.update(wave=order[j][0],chunk=order[j][1])
                     v.finish(x)
                 workers.append(v)
                 recs.append(NS(output=root/'tmp',rank=r,index=0))
@@ -135,19 +143,26 @@ class Slack(TestCase):
                               update=j//32,micro=j%32,start_ns=timer()))
                     for r,v in enumerate(workers):
                         begin=timer()
-                        _,g=v.run(i//64,i%64,2,lambda:2)
+                        _,g=v.run(*order[i],2,lambda:2)
                         end=timer()
-                        row=dict(step=9,seq=1024+i,source=r,wave=i//64,chunk=i%64,start_ns=begin,
+                        row=dict(step=9,seq=1024+i,source=r,wave=order[i][0],chunk=order[i][1],start_ns=begin,
                                  end_ns=end,gate=g,active=2,predict_ns=end-begin)
                         data[f'infer{r}.jsonl'].append(row)
                         v.finish(row)
             read=lambda path:data[path.name]
-            report=p.verify(root,read,protect=True)
+            report=p.verify(root,read,protect=True,paired=paired)
             self.assertTrue(report['valid'])
             self.assertEqual(report['forecast']['groups'],128)
+            if paired:
+                self.assertTrue(report['forecast']['interleaved'])
+                row=data['infer0.jsonl'][1]
+                row.update(wave=0,chunk=1)
+                with self.assertRaisesRegex(ValueError,'bank ordering'):
+                    p.verify(root,read,protect=True,paired=True)
+                row.update(wave=1,chunk=0)
             rec=next(y['gate']for z in data.values()for y in z if y.get('gate',{}).get('screen'))
             rec['screen']['slack_s']+=1
-            with self.assertRaisesRegex(ValueError,'slack decision'):p.verify(root,read,protect=True)
+            with self.assertRaisesRegex(ValueError,'slack decision'):p.verify(root,read,protect=True,paired=paired)
 
     def test_live_reader(self):
         with tempfile.TemporaryDirectory()as d:

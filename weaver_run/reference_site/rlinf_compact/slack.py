@@ -52,7 +52,7 @@ def survival(first):
     return [sum(t==0 or t>8*k for t in first)for k in range(64)]
 
 
-def fit(earlier,plan,fixed,slope):
+def fit(earlier,plan,fixed,slope,*,paired=False):
     """One pseudo-observation per level. Prices in seconds of isolated D8."""
     check(len(earlier)==len(plan)==4 and all(len(r)==32 for r in earlier)
           and all(len(r)==64 and all(type(v)is int and 0<=v<500 for v in r)for r in plan)
@@ -74,13 +74,18 @@ def fit(earlier,plan,fixed,slope):
         forecast=[average(by_case[i],tasks[i//50])for i in ids[32:]]
         rows=[x for a,b in zip(forecast[::2],forecast[1::2],strict=True)for x in add(a,b)]
         totals.append(sum(rows))
+        if paired:
+            # Histories are keyed by logical wave. Consume estimates in the
+            # order in which the single policy process actually sees requests.
+            from .interleave import plan as order
+            rows=[rows[w*64+c]for w,c in order()]
         value=[0.]
         for x in reversed(rows):value.append(value[-1]+fixed+x*slope)
         curves.append(value[::-1])
     return curves,totals
 
 
-def load(root,plan):
+def load(root,plan,*,paired=False):
     work=root.parent
     paths=[];elapsed=rows=predict=0
     for r in range(4):
@@ -102,14 +107,16 @@ def load(root,plan):
     check(rows>0 and 0<predict<elapsed,'invalid isolated price')
     fixed=(elapsed-predict)/4096e9
     slope=predict/(rows*1e9)
-    curves,totals=fit(paths,plan,fixed,slope)
+    curves,totals=fit(paths,plan,fixed,slope,paired=paired)
     model=dict(schedule_sha256=digest(plan),input_sha256=digest(paths),curves_sha256=digest(curves),
                rows=totals,fixed_s=fixed,row_s=slope,average_s=elapsed/4e9,step=8,groups=128)
+    if paired:model["interleaved"]=True
     return curves,model
 
 
 class Protect:
-    def __init__(self,root,rank,seed):
+    def __init__(self,root,rank,seed,*,paired=False):
+        self.paired=paired
         self.root,self.rank,self.seed=root,rank,seed
         self.curves=None
 
@@ -117,7 +124,7 @@ class Protect:
         if self.curves is not None:return
         check(index==0,'late forecast')
         start=time.monotonic_ns()
-        self.curves,self.model=load(self.root,route(self.seed))
+        self.curves,self.model=load(self.root,route(self.seed),paired=self.paired)
         payload=dict(rank=self.rank,seed=self.seed,created_ns=time.monotonic_ns(),begin_ns=start,model=self.model)
         with (self.root/f'forecast{self.rank}.json').open('x',encoding='ascii')as f:
             json.dump(payload,f,allow_nan=False)
@@ -141,7 +148,7 @@ def assess(curves,model,rank,index,active,base,actor,peers,stamp,max_age):
     return base if allow else FULL,row
 
 
-def confirm(root,workers):
+def confirm(root,workers,*,paired=False):
     # Offline only. Regenerate the same forecast using just D8 and the
     # realized task *identifiers*. Check that pre-run plan hashes match.
     plan=[]
@@ -150,7 +157,7 @@ def confirm(root,workers):
         check(all((e['cycle'],e['rank'],e['wave'],e['group'])==(1+i//32,r,(i//2)%16,i%2)
                   for i,e in enumerate(entries)),'record order')
         plan.append([e['task_id']*50+e['trial_id']for e in entries])
-    curves,model=load(root,plan)
+    curves,model=load(root,plan,paired=paired)
     timings=[]
     for r in range(4):
         z,=prefix(root/f'forecast{r}.json',1)
