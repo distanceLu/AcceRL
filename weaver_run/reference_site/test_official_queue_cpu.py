@@ -50,6 +50,21 @@ class OfficialQueueTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.admit(mode,'seeded',training_seed=401)
 
+    def test_render_probe_is_finite_unseeded_and_model_free(self):
+        mode='spatial10-profile-egl-health'
+        answer=self.response(mode,diagnostic_only=True,stages=[[5,1],[4,1],[4,4],[4,16]])
+        with patch.object(self.cli,'cpu',return_value=answer):
+            self.admit(mode,'egl_test')
+            job=self.cli.created[-1]
+            self.assertEqual(job['timeout_seconds'],480)
+            self.assertEqual(Path(job['argv'][3]).name,'rlinf_egl_probe.py')
+            self.assertNotIn('--source',job['argv'])
+            for bad in [dict(official_source='other',official_step=7),dict(training_seed=401),
+                        dict(lr=1.e-5),dict(eval_batch_size=2)]:
+                with self.assertRaises(ValueError):self.admit(mode,'invalid',**bad)
+        with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[4,16]])):
+            with self.assertRaises(ValueError):self.admit(mode,'no_control')
+
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
         for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:
