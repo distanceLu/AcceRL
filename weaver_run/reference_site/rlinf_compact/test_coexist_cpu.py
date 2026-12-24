@@ -22,13 +22,36 @@ class ShareTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
+    def test_static_full_width_keeps_both_roles_on_parent_streams(self):
+        base='spatial10-seed-prefetch4-mps-live-balance-a100i100'
+        worker=S(_rank=0, cfg=S(runner=S(logger=S(log_path=str(self.root/'results')))))
+        for tail,shard in (('-export','full_shard'),('-sgo-export','shard_grad_op')):
+            mode=base+tail
+            self.assertIn(mode, v.EXPORT)
+            self.assertEqual(v.sharding(mode),shard)
+            self.assertEqual(v.protocol(mode),v.PREFETCH)
+            self.assertNotIn(mode,v.REDIRECT)
+            self.assertNotIn(mode,v.FORECAST)
+            for group,role in c.GROUPS.items():
+                env={'RANK':'0','GROUP_NAME':group,'WORLD_SIZE':'4',c.CAP:'100'}
+                self.assertEqual(c.allocate(env,0,'/bin/python',mode),'/bin/python')
+                self.assertEqual(env[c.CAP],'100')
+                rec=c.Recorder(worker,role,mode)
+                self.assertIsNone(rec.control)
+                self.assertIsNone(rec.actor_control)
+                self.assertIsNone(rec.window)
+                self.assertEqual(rec.output,self.folder/f'{role}0.jsonl')
+
     def test_allocate_before_cuda(self):
         for mode,caps in v.SHARE.items():
             self.assertIn(mode,v.EXPORT)
             self.assertNotIn(mode,v.SERIES)
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
             self.assertEqual(v.protocol(mode),v.PREFETCH)
-            self.assertEqual(caps==(100,100),mode in v.PACED)
+            static=mode in ('spatial10-seed-prefetch4-mps-live-balance-a100i100-export',
+                            'spatial10-seed-prefetch4-mps-live-balance-a100i100-sgo-export')
+            self.assertEqual(caps==(100,100),mode in v.PACED or static)
+            self.assertFalse(static and mode in v.PACED)
             for rank in range(4):
                 for group,role in c.GROUPS.items():
                     env={'RANK':str(rank),'GROUP_NAME':group,'WORLD_SIZE':'4',c.CAP:'100'}

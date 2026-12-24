@@ -30,7 +30,11 @@ EXPERIMENTS.update(SERIES)
 _BASE = PREFETCH+'-mps-live-balance'
 TRACE = _BASE+'-a75i100-trace-export'
 PACE = _BASE+'-green-pace-export'
+# Fixed full-width clients with the same per-call timeline as the paced
+# variants. Leave the older export without timeline instrumentation intact.
+STATIC_FULL = _BASE+'-a100i100-export'
 SHARE = {
+    STATIC_FULL: (100,100),
     TRACE: (75,100),
     _BASE+'-a75i100-export': (75,100),
     _BASE+'-a100i60-export': (100,60),
@@ -40,7 +44,7 @@ SHARE = {
 }
 # Separate, opt-in FSDP1 ablations. Keep all exposed scheduling knobs and
 # each corresponding trace protocol unchanged. No implicit strategy switch.
-_SG_BASES = (TRACE,PACE,_BASE+'-a75i100-export',_BASE+'-a100i60-export')
+_SG_BASES = (TRACE,PACE,STATIC_FULL,_BASE+'-a75i100-export',_BASE+'-a100i60-export')
 RESIDENT = {base.removesuffix('-export')+'-sgo-export':base for base in _SG_BASES}
 for _name,_ref in RESIDENT.items():
     SHARE[_name]=SHARE[_ref]
