@@ -4,14 +4,14 @@ One source, one rollout worker and one actor per physical card; keep the
 actor's local sample ownership independent of who finished simulation first.
 Only used for the pinned four-way, single-stage, full-horizon GRPO recipe.
 """
-from functools import wraps
+from functools import partial,wraps
 import hashlib
 import json
 from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES, protocol, sharding
+from .variants import BALANCE, CALIBRATE, FULL_SINGLETON, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -84,7 +84,7 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         if mode in WINDOWS:
             from . import oft_window
             module_hashes['oft_window.py']=sha((HERE/'oft_window.py').read_bytes())
-            patch=oft_window.patch
+            patch=partial(oft_window.patch,singleton=mode==FULL_SINGLETON)
             if mode in RESTORE_MODES:
                 from . import sdpa_shape
                 module_hashes['sdpa_shape.py']=sha((HERE/'sdpa_shape.py').read_bytes())
@@ -321,7 +321,8 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
                     result['interleave']=interleave.evidence(work)
                 if mode in WINDOWS:
                     from . import oft_window
-                    result['oft_window']=oft_window.evidence(work,result,restored=mode in RESTORE_MODES)
+                    result['oft_window']=oft_window.evidence(work,result,restored=mode in RESTORE_MODES,
+                                                              singleton=mode==FULL_SINGLETON)
             except Exception as exc:
                 result['live']=dict(valid=False,error=str(exc)[:500])
                 result['diagnostics_ok']=False

@@ -89,8 +89,12 @@ def with_render3(base):
 DISPLACED_SHADOW=with_render3(SHADOW_SGO)
 DISPLACED_TURN=with_render3(TWO_WAY)
 DISPLACED_ATTN=with_render3(RESTORE_ATTN)
-RESTORE_MODES={RESTORE_ATTN,DISPLACED_ATTN}
-WINDOWS.add(DISPLACED_ATTN)
+# Preserve the full-length model only for the one remaining live lane.
+# Do not change the historical SDPA-shape control or the evaluator.
+FULL_SINGLETON=DISPLACED_ATTN.removesuffix('-export')+'-b1full-export'
+REDIRECT[FULL_SINGLETON]=RESTORE_ATTN
+RESTORE_MODES={RESTORE_ATTN,DISPLACED_ATTN,FULL_SINGLETON}
+WINDOWS.update((DISPLACED_ATTN,FULL_SINGLETON))
 ACTIVE_FEEDBACK={TWO_WAY,DISPLACED_TURN}
 ACTOR_FEEDBACK=(*ACTOR_FEEDBACK,DISPLACED_SHADOW,DISPLACED_TURN)
 for _original,_control in tuple(INTERLEAVE.items()):

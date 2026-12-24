@@ -33,6 +33,16 @@ def shorten(obj,ids,mask,enabled):
         # An unanticipated longer prompt must survive in its entirety.
         TALLY['fallback_rows']+=ids.shape[0]
         return ids,mask,False
+    # The input still has 16 rows here. Use the live selector, not the
+    # incoming tensor shape. The full model still selects just that row.
+    if getattr(obj,'_weaver_full_singleton',False):
+        frame=getattr(obj,'_weaver_live_frame',None)
+        if frame is not None and len(frame.take)==1:
+            check(len(ids)==16 and not frame.selected and not frame.restored
+                  and not getattr(frame,'single_full',False),'invalid live singleton boundary')
+            frame.single_full=True
+            TALLY['single_full']+=1
+            return ids,mask,False
     def select(t):
         return torch.cat((t[:,:1],t[:,89:]),dim=1)
     return select(ids),select(mask),True
@@ -60,7 +70,7 @@ def project(language,enabled,**kw):
     return out
 
 
-def patch(raw):
+def patch(raw,*,singleton=False):
     from .matched import replace_once
     check(hashlib.sha256(HF.read_bytes()).hexdigest()==SHA,'different Transformers implementation')
     src=live.patch(raw).decode()
@@ -85,6 +95,7 @@ def patch(raw):
           'try:\n    from rlinf_compact.oft_window import shorten as _shorten, project as _project\n'
           'finally:\n    _w_sys.path.pop(0)\n'
           'OpenVLAOFTForRLActionPrediction._weaver_window=40\n')
+    if singleton:src+='OpenVLAOFTForRLActionPrediction._weaver_full_singleton=True\n'
     compile(src,seeded_rollout.MODEL,'exec')
     return src.encode()
 
@@ -121,7 +132,7 @@ def install(cls,key):
     cls._weaver_window=40
 
 
-def validate_count(log,key,calls,rows,probes,shadows,restored):
+def validate_count(log,key,calls,rows,probes,shadows,restored,*,singles=0):
     """Terminal value probes still run OFT on the original 16 logical lanes.
 
     They are recorded as unkeyed forwards by the sampler, separately from
@@ -131,9 +142,12 @@ def validate_count(log,key,calls,rows,probes,shadows,restored):
     check(key in ('worker','actor')and calls>0 and rows>0 and 0<=probes and 0<=shadows,
           'unverified ledger')
     check(key=='worker'or not(probes or shadows),'unexpected actor probe')
-    n=calls+probes
-    b=rows+16*probes
+    check(type(singles)is int and 0<=singles<=min(calls,rows)
+          and (not singles or key=='worker'and restored),'singleton count or configuration')
+    n=calls+probes-singles
+    b=rows+16*probes-singles
     expected=dict(calls=n,rows=b)
+    if singles:expected['single_full']=singles
     if restored:
         count=log.get('restored_sdpa',0)
         if key=='actor':
@@ -141,11 +155,11 @@ def validate_count(log,key,calls,rows,probes,shadows,restored):
             expected.update(restored_sdpa=count,restored_rows=32*count)
         else:
             expected.update(restored_sdpa=32*n,restored_rows=32*b)
-            if shadows:expected.update(original_sdpa=32*shadows)
+            if shadows+singles:expected.update(original_sdpa=32*(shadows+singles))
     check(log==expected,'coverage or fallback')
 
 
-def evidence(work,matched,*,restored=False):
+def evidence(work,matched,*,restored=False,singleton=False):
     from .terminal import verify
     total=Counter()
     for i,step in enumerate((8,9)):
@@ -155,6 +169,10 @@ def evidence(work,matched,*,restored=False):
             draws=[e['live']for e in events['draws']]
             check(all(e.get('full_reference')is True for e in draws if 'shadow'in e),'shadow reference')
             sizes=[e['physical']for e in draws if e['physical']]
+            singles=sizes.count(1) if singleton else 0
+            check(all(e.get('single_full',False)is (singleton and e['physical']==1)
+                      for e in draws),'per-request singleton coverage')
+            if singleton:total['single_full']+=singles
             unkeyed=verify(events)['probes']
             shadows=sum('shadow'in x for x in draws)
             total['probe_calls']+=unkeyed
@@ -164,11 +182,16 @@ def evidence(work,matched,*,restored=False):
                 check(path.resolve(strict=True)==path,'redirected window receipt')
                 ledger=json.loads(path.read_bytes())
                 validate_count(ledger,key,n,rows,unkeyed if key=='worker'else 0,
-                               shadows if key=='worker'else 0,restored)
+                               shadows if key=='worker'else 0,restored,
+                               singles=singles if key=='worker'else 0)
                 if restored:
                     total[key+'_restored_sdpa']+=ledger['restored_sdpa']
                     total[key+'_original_sdpa']+=ledger.get('original_sdpa',0)
                 total[key+'_calls']+=n
                 total[key+'_rows']+=rows
+    policy={}
+    if singleton:
+        check(restored and total['single_full']>0,'missing singleton treatment')
+        policy=dict(single_full_length=440,single_projection_length=440,single_action_slice=[383,439])
     return dict(valid=True,prompt=40,length=352,attention_length=440 if restored else 352,
-                projection_positions=[295,351],**total)
+                projection_positions=[295,351],**policy,**total)

@@ -361,6 +361,8 @@ def admission(work, model, source, dist, commit, p):
                 require(all(cls._weaver_window==40 for cls in
                             (OpenVLAOFTForRLActionPrediction,EmbodiedFSDPActor,MultiStepRolloutWorker)),
                         'missing action window')
+                require(getattr(OpenVLAOFTForRLActionPrediction,'_weaver_full_singleton',False)
+                        is (mode==control.variants.FULL_SINGLETON),'unexpected live singleton policy')
                 from transformers.models.llama.modeling_llama import LlamaSdpaAttention
                 require(getattr(LlamaSdpaAttention,'_weaver_sdpa_shape',None)==(
                         (352,440) if mode in control.variants.RESTORE_MODES else None),

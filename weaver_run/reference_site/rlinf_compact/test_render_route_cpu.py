@@ -21,7 +21,7 @@ class Renderer(unittest.TestCase):
                 self.assertEqual(mode in pool,source in pool)
             self.assertEqual(variants.SHARE.get(mode),variants.SHARE.get(source))
             self.assertNotIn(mode,variants.TRACES)
-        self.assertEqual(len(variants.REDIRECT),11)
+        self.assertEqual(len(variants.REDIRECT),12)
         self.assertEqual({variants.protocol(k)for k in variants.REDIRECT if k in variants.INTERLEAVE},
                          {variants.FRESH,variants.DELAY})
 

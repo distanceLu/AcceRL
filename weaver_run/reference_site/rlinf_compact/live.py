@@ -155,6 +155,9 @@ def predict(worker,request,trace,source,wave,chunk,call):
     check(frame.restored,'policy did not consume frame')
     if chunk<63:worker._weaver_last_logits[lane]=frame.cache
     row=dict(active=active,physical=len(frame.take),predict_ns=time.monotonic_ns()-start)
+    if getattr(frame,'single_full',False):
+        check(len(active)==1 and frame.selected,'unexpected singleton route')
+        row['single_full']=True
     if dual:row.update(predict_start_ns=start,bank=wave%2)
     if gate is not None:row['gate']=gate
     if shadow:
