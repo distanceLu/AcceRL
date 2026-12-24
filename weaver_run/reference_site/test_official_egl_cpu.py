@@ -4,6 +4,34 @@ from weaver_run.reference_site import rlinf_egl_probe as e
 
 
 class RenderProbe(unittest.TestCase):
+    def test_wide_stages_reject_missing_or_changed_renderers(self):
+        mode='spatial10-profile-egl-wide'
+        self.assertIn(mode,e.PLANS)
+        for width in (25,32):
+            rows=[dict(slot=i,gpu=4,ready_ns=5,end_ns=44,frames=34,digest='a'*64,
+                       matched=True,elapsed_s=1.) for i in range(width)]
+            self.assertEqual(e.verify(rows,4,width,'a'*64)['frames'],width*34)
+            with self.assertRaises(ValueError):e.verify(rows[:-1],4,width,'a'*64)
+            rows[-1]['digest']='b'*64
+            with self.assertRaises(ValueError):e.verify(rows,4,width,'a'*64)
+
+    def test_cuda_receipt_requires_real_overlap_and_correct_answers(self):
+        self.assertTrue(hasattr(e,'check_compute'))
+        window=[dict(start_ns=40,end_ns=90),dict(start_ns=50,end_ns=100)]
+        r=dict(gpu=4,start_ns=42,end_ns=82,calls=24,errors=0,uuid_verified=True)
+        self.assertEqual(e.check_compute(r,window),32)
+        for change in (dict(start_ns=90),dict(end_ns=50),dict(gpu=5),dict(uuid_verified=False),
+                       dict(calls=0),dict(errors=1)):
+            with self.assertRaises(ValueError):e.check_compute(dict(r,**change),window)
+
+    def test_cuda_input_has_independent_exact_reference(self):
+        self.assertTrue(hasattr(e,'gemm_case'))
+        import numpy as np
+        a,b,ref=e.gemm_case(16,32,48)
+        np.testing.assert_array_equal(a.astype('int64')@b.astype('int64'),ref)
+        self.assertGreater(np.unique(ref).size,8)
+        self.assertLessEqual(np.max(np.abs(ref)),256)
+
     def test_pixel_and_physics_comparisons_are_independent(self):
         import numpy as np
         x=np.zeros((34,2,3,3,3),dtype='uint8')

@@ -2,6 +2,8 @@
 
 A reference renderer first, then one GPU 4 context, four and sixteen.
 The separate controls run two serial captures each on GPUs 5, 6, 7.
+The opt-in wide check repeats the paired references before 25 and 32
+contexts, then 25 with a short, independently verified CUDA client.
 A new driver fault, timeout, binding mismatch or frame mismatch is a stop
 condition. Never reset a GPU, alter a service or change a training recipe.
 """
@@ -24,10 +26,12 @@ REPO=FILE.parents[2]
 MODE='spatial10-profile-egl-health'
 PAIR='spatial10-profile-egl-pair'
 CONTROL_MODE='spatial10-profile-egl-controls'
+WIDE_MODE='spatial10-profile-egl-wide'
 STAGES=((5,1),(4,1),(4,4),(4,16))
 PAIRED=((5,1),(4,1),(4,1),(5,1),(4,4),(4,16))
 CONTROLS=((5,1),(6,1),(7,1),(7,1),(6,1),(5,1))
-PLANS={MODE:STAGES,PAIR:PAIRED,CONTROL_MODE:CONTROLS}
+WIDE=PAIRED[:4]+((4,25),(4,32),(4,25))
+PLANS={MODE:STAGES,PAIR:PAIRED,CONTROL_MODE:CONTROLS,WIDE_MODE:WIDE}
 PCI={4:'0001:09:00.0',5:'0001:7f:00.0',6:'0001:a3:00.0',7:'0001:c7:00.0'}
 TASK=5
 FRAMES=34
@@ -133,6 +137,7 @@ print(json.dumps(dict(scene=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
     need(proof['cuda_initialized']is False and proof['mujoco']=='3.3.7','unexpected admission')
     return dict(**proof,valid=True,mode=mode,rlinf_git_commit=ev.COMMIT,diagnostic_only=True,
                 task=TASK,stages=[list(v)for v in PLANS[mode]],
+                **({'cuda_stage':len(WIDE)-1} if mode==WIDE_MODE else {}),
                 probe_hash=hashlib.sha256(FILE.read_bytes()).hexdigest())
 
 
@@ -189,7 +194,7 @@ def render(work,gpu,slot,uuid,proof):
          hashlib.sha256(np.asarray(initial).tobytes()).hexdigest()==proof['init'],'different scene')
     random.seed(401)
     np.random.seed(401)
-    paired=proof['mode']in (PAIR,CONTROL_MODE)
+    paired=proof['mode']in (PAIR,CONTROL_MODE,WIDE_MODE)
     if paired:
         import torch
         torch.random.default_generator.manual_seed(401)
@@ -216,6 +221,7 @@ def render(work,gpu,slot,uuid,proof):
         while not (work/'go').is_file():
             if time.monotonic()>limit:raise TimeoutError('render barrier')
             time.sleep(.025)
+        start_ns=time.monotonic_ns()
         digest=hashlib.sha256()
         times=[]
         count=0
@@ -256,13 +262,13 @@ def render(work,gpu,slot,uuid,proof):
         need(len(pixels)==FRAMES and np.isfinite(q).all()and np.isfinite(geo).all(),'missing physics')
         with (work/'replay.npz').open('xb')as f:
             np.savez(f,pixels=pixels,q=q,geo=geo,repeat=static,appearance=appearance)
-    save(work/'result.json',dict(slot=slot,gpu=gpu,ready_ns=ready,end_ns=end,frames=count,
+    save(work/'result.json',dict(slot=slot,gpu=gpu,ready_ns=ready,start_ns=start_ns,end_ns=end,frames=count,
             matched=True,digest=digest.hexdigest(),step_ns=times,elapsed_s=time.monotonic()-start))
     progress('done')
 
 
 def verify(rows,gpu,count,reference):
-    need((gpu,count)in STAGES+CONTROLS and len(rows)==count and sorted(x['slot']for x in rows)==list(range(count)),
+    need((gpu,count)in STAGES+CONTROLS+WIDE and len(rows)==count and sorted(x['slot']for x in rows)==list(range(count)),
          'missing or duplicate context')
     need(max(x['ready_ns']for x in rows)<min(x['end_ns']for x in rows),'contexts did not coexist')
     if gpu==5 and count==1 and reference is None:reference=rows[0]['digest']
@@ -277,6 +283,70 @@ def inspect_future(plan=STAGES):
     for g in sorted({g for g,_ in plan}):
         info=subprocess.check_output(['nvidia-smi','-i',str(g),'-q'],timeout=10,text=True)
         need(re.search(r'GPU Recovery Action\s*:\s*None\s*$',info,re.M),'GPU recovery action required')
+
+
+def gemm_case(m,k,n):
+    """Dense, BF16-exact integer product with a short CPU reference.
+
+    Two identical column blocks and opposite row blocks cancel. The remaining
+    block has at most 32 signed terms per output, each of magnitude at most 4.
+    """
+    import numpy as np
+    need(0<m<=4096 and 32<=k<=4096 and k%2==0 and 0<n<=4096,'bad GEMM shape')
+    rng=np.random.default_rng(401)
+    a=rng.integers(-1,2,(m,k),dtype=np.int8)
+    b=rng.integers(-4,5,(k,n),dtype=np.int8)
+    mid=(k+32)//2
+    a[:,mid:]=a[:,32:mid]
+    b[mid:]=-b[32:mid]
+    ref=a[:,:32].astype(np.float32)@b[:32].astype(np.float32)
+    return a,b,ref
+
+
+def check_compute(record,rows):
+    need(record['gpu']==4 and record['uuid_verified'] is True and record['calls']>=2
+         and record['errors']==0 and rows,'invalid CUDA check')
+    overlap=min([record['end_ns']]+[r['end_ns'] for r in rows])-max(
+        [record['start_ns']]+[r['start_ns'] for r in rows])
+    need(overlap>0,'CUDA and renderer intervals do not overlap')
+    return overlap
+
+
+def compute(work,uuid):
+    """A bounded independent process in the same isolated device namespace."""
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    need(work.name=='compute' and os.environ['CUDA_VISIBLE_DEVICES']=='0'
+         and set(x.name for x in Path('/dev').glob('nvidia[0-9]*'))=={'nvidia4','nvidia5','nvidia6','nvidia7'},
+         'incorrect CUDA namespace')
+    import torch
+    need(torch.cuda.device_count()==1,'unexpected CUDA device count')
+    clean=lambda s:str(s).lower().removeprefix('gpu-').replace('-','')
+    need(clean(torch.cuda.get_device_properties(0).uuid)==clean(uuid),'wrong physical CUDA device')
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
+    shape=(2048,4096,2048)
+    a,b,ref=[torch.as_tensor(x,device='cuda',dtype=torch.bfloat16)for x in gemm_case(*shape)]
+    choices=((a,ref),(-a,-ref))
+    out=torch.empty_like(ref)
+    def test(i):
+        x,expected=choices[i%2]
+        out.fill_(float('nan'))
+        torch.mm(x,b,out=out)
+        need(torch.equal(out,expected),'incorrect or incomplete BF16 output')
+    test(0)
+    save(work/'ready.json',dict(gpu=4,uuid_verified=True))
+    until=time.monotonic()+85
+    while not (work/'go').is_file():
+        if time.monotonic()>until:raise TimeoutError('CUDA barrier')
+        time.sleep(.025)
+    start=time.monotonic_ns()
+    calls=0
+    while time.monotonic_ns()-start<5_000_000_000 and calls<4096:
+        test(calls)
+        calls+=1
+        if calls%8==0:time.sleep(.002)
+    save(work/'result.json',dict(gpu=4,uuid_verified=True,start_ns=start,end_ns=time.monotonic_ns(),
+                                  shape=shape,calls=calls,errors=0))
 
 
 def stage(root,gpu,count,reference,proof,host,ctx,deadline,serial=None):
@@ -313,6 +383,22 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline,serial=None):
             log=(child/'driver.log').open('xb');logs.append(log)
             children.append(subprocess.Popen([*cmd,'-c',script,str(REPO),str(gpu),str(slot),
                                   host.GPU_UUIDS[gpu-4],json.dumps(proof)],env=env,stdout=log,stderr=subprocess.STDOUT))
+        with_cuda=proof['mode']==WIDE_MODE and serial==len(WIDE)-1
+        barrier=list(folders)
+        if with_cuda:
+            need((gpu,count)==(4,25) and proof['cuda_stage']==serial,'unexpected CUDA stage')
+            client=work/'compute'
+            client.mkdir()
+            t.prepare(client,ev)
+            cmd,env=t.namespace(client,True,ev,host)
+            env.update(CUDA_VISIBLE_DEVICES='0',MKL_NUM_THREADS='1')
+            script=('import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);'
+                    'from weaver_run.reference_site.rlinf_egl_probe import compute;'
+                    'compute(Path.cwd(),sys.argv[2])')
+            log=(client/'driver.log').open('xb');logs.append(log)
+            children.append(subprocess.Popen([*cmd,'-c',script,str(REPO),host.GPU_UUIDS[0]],
+                                             env=env,stdout=log,stderr=subprocess.STDOUT))
+            barrier.append(client)
         next_poll=0.
         while True:
             if time.monotonic()>=next_poll:
@@ -322,8 +408,8 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline,serial=None):
             if any(z is not None and z!=0 for z in state):
                 check()
                 raise RuntimeError('render worker exited early')
-            if not go and all((d/'ready.json').exists()for d in folders):
-                for d in folders:(d/'go').touch(exist_ok=False)
+            if not go and all((d/'ready.json').exists()for d in barrier):
+                for d in barrier:(d/'go').touch(exist_ok=False)
                 go=True
             if all(v==0 for v in state):break
             time.sleep(.08)
@@ -333,6 +419,21 @@ def stage(root,gpu,count,reference,proof,host,ctx,deadline,serial=None):
         # comparison. Six independent checks below gate any scale-up.
         if serial is not None and count==1:reference=rows[0]['digest']
         summary=verify(rows,gpu,count,reference)
+        if proof['mode']==WIDE_MODE and count>1:
+            import numpy as np
+            with np.load(root/'run0_gpu5_n1/worker0/replay.npz',allow_pickle=False)as handle:
+                control=dict(handle)
+            for folder in folders:
+                with np.load(folder/'replay.npz',allow_pickle=False)as handle:
+                    captures=dict(handle)
+                need(all(np.array_equal(control[k],captures[k])for k in
+                         ('repeat','pixels','q','geo','appearance')),'wide control differs')
+            summary['exact_controls']=len(folders)
+            if with_cuda:
+                record=json.loads((client/'result.json').read_bytes())
+                summary['cuda_overlap_ns']=check_compute(record,rows)
+                summary['compute']=record
+            check()
         if serial is not None:
             summary['files']=[hashlib.sha256((d/'replay.npz').read_bytes()).hexdigest()for d in folders]
         summary.update(wall_s=time.monotonic()-launched,
@@ -386,7 +487,7 @@ def run(root,mode=MODE):
         host.write_result(root/'gpu_binding.json',dict(devices=text.splitlines()))
         result['watermark']=observe(0.)[0]
         reference=None
-        paired=mode in (PAIR,CONTROL_MODE)
+        paired=mode in (PAIR,CONTROL_MODE,WIDE_MODE)
         samples=6 if mode==CONTROL_MODE else 4
         for i,(gpu,count)in enumerate(plan):
             result.update(phase=(f'run{i}_'if paired else '')+f'gpu{gpu}_n{count}',last_workers=[])
@@ -405,16 +506,16 @@ def run(root,mode=MODE):
                 checks=[dict(before=u,after=v,**difference(traces[u],traces[v]))
                         for u,v in itertools.combinations(range(samples),2)]
                 result['pairs']=checks
-                if mode==PAIR:result['allow_concurrent']=may_scale(checks)
+                if mode in (PAIR,WIDE_MODE):result['allow_concurrent']=may_scale(checks)
                 else:
                     result['consistent']=len(checks)==15 and all(z['equal']and z['stable_static']for z in checks)
                     result['tested_cards']=[5,6,7]
                 host.write_result(out,result)
-                if mode==PAIR and not result['allow_concurrent']:break
+                if mode in (PAIR,WIDE_MODE) and not result['allow_concurrent']:break
         inspect_future(plan)
         _,new=observe(result['watermark'])
         need(not new,'late driver event')
-        good=not paired or (result.get('allow_concurrent')and len(result['passes'])==len(PAIRED))
+        good=not paired or (result.get('allow_concurrent')and len(result['passes'])==len(plan))
         if mode==CONTROL_MODE:good=result['consistent']
         result.update(state='completed',phase='done',healthy=bool(good),complete=True,finished_ns=time.time_ns())
         host.write_result(out,result)

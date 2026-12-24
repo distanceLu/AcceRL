@@ -87,6 +87,24 @@ class OfficialQueueTest(unittest.TestCase):
         with patch.object(self.cli,'cpu',return_value=self.response(mode,diagnostic_only=True,stages=[[5,1],[6,1],[7,1]])):
             with self.assertRaises(ValueError):self.admit(mode,'not_repeated')
 
+    def test_wide_egl_is_bounded_and_cannot_skip_the_prerequisites(self):
+        mode='spatial10-profile-egl-wide'
+        self.assertIn(mode,queue.EGL_MODES)
+        plan=[[5,1],[4,1],[4,1],[5,1],[4,25],[4,32],[4,25]]
+        def admit(stages,cuda,**kw):
+            answer=self.response(mode,diagnostic_only=True,stages=stages,cuda_stage=cuda)
+            with patch.object(self.cli,'cpu',return_value=answer):
+                return self.admit(mode,'wide_'+str(len(self.cli.created)),**kw)
+        for bad in (plan[4:],plan[:-1],plan[::-1]):
+            with self.assertRaises(ValueError):admit(bad,6)
+        with self.assertRaises(ValueError):admit(plan,4)
+        with self.assertRaises(ValueError):admit(plan,6,training_seed=401)
+        admit(plan,6)
+        job=self.cli.created[-1]
+        self.assertEqual(job['timeout_seconds'],480)
+        self.assertEqual(Path(job['argv'][3]).name,'rlinf_egl_probe.py')
+        self.assertNotIn('--source',job['argv'])
+
     def test_fixed_presets_pin_and_queue_exact_checked_argv(self):
         for mode in (GRPO, SFT, "official-spatial-train1", "official-spatial-sft-sample"):
             with self.subTest(mode=mode), patch.object(self.cli, "cpu", return_value=self.response(mode)) as cpu:

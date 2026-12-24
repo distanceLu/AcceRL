@@ -13,7 +13,8 @@ PROJECTION_CHECK = "spatial10-profile-projection-integrity"
 EGL_CHECK = "spatial10-profile-egl-health"
 EGL_PAIR = "spatial10-profile-egl-pair"
 EGL_CONTROLS = "spatial10-profile-egl-controls"
-EGL_MODES = (EGL_CHECK,EGL_PAIR,EGL_CONTROLS)
+EGL_WIDE = "spatial10-profile-egl-wide"
+EGL_MODES = (EGL_CHECK,EGL_PAIR,EGL_CONTROLS,EGL_WIDE)
 RENDER_EVAL = "official-spatial-checkpoint-render3"
 
 
@@ -37,6 +38,7 @@ TIMEOUT_BY_MODE = {
     EGL_CHECK: 480,
     EGL_PAIR: 480,
     EGL_CONTROLS: 480,
+    EGL_WIDE: 480,
     "fair-short-batch": BATCH_SECONDS,
     "fair-mps-retry": MPS_RETRY_SECONDS,
     "fair-fwd-greedy": CHECKPOINT_EVAL_SECONDS,
@@ -402,7 +404,10 @@ def submit(
     admission = json.loads(output[-1])
     if mode in EGL_MODES:
         stages={EGL_CHECK:[[5,1],[4,1],[4,4],[4,16]],EGL_PAIR:[[5,1],[4,1],[4,1],[5,1],[4,4],[4,16]],
-                EGL_CONTROLS:[[5,1],[6,1],[7,1],[7,1],[6,1],[5,1]]}[mode]
+                EGL_CONTROLS:[[5,1],[6,1],[7,1],[7,1],[6,1],[5,1]],
+                EGL_WIDE:[[5,1],[4,1],[4,1],[5,1],[4,25],[4,32],[4,25]]}[mode]
+        if mode==EGL_WIDE:
+            cli.require(admission.get('cuda_stage')==6,'CUDA allowed on final stage only')
         cli.require(admission.get('mode')==mode and admission.get('diagnostic_only')is True and
                     admission.get('stages')==stages,
                     "Invalid renderer health admission")
