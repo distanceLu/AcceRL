@@ -38,8 +38,9 @@ class Follow(unittest.TestCase):
         p['root']=self.root/'261217_official_s7'
         r.directory(p['root'],7).mkdir(parents=True)
         variants=r.control.variants
-        self.assertEqual(len(variants.SERIES),4)
-        for name in variants.SERIES:
+        self.assertEqual(len(variants.FRAME_SERIES),4)
+        self.assertEqual(set(variants.SERIES),variants.FRAME_SERIES|variants.SPAN)
+        for name in variants.FRAME_SERIES:
             self.assertIn(name,r.control.LAG)
             self.assertIn(name,variants.LIVE & variants.BALANCE)
             self.assertNotIn(name,variants.EXPORT)

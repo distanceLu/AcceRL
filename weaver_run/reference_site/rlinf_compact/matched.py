@@ -259,7 +259,7 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
             oft_window.install(cls,key)
     if mode in INTERLEAVE and key in ('worker','source','coordinator'):
         from . import interleave
-        interleave.install(key,cls)
+        interleave.install(key,cls,series=mode in SERIES)
     cls._weaver_match=(mode,seed)
 
 
@@ -318,7 +318,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
                 result['live']=live.evidence(work,steps)
                 if mode in INTERLEAVE:
                     from . import interleave
-                    result['interleave']=interleave.evidence(work)
+                    result['interleave']=interleave.evidence(work,end=steps[-1]['step'])
                 if mode in WINDOWS:
                     from . import oft_window
                     result['oft_window']=oft_window.evidence(work,result,restored=mode in RESTORE_MODES,

@@ -147,6 +147,23 @@ SHARE[FIXED56]=(100,100)
 RESIDENT[FIXED56]=STATIC_FULL
 EXPORT[FIXED56]=EXPERIMENTS[FIXED56]=EXPERIMENTS[_BASE]
 ACTOR_LANES={*ACTOR_FEEDBACK,FIXED56}
+# Full rendering in all stages. Each span retains only the model and
+# counter proofs at odd steps. No change to the older frame-only series.
+FRAME_SERIES=frozenset(SERIES)
+SPAN_STATIC=_PAIR+'-span-static-sgo-export'
+SPAN_FRESH=FRESH+'-live-balance-interleave-span-sgo-export'
+SPAN_SERIAL=DELAY+'-live-balance-interleave-span-sgo-export'
+SPAN_SHARED={SPAN_STATIC}
+SPAN={SPAN_STATIC,SPAN_SERIAL,SPAN_FRESH}
+for _name in sorted(SPAN):
+    _ref=(FRESH if _name==SPAN_FRESH else DELAY)+'-live-balance'
+    if _name in SPAN_SHARED:
+        _ref=_BASE
+        SHARE[_name]=(100,100)
+        PAIR_MPS.add(_name)
+    RESIDENT[_name]=PAIR_FULL if _name in SPAN_SHARED else _ref+'-interleave-export'
+    INTERLEAVE[_name]=_ref
+    EXPORT[_name]=EXPERIMENTS[_name]=SERIES[_name]=EXPERIMENTS[_ref]
 LAG = (FRESH, DELAY, PREFETCH, *EXPERIMENTS)
 MPS = {name for name,(_,use,_,_) in EXPERIMENTS.items() if use}
 LIVE = {name for name,(_,_,use,_) in EXPERIMENTS.items() if use}
@@ -156,7 +173,7 @@ BALANCE.add(CALIBRATE)
 REPEAT = 'spatial10-profile-terminal4-backward-repeat'
 STRICT = 'spatial10-profile-terminal4-strict-update'
 REPLAYS = {REPEAT, STRICT}
-END_FRAME = {CALIBRATE, *REPLAYS, *SERIES}
+END_FRAME = {CALIBRATE, *REPLAYS, *FRAME_SERIES}
 
 
 def protocol(name):

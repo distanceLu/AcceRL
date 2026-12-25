@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56
+from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56, SPAN_SHARED
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -249,7 +249,10 @@ def evidence(work,mode):
                for u in updates for i,m in enumerate(u['micro'])]
         infer=[(t['step'],r['source'],r['epoch'],r['chunk'],r['live']['physical'],
                 r['live']['predict_ns'],r['live'].get('shadow_ns',0))for t in draws for r in t['draws']]
-        _check(len(updates)==8 and len(draws)==2 and len(infer)==2048,'source lengths')
+        steps=len(draws)
+        _check(steps in ((2,4,6)if mode in SPAN_SHARED else (2,)) and
+               len(updates)==4*steps and len(infer)==1024*steps and
+               [z['step']for z in draws]==list(range(8,8+steps)),'source lengths')
         for role,wanted,keys in (
             ('actor',train,('step','update','micro','last','actions')),
             ('infer',infer,('step','source','wave','chunk','active','predict_ns','shadow_ns'))):

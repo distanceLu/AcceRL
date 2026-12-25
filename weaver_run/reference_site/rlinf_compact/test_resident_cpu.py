@@ -57,13 +57,14 @@ class Resident(TestCase):
             if change:
                 ref=variants.RESIDENT[m]
                 self.assertIn(m,variants.EXPORT)
-                self.assertNotIn(m,variants.SERIES)
+                self.assertEqual(m in variants.SERIES,m in variants.SPAN)
                 self.assertEqual(variants.EXPERIMENTS[ref],variants.EXPERIMENTS[m])
                 self.assertEqual(variants.SHARE.get(m),variants.SHARE.get(ref))
                 self.assertEqual(m in variants.TRACES,ref in variants.TRACES)
                 self.assertEqual(m in variants.PACED,ref in variants.PACED)
                 self.assertEqual(control.valid_cycles(m,2),True)
-                self.assertEqual(control.valid_cycles(m,4),False)
+                self.assertEqual(control.valid_cycles(m,4),m in variants.SPAN)
+                self.assertEqual(control.valid_cycles(m,6),m in variants.SPAN)
 
     @skipUnless(os.environ.get('WEAVER_ALIGN_TEST_FSDP')=='1','opt-in original-site CPU FSDP test')
     def test_two_updates(self):

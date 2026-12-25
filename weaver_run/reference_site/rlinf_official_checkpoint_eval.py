@@ -104,7 +104,8 @@ def source_details(label, step, host):
     require(weights.resolve(strict=True) == weights and weights.is_file(), 'missing or redirected weights')
     extra={}
     if source['mode'] in resume.control.variants.EXPORT:
-        require(step==9 and saved and source['report']['evaluation_only'],'frozen export scope')
+        require((step==9 or (source['mode']in resume.control.variants.SPAN and step in (11,13)))
+                and saved and source['report']['evaluation_only'],'frozen export scope')
         extra['evaluation_proof']={k:saved[k]for k in ('metadata_sha256','dcp_shards','counter_sha256')}
         if 'window_diagnostics_replay'in source:
             extra['window_diagnostics_replay']=source['window_diagnostics_replay']

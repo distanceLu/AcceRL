@@ -138,7 +138,7 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,fol
     extra={}
     if mode in control.variants.EXPORT:
         require(evaluation and not follow and a['evaluation_only'] and report['evaluation_only']
-                and start==7 and end==9
+                and start==7 and (end==9 or (mode in control.variants.SPAN and end in (11,13)))
                 and report['checkpoint']==report['per_step'][-1]['checkpoint']
                 and re.fullmatch('[0-9a-f]{64}',report['checkpoint']['counter_sha256']),
                 'ineligible frozen-only endpoint')
@@ -202,8 +202,9 @@ def save_points(p):
     if p.get('experiment') in control.variants.SERIES:
         expected=list(range(9,end+1,2))
         require(start==7 and end in (9,11,13) and p['save_steps']==expected and
-                p['save_endpoint_only'] is (end==9) and not p.get('evaluation_only')
-                and not p.get('transient_checkpoint'),'series requires paired full checkpoints')
+                p['save_endpoint_only'] is (end==9) and
+                p.get('evaluation_only',False) is (p['experiment'] in control.variants.SPAN)
+                and not p.get('transient_checkpoint'),'incorrect series retention policy')
         return set(expected)
     require('save_steps' not in p,'unexpected checkpoint schedule')
     return {end} if p.get('save_endpoint_only') else set(range(start+1,end+1))
@@ -212,7 +213,8 @@ def save_points(p):
 def series_points(p):
     """Pair each saved policy with its cumulative driver time, including its own save."""
     mode=p['experiment']
-    require(mode in control.variants.SERIES and p['recipe']['skip_intermediate_renders'] is True,
+    require(mode in control.variants.SERIES and
+            p['recipe'].get('skip_intermediate_renders',False) is (mode in control.variants.END_FRAME),
             'wrong series recipe')
     schedule=save_points(p)
     m=p['matched']
@@ -272,7 +274,7 @@ def inspect_step(folder, model, step, *, full, export=False, proof=None):
     actor = folder/'actor'
     location='evaluation_proof' if proof is not None else 'dcp_checkpoint'
     require(not (proof is not None and export) and
-            ((proof is None and not export) or (step==9 and full)), 'unsupported endpoint proof')
+            ((proof is None and not export) or (step in (9,11,13) and full)), 'unsupported endpoint proof')
     require(folder.resolve(strict=True) == folder and all(
         (actor/sub).resolve(strict=True) == actor/sub for sub in (location,'model_state_dict')),
         'checkpoint directories must be local to the training output')
@@ -463,28 +465,27 @@ def preflight(work, ev, host, p, record):
     return dict(status, release=release)
 
 
-def retain_endpoint(root,temp,evidence):
+def _stage_endpoint(root,temp,saved,step):
     """Publish the exact full weights, original DCP metadata and all raw Adam
     step scalars. Only the new temporary training state's tensors expire.
     No truncation, rewriting of checkpoints, or changes to another job.
     """
-    target=directory(root,9)
+    require(step in (9,11,13),'unexpected export step')
+    target=directory(root,step)
     require(temp.parent==root and temp.name.startswith('.profile-') and temp.resolve(strict=True)==temp
             and not os.path.lexists(target) and target.resolve()==target,'unsafe export location')
-    source=temp/'global_step_9'/'actor'
+    source=temp/f'global_step_{step}'/'actor'
     dcp=source/'dcp_checkpoint'
     full=source/'model_state_dict'/'full_weights.pt'
     require(full.resolve(strict=True)==full and full.is_file() and dcp.resolve(strict=True)==dcp and
             (dcp/'.metadata').resolve(strict=True)==dcp/'.metadata','invalid export source')
-    saved=evidence['checkpoint']
-    require(saved==evidence['per_step'][-1]['checkpoint'] and len(evidence['per_step'])==2
-            and evidence['per_step'][0]['checkpoint']is None and saved['size']==full.stat().st_size and
+    require(saved['size']==full.stat().st_size and
             saved['full_weights']==str(target/'actor'/'model_state_dict'/'full_weights.pt') and
-            saved['optimizer_step_histogram']=={'36':982} and saved['tensor_count']==982 and
+            saved['optimizer_step_histogram']=={str(4*step):982} and saved['tensor_count']==982 and
             len(saved['_counter_ranges'])==982 and
             hashlib.sha256((dcp/'.metadata').read_bytes()).hexdigest()==saved['metadata_sha256'],
             'unexpected export receipt')
-    stage=temp/'verified_endpoint'
+    stage=temp/f'verified_endpoint_{step}'
     stage.mkdir()
     ledger=stage/'actor'/'evaluation_proof'
     ledger.mkdir(parents=True)
@@ -513,27 +514,54 @@ def retain_endpoint(root,temp,evidence):
     require(dig.hexdigest()==saved['counter_sha256'],'changed optimizer counter payload')
     os.link(dcp/'.metadata',ledger/'.metadata',follow_symlinks=False)
     os.link(full,stage/'actor'/'model_state_dict'/full.name,follow_symlinks=False)
-    target.parent.mkdir(exist_ok=True,parents=True)
-    require(not os.path.lexists(target) and target.resolve()==target,'export target occupied')
-    stage.rename(target)
-    saved.pop('_counter_ranges')
-    evidence['per_step'][-1]['checkpoint']=dict(saved)
+    return stage,target
+
+
+def retain_span(root,temp,evidence,end):
+    # Verify each newly produced milestone before publishing any of them.
+    # Other runs and previous checkpoints are never inputs to the export.
+    rows=evidence['per_step']
+    require(end in (9,11,13) and len(rows)==end-7 and rows[-1]['checkpoint']==evidence['checkpoint'],
+            'wrong export horizon or final checkpoint')
+    staged=[]
+    for step,row in enumerate(rows,8):
+        saved=row['checkpoint']
+        require(row.get('step',step if end==9 else None)==step and
+                (saved is not None)==(step%2==1),'missing, unordered or extra milestone')
+        if saved is not None:
+            stage,target=_stage_endpoint(root,temp,saved,step)
+            staged.append((stage,target,saved))
+    for stage,target,saved in staged:
+        target.parent.mkdir(exist_ok=True,parents=True)
+        require(not os.path.lexists(target) and target.resolve()==target,'export target occupied')
+        stage.rename(target)
+        saved.pop('_counter_ranges')
+    evidence['checkpoint']=dict(rows[-1]['checkpoint'])
+
+
+def retain_endpoint(root,temp,evidence):
+    retain_span(root,temp,evidence,9)
 
 
 def run(root, ev, host, p, record):
     if p.get('evaluation_only'):
-        require(p.get('experiment')in control.variants.EXPORT and p['target_step']==9
-                and p['save_endpoint_only'] and not p.get('transient_checkpoint'),'unexpected endpoint policy')
+        points=save_points(p)
+        require(p.get('experiment')in control.variants.EXPORT and
+                ((p['target_step']==9 and p['save_endpoint_only'])or
+                 (p['experiment']in control.variants.SPAN and p['target_step']in (11,13)))
+                and not p.get('transient_checkpoint'),'unexpected endpoint policy')
         with tempfile.TemporaryDirectory(prefix='.profile-',dir=root)as scratch:
             try:
                 return execute(root,ev,host,p,record,Path(scratch))
             except BaseException:
                 # Preserve unverified state for diagnosis if the child completed
                 # its save but failed before the frozen endpoint was published.
-                unfinished=Path(scratch)/'global_step_9'
-                if unfinished.is_dir() and not unfinished.is_symlink() and not directory(root,9).exists():
-                    require(not os.path.lexists(root/'unverified_step9'),'quarantine already occupied')
-                    unfinished.rename(root/'unverified_step9')
+                for step in sorted(points):
+                    unfinished=Path(scratch)/f'global_step_{step}'
+                    if unfinished.is_dir() and not unfinished.is_symlink() and not directory(root,step).exists():
+                        target=root/f'unverified_step{step}'
+                        require(not os.path.lexists(target),'quarantine already occupied')
+                        unfinished.rename(target)
                 raise
     if p.get('transient_checkpoint'):
         require(p.get('experiment') in control.PROFILE and p['target_step']==8,'unexpected transient output')
@@ -609,7 +637,7 @@ def execute(root,ev,host,p,record,temp=None):
         evidence = cpu_read(work,ev,host,p,finished=True,temp=temp)
         require(evidence['recipe'] == status['recipe'], 'training configuration changed')
         if p.get('evaluation_only'):
-            retain_endpoint(root,temp,evidence)
+            retain_span(root,temp,evidence,p['target_step'])
         receipt.update(evidence)
         if 'experiment' in p:
             receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])

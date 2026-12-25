@@ -56,7 +56,7 @@ def init(worker):
 async def interact(self,input_channel,rollout_channel,reward_channel,*,cooperative_yield):
     import torch
     check(not cooperative_yield and reward_channel is None and self._prefetched_train_bootstrap is None
-          and self._trajectory_step in (7,8)and self._weaver_next_wave==(self._trajectory_step-7)*WAVES
+          and 7<=self._trajectory_step<getattr(self,'_weaver_interleave_end',9) and self._weaver_next_wave==(self._trajectory_step-7)*WAVES
           and not self.smooth_intervene.is_active(0),'unexpected interaction or trajectory step')
     now=time.monotonic_ns
     step=int(self._trajectory_step)+1
@@ -159,7 +159,7 @@ def install_collector(cls):
     def logical(self,chunk):
         k=chunk.key
         check(0<=k.epoch_id<WAVES and 0<=k.chunk_id<CHUNKS and k.stage_id==0
-              and k.step_id in (7,8)and 0<=k.env_rank<4,'chunk key')
+              and 7<=k.step_id<getattr(self,'_weaver_interleave_end',9) and 0<=k.env_rank<4,'chunk key')
         if not hasattr(self,'_weaver_queue'):self._weaver_queue={}
         state=self._weaver_queue.setdefault((k.step_id,k.env_rank),[0,{}])
         seq=k.epoch_id*CHUNKS+k.chunk_id
@@ -173,10 +173,11 @@ def install_collector(cls):
     cls.emit=logical
 
 
-def install(key,cls):
+def install(key,cls,*,series=False):
     check(not hasattr(cls,'_weaver_interleave'),'duplicate interleaving')
     {'coordinator':install_env,'worker':install_infer,'source':install_collector}[key](cls)
     cls._weaver_interleave=True
+    cls._weaver_interleave_end=13 if series else 9
 
 
 def analyze(env,trace):
@@ -219,12 +220,14 @@ def analyze(env,trace):
                 elapsed_s=(env['end_ns']-env['start_ns'])/1e9)
 
 
-def evidence(root):
+def evidence(root,*,end=9):
+    check(end in (9,11,13),'unexpected horizon')
     from .live import _read
     out=[];files={}
     for r in range(4):
         traces=_read(root/'seeded_rollout'/f'rank{r}.jsonl')
-        for step in (8,9):
+        check(len(traces)==end-7,'incomplete paired rollout history')
+        for step in range(8,end+1):
             path=root/'interleave'/f'env-{r}-{step}.json'
             check(path.resolve(strict=True)==path,'receipt')
             raw=path.read_bytes();env=json.loads(raw)
