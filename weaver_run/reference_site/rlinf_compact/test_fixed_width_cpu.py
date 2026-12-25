@@ -35,7 +35,7 @@ class FixedWidth(unittest.TestCase):
             self.assertIsNone(x.control)
             self.assertIsNone(x.actor_control)
             x=coexist.Recorder(worker,'actor',mode)
-            control.assert_called_once_with(worker,self.path,0,True,paired=False,reclaim=False,fixed=True)
+            control.assert_called_once_with(worker,self.path,0,True,paired=False,reclaim=False,fixed=True,skew=False)
             self.assertIs(x.actor_control,control.return_value)
 
     def test_only_inner_micros_and_never_after_local_completion(self):

@@ -567,7 +567,9 @@ def execute(root,ev,host,p,record,temp=None):
             receipt['actor_feedback']=dict(apply=True,sm=56,policy='fixed56_until_local_D9_end')
         if mode in control.variants.ACTOR_FEEDBACK:
             receipt['actor_feedback']=dict(apply=mode in control.variants.ACTIVE_FEEDBACK,sm=56)
-            if mode==control.variants.PAIR_RECLAIM:
+            if mode==control.variants.PAIR_SKEW:
+                receipt['actor_feedback']['coordination']='two_peers_two_micros'
+            if mode in control.variants.PRESSURE_MODES:
                 receipt['actor_feedback']['cache_policy']='A8_transition_pressure'
     try:
         host.write_result(output,receipt)

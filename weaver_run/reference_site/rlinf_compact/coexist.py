@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PAIR_RECLAIM, FIXED56
+from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -140,7 +140,8 @@ class Recorder:
         if mode in ACTOR_LANES and role=='actor':
             from .actor_lane import Control
             self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK or mode==FIXED56,
-                                       paired=mode in PAIR_MPS,reclaim=mode==PAIR_RECLAIM,fixed=mode==FIXED56)
+                                       paired=mode in PAIR_MPS,reclaim=mode in PRESSURE_MODES,
+                                       fixed=mode==FIXED56,skew=mode==PAIR_SKEW)
         if mode in PACED and role=='infer':
             from .pace import Feedback, Streams
             stamp=time.monotonic_ns()
@@ -280,5 +281,6 @@ def evidence(work,mode):
     if mode in ACTOR_LANES:
         from .actor_lane import verify as check_actor
         result['actor_lane']=check_actor(root,_rows,mode in ACTIVE_FEEDBACK or mode==FIXED56,
-                                         paired=mode in PAIR_MPS,reclaim=mode==PAIR_RECLAIM,fixed=mode==FIXED56)
+                                         paired=mode in PAIR_MPS,reclaim=mode in PRESSURE_MODES,
+                                         fixed=mode==FIXED56,skew=mode==PAIR_SKEW)
     return result

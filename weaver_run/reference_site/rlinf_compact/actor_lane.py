@@ -40,6 +40,45 @@ def decide(step,update,i,n,prior,curves,r,peer,stamp,apply):
                 request=request,selected=LIMIT if apply and request else FULL)
 
 
+def coordinate(rule,u,i,n,peers):
+    """One nonblocking read per other rank, never inside the collective.
+
+    Only two agreeing ranks at least two micros away can override the local
+    choice. One slow rank or an in-flight micro alone need not be a trend.
+    Peer progress counts the *start* of a micro, not its completion.
+    """
+    check(rule['inner'] and 0<=u<4 and 0<i<n-1 and len(peers)==3,'coordination boundary')
+    gaps=[]
+    for p in peers:
+        gap=None
+        if p is not None:
+            age=rule['stamp']-p['stamp']
+            check(age>=0,'future training snapshot')
+            if age<=pace.MAX_AGE and p['n']==n:
+                # Ignore the preceding and following optimizer updates.
+                idx=round((4*p['progress']-u)*n)
+                if 0<=idx<n and p['progress']==(u+idx/n)/4:
+                    gap=idx-i
+        gaps.append(gap)
+    base=rule['request']
+    limited=base
+    if sum(d is not None and d>=2 for d in gaps)>=2:
+        limited=False
+    elif (rule['remaining_s'] is not None and rule['remaining_s']>0
+          and sum(d is not None and d<=-2 for d in gaps)>=2):
+        limited=True
+    return dict(rule,request=limited,selected=LIMIT if limited else FULL,
+                team=dict(peers=peers,gaps=gaps,base=base))
+
+
+def check_team(peers,published,rank,stamp):
+    """Check the identity and time of each input against the other timelines."""
+    check(len(peers)==3 and len(published)==4 and 0<=rank<4,'training snapshot geometry')
+    for k,p in zip((k for k in range(4)if k!=rank),peers,strict=True):
+        if p is not None:
+            check(p['stamp']<=stamp and published[k].get(p['seq'])==p,'training peer mismatch')
+
+
 def witness(layer,root,call,current):
     """Observe the stream of the actual head forward and its output gradient.
 
@@ -128,7 +167,9 @@ def _fixed_end(root,rank,worker):
 
 
 class Control:
-    def __init__(self,obj,root,rank,apply,*,paired=False,reclaim=False,fixed=False):
+    def __init__(self,obj,root,rank,apply,*,paired=False,reclaim=False,fixed=False,skew=False):
+        check(not skew or (reclaim and paired and apply and not fixed),'unsupported coordination')
+        self.skew=skew
         check(not fixed or (apply and not paired and not reclaim),'unsupported fixed-width variant')
         self.fixed=fixed
         check(not reclaim or (apply and paired),'pressure relief requires two-bank feedback')
@@ -164,7 +205,10 @@ class Control:
             z=fixed_rule(step,u,i,n,done,time.monotonic_ns())
         else:
             peer=pace._get(self.root,'infer',self.rank)if inner else None
+            if self.skew and inner:
+                peers=[pace._get(self.root,'actor',k)for k in range(4)if k!=self.rank]
             z=decide(step,u,i,n,self.prior,self.curves,self.rank,peer,time.monotonic_ns(),self.apply)
+            if self.skew and inner:z=coordinate(z,u,i,n,peers)
         self.prior=z['request']
         self.step=step
         return dict(rule=z,model_key=self.model_key,lookup_ns=time.monotonic_ns()-before,
@@ -193,7 +237,11 @@ class Control:
         return answer
 
 
-def verify(root,read,mode_apply,*,paired=False,reclaim=False,fixed=False):
+def verify(root,read,mode_apply,*,paired=False,reclaim=False,fixed=False,skew=False):
+    check(not skew or (reclaim and paired and mode_apply and not fixed),'unsupported coordination audit')
+    if skew:
+        published=[{z['seq']:z['publish']for z in read(root/f'actor{k}.jsonl')if z['step']==8}
+                   for k in range(4)]
     check(not fixed or (mode_apply and not paired and not reclaim),'unsupported fixed-width audit')
     workers=[read(root/f'infer{r}.jsonl')for r in range(4)]
     if not fixed:curves,model,_=slack.confirm(root,workers,paired=paired)
@@ -227,6 +275,14 @@ def verify(root,read,mode_apply,*,paired=False,reclaim=False,fixed=False):
                     released=done
             else:
                 planned=decide(step,u,i,n,previous,curves,r,peer,rule['stamp'],mode_apply)
+                if skew and planned['inner']:
+                    check('team'in rule,'missing peer snapshots')
+                    peers=rule['team']['peers']
+                    check_team(peers,published,r,planned['stamp'])
+                    revised=coordinate(planned,u,i,n,peers)
+                    totals['restored_full']+=int(planned['request'] and not revised['request'])
+                    totals['extra_56']+=int(not planned['request'] and revised['request'])
+                    planned=revised
                 check(planned==rule and z['model_key']==model['curves_sha256'],'decision')
             check(rule['stamp']<=row['start_ns']and (idx==0 or events[idx-1]['end_ns']<=rule['stamp']),
                   'noncausal decision timestamp')
@@ -259,6 +315,8 @@ def verify(root,read,mode_apply,*,paired=False,reclaim=False,fixed=False):
             previous=rule['request']
         out.append(dict(rank=r,micros=len(events),limited=totals['limited'],proposed=totals['proposed'],
                         transitions=totals['transitions'],peak_reserved=max(y['actor_lane']['reserved_bytes']for y in events)))
+        if skew:
+            out[-1]['coordination']={k:totals[k]for k in ('restored_full','extra_56')}
         if reclaim:
             out[-1]['cache']={k:totals[k]for k in ('checks','trims','released_bytes','duration_ns')}
     check(sum(z['limited']for z in out)>0 if mode_apply else not any(z['limited']for z in out),'no actual change')
