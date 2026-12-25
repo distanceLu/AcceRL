@@ -153,8 +153,11 @@ FRAME_SERIES=frozenset(SERIES)
 SPAN_STATIC=_PAIR+'-span-static-sgo-export'
 SPAN_FRESH=FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SERIAL=DELAY+'-live-balance-interleave-span-sgo-export'
-SPAN_SHARED={SPAN_STATIC}
-SPAN={SPAN_STATIC,SPAN_SERIAL,SPAN_FRESH}
+SPAN_REACTIVE=_PAIR+'-span-reactive-sgo-export'
+SPAN_BUDGET=_PAIR+'-span-budget-sgo-export'
+SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET}
+SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
+SPAN={SPAN_SERIAL,SPAN_FRESH,*SPAN_SHARED}
 for _name in sorted(SPAN):
     _ref=(FRESH if _name==SPAN_FRESH else DELAY)+'-live-balance'
     if _name in SPAN_SHARED:

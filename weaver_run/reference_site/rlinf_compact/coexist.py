@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56, SPAN_SHARED
+from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56, SPAN_SHARED, SPAN_DYNAMIC, SPAN_BUDGET
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -137,6 +137,13 @@ class Recorder:
         self.window=Window(root,role) if mode in TRACES and self.rank==0 else None
         self.control=None
         self.actor_control=None
+        if mode in SPAN_DYNAMIC:
+            from . import horizon
+            if role=='actor':
+                self.actor_control=horizon.Actor(obj,root,self.rank,mode==SPAN_BUDGET)
+            else:
+                self.control=horizon.Rollout(root,self.rank,int(obj._weaver_rollout_seed),
+                                             int(obj.cfg.runner.max_steps))
         if mode in ACTOR_LANES and role=='actor':
             from .actor_lane import Control
             self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK or mode==FIXED56,
@@ -196,6 +203,10 @@ def install(cls,key,mode):
                 tag=rec.actor_control.choose(batch['step'],batch['index'],pos,global_batch_rows//32)
                 sm=tag['rule']['selected']
                 extra['actor_lane']=tag
+            if mode in SPAN_DYNAMIC and batch['step']<rec.actor_control.end:
+                n=int(global_batch_rows//32)
+                actor=rec.actor_control.publish
+                extra['publish']=actor(rec,batch['index'],pos,n,sm)
             if mode in PACED and batch['step']==8:
                 from .pace import actor
                 n=global_batch_rows//32
@@ -226,7 +237,8 @@ def install(cls,key,mode):
             info=evt['live']
             rec.end(row,evt['chunk']==63,source=evt['source'],wave=evt['epoch'],chunk=evt['chunk'],
                     active=info['physical'],predict_ns=info['predict_ns'],shadow_ns=info.get('shadow_ns',0),
-                    **({'gate':info['gate']}if mode in PACED and row['step']==9 else {}))
+                    **({'gate':info['gate']}if (mode in PACED and row['step']==9)
+                       or (mode in SPAN_DYNAMIC and row['step']>8) else {}))
             return result
         cls._predict_rollout_actions=timed
     cls._weaver_share=mode
@@ -273,6 +285,9 @@ def evidence(work,mode):
             report=root/(role+'.nsys-rep')
             reports[role]=report.stat().st_size if report.is_file() and report.resolve()==report else 0
     result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
+    if mode in SPAN_DYNAMIC:
+        from . import horizon
+        result['horizon']=horizon.evidence(root,_rows,mode==SPAN_BUDGET)
     if mode in PACED:
         from .pace import verify
         result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)

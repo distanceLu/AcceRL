@@ -146,7 +146,8 @@ def predict(worker,request,trace,source,wave,chunk,call):
     start=time.monotonic_ns()
     try:
         control=getattr(getattr(worker,'_weaver_recorder',None),'control',None)
-        if control is None or trace['step']!=9:
+        if control is None or (trace['step']!=9 and not (
+                trace['step']>9 and getattr(control,'rolling',False))):
             result=call()
         else:
             result,gate=control.run(wave,chunk,len(frame.take),call)

@@ -591,6 +591,10 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(profiled_rank=0,comparable_training_time=False)
         if mode in control.variants.PACED:
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='D8_profile_A8_D9_frontier')
+        if mode in control.variants.SPAN_DYNAMIC:
+            receipt.update(dynamic_infer_sms=[24,48,78],progress_control='per_window')
+            receipt['actor_feedback']=dict(apply=True,sm=56,cache_policy='overlap_transition_pressure',
+                budget=mode==control.variants.SPAN_BUDGET)
         if mode==control.variants.FIXED56:
             receipt['actor_feedback']=dict(apply=True,sm=56,policy='fixed56_until_local_D9_end')
         if mode in control.variants.ACTOR_FEEDBACK:

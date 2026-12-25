@@ -50,7 +50,7 @@ class ShareTests(unittest.TestCase):
             self.assertEqual(v.protocol(mode),v.PREFETCH)
             static=mode in (v.STATIC_FULL,v.STATIC_FULL.removesuffix('-export')+'-sgo-export',
                             v.PAIR_FULL,v.PAIR_STATIC,v.FIXED56,v.SPAN_STATIC)
-            self.assertEqual(caps==(100,100),mode in v.PACED or static)
+            self.assertEqual(caps==(100,100),mode in v.PACED or mode in v.SPAN_DYNAMIC or static)
             self.assertFalse(static and mode in v.PACED)
             for rank in range(4):
                 for group,role in c.GROUPS.items():

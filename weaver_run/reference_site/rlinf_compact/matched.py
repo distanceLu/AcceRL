@@ -112,10 +112,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         payload=coexist.prepare(source,mode)
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
-        from .variants import ACTOR_LANES,FORECAST
+        from .variants import ACTOR_LANES,FORECAST,SPAN_DYNAMIC
+        if mode in SPAN_DYNAMIC:
+            for file in ('horizon.py','pace.py','slack.py'):
+                module_hashes[file]=sha((HERE/file).read_bytes())
         if mode in PACED or mode in ACTOR_LANES:module_hashes['pace.py']=sha((HERE/'pace.py').read_bytes())
         if mode in FORECAST:module_hashes['slack.py']=sha((HERE/'slack.py').read_bytes())
-        if mode in ACTOR_LANES:
+        if mode in ACTOR_LANES or mode in SPAN_DYNAMIC:
             from . import actor_lane
             module_hashes['actor_lane.py']=sha((HERE/'actor_lane.py').read_bytes())
             check(sha((source/actor_lane.MANAGER).read_bytes())==actor_lane.PIN,'unknown no_sync control')
