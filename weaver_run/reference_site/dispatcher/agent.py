@@ -240,6 +240,7 @@ def api(root,request):
         value=request['job'];job=store.create(value['name'],value['argv'],value['cwd'],value['timeout_seconds'],submission_id=value['submission_id'],manual=value.get('manual',False));return {'ok':True,'job':job}
     if op=='cancel':return {'ok':True,'job':store.cancel(request['id'])}
     if op=='move':return {'ok':True,'job':store.reorder(request['id'],request['delta'])}
+    if op=='order_pending':return {'ok':True,'changed':store.order_pending(request['expected'],request['order'])}
     if op=='log':
         key=request['id']
         if key=='external-training':path=TRAIN/'micro8_formal_v1/training.log';state='external'

@@ -173,22 +173,61 @@ class QueueStore:
             con.commit()
         return self.get(job_id)
 
+    @staticmethod
+    def _pending(con):
+        return con.execute(
+            "SELECT id, position FROM jobs WHERE state='queued' ORDER BY position, created_ns"
+        ).fetchall()
+
+    def _place_pending(self, con, rows, order):
+        # Positions belong to the original queue. Renumbering from one would
+        # reuse earlier positions, including those of already running jobs.
+        original = {row['id']: row['position'] for row in rows}
+        if len(set(original.values())) != len(rows):
+            raise QueueError('Ambiguous pending positions')
+        changed = 0
+        for slot, job_id in zip(rows, order, strict=True):
+            old = original[job_id]
+            new = slot['position']
+            if old == new:
+                continue
+            affected = con.execute(
+                "UPDATE jobs SET position=? WHERE id=? AND state='queued' AND position=?",
+                (new, job_id, old))
+            if affected.rowcount != 1:
+                raise QueueError('Pending job changed')
+            self.event(con, job_id, 'reordered', {
+                'from_position': old, 'to_position': new, 'delta': new-old})
+            changed += 1
+        return changed
+
+    def order_pending(self, expected, order):
+        """Move only pending jobs, provided the caller's entire view is current."""
+        for values in (expected, order):
+            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+                raise QueueError('Expected a list of job IDs')
+        if len(order) != len(expected) or len(set(order)) != len(order) or set(order) != set(expected):
+            raise QueueError('New order must be a permutation of the pending jobs')
+        with self.connect() as con:
+            con.execute('BEGIN IMMEDIATE')
+            rows = self._pending(con)
+            if [r['id'] for r in rows] != expected:
+                raise QueueError('Pending queue changed. Refresh before reordering.')
+            return self._place_pending(con, rows, order)
+
     def reorder(self, job_id, delta):
         if type(delta) is not int or delta not in (-1, 1):
             raise QueueError('delta must be -1 or +1')
         with self.connect() as con:
             con.execute('BEGIN IMMEDIATE')
-            rows = con.execute("SELECT id FROM jobs WHERE state='queued' ORDER BY position,created_ns").fetchall()
+            rows = self._pending(con)
             ids = [x['id'] for x in rows]
             if job_id not in ids:
                 raise QueueError('Only a queued job can be reordered')
             index = ids.index(job_id)
             target = max(0, min(len(ids)-1, index+delta))
             ids[index], ids[target] = ids[target], ids[index]
-            for position, value in enumerate(ids, 1):
-                con.execute('UPDATE jobs SET position=? WHERE id=?', (position, value))
-            self.event(con, job_id, 'reordered', {'delta': delta})
-            con.commit()
+            self._place_pending(con, rows, ids)
         return self.get(job_id)
 
     def claim_next(self):
