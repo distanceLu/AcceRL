@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, FULL_SINGLETON, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES, protocol, sharding
+from .variants import BALANCE, CALIBRATE, FULL_SINGLETON, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES, SPAN_OBSERVED, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -74,6 +74,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
+    if mode in SPAN_OBSERVED:
+        from . import row_measure
+        payload=row_measure.patch((source/row_measure.LOSS).read_bytes())
+        with (destination/'rows_loss.py').open('xb')as f:f.write(payload)
+        module_hashes['row_measure.py']=sha((HERE/'row_measure.py').read_bytes())
+        overlay[row_measure.LOSS]=sha(payload)
     if mode in LIVE:
         from . import live
         patch=live.patch
@@ -112,8 +118,8 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         payload=coexist.prepare(source,mode)
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
-        from .variants import ACTOR_LANES,FORECAST,SPAN_DYNAMIC,SPAN_ADAPTIVE
-        if mode==SPAN_ADAPTIVE:
+        from .variants import ACTOR_LANES,FORECAST,SPAN_DYNAMIC,ADAPTIVE_SPANS
+        if mode in ADAPTIVE_SPANS:
             module_hashes['freshness.py']=sha((HERE/'freshness.py').read_bytes())
         if mode in SPAN_DYNAMIC:
             for file in ('horizon.py','pace.py','slack.py'):
@@ -174,6 +180,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
 def mount(prefix,work,source,mode=None):
     from . import interference,seeded_rollout
     args=[]
+    if mode in SPAN_OBSERVED:
+        from . import row_measure
+        patch=work/'compact'/'rows_loss.py'
+        target=source/row_measure.LOSS
+        check(patch.is_file() and patch.resolve()==patch and target.resolve()==target
+              and patch.read_bytes()==row_measure.patch(target.read_bytes()),'invalid row audit mount')
+        args.extend(['--ro-bind',str(patch),str(target)])
     if mode in RESTORE_MODES:
         from .oft_window import HF,SHA
         patch=work/'compact'/'llama_sdpa.py'
@@ -252,12 +265,13 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         check(key=='source'or (key=='coordinator'and mode in INTERLEAVE),'unknown module')
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
-        (lag_trace.install_actor if key=='actor' else lag_trace.install_worker)(cls,protocol(mode))
+        if key=='actor':lag_trace.install_actor(cls,protocol(mode),observe_rows=mode in SPAN_OBSERVED)
+        else:lag_trace.install_worker(cls,protocol(mode))
         lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
             from .joint_mps import observe
-            from .variants import SPAN_REFRESH3,SPAN_ADAPTIVE
-            observe(cls,key,series=mode in SERIES,refresh=mode==SPAN_REFRESH3,adaptive=mode==SPAN_ADAPTIVE)
+            from .variants import SPAN_REFRESH3,ADAPTIVE_SPANS
+            observe(cls,key,series=mode in SERIES,refresh=mode==SPAN_REFRESH3,adaptive=mode in ADAPTIVE_SPANS)
         if mode in SHARE:
             from . import coexist
             coexist.install(cls,key,mode)
@@ -313,6 +327,9 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end,seed=seed)
         result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE,series_end=end)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
+        if mode in SPAN_OBSERVED:
+            from . import row_measure
+            result['row_measure']=row_measure.evidence(work,result['lag_trace'])
         if mode in SHARE:
             try:
                 from . import coexist

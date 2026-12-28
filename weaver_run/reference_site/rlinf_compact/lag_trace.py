@@ -160,9 +160,12 @@ def _ordered(actor, mode, original, args, kwargs):
     return result
 
 
-def install_actor(cls, mode):
+def install_actor(cls, mode, *, observe_rows=False):
     _check(mode in MODES and not getattr(cls, '_weaver_lag_actor', False), 'actor install')
     _sync(cls, 'actor', mode)
+    if observe_rows:
+        from . import row_measure
+    cls._weaver_row_measurement = observe_rows
     order = cls._order_training_batch
     train = cls.train_micro_batch
     update = cls.optimizer_step
@@ -188,9 +191,18 @@ def install_actor(cls, mode):
         mask = _cpu(micro_batch['loss_mask'])
         active = _cpu(micro_batch['prev_logprobs']).reshape(32, 8, 7)[mask]
         self._weaver_lag_hash.update(active.tobytes())
-        result = train(self, micro_batch, metrics, is_last=is_last, global_batch_rows=global_batch_rows)
-        row['micro'].append(dict(valid_actions=len(active), approx_kl=float(metrics['actor/approx_kl'][-1]),
-                                 clip_fraction=float(metrics['actor/clip_fraction'][-1])))
+        observe = observe_rows and row['index'] in row_measure.UPDATES
+        if observe:
+            original_mask = mask.copy()
+            with row_measure.capture() as sink:
+                result = train(self, micro_batch, metrics, is_last=is_last, global_batch_rows=global_batch_rows)
+        else:
+            result = train(self, micro_batch, metrics, is_last=is_last, global_batch_rows=global_batch_rows)
+        item = dict(valid_actions=len(active), approx_kl=float(metrics['actor/approx_kl'][-1]),
+                    clip_fraction=float(metrics['actor/clip_fraction'][-1]))
+        if observe:
+            item['rows'] = row_measure.summarize(sink, original_mask, item)
+        row['micro'].append(item)
         if is_last:
             row['last_micro_ns'] = time.time_ns()
             row['consumed_logp_sha256'] = self._weaver_lag_hash.hexdigest()

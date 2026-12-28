@@ -20,7 +20,7 @@ def compare_updates(rank,path):
         ns,platform,names=pinned_api(Path(os.environ['RLINF_UPSTREAM_ROOT']))
         nested=ModuleType('rlinf.utils.nested_dict_process')
         nested.__dict__.update(ns)
-        def execute(balance):
+        def execute(balance,trace=False,observed=False):
             cls=type('EmbodiedFSDPActor',(),{n:ns[n] for n in names})
             actor=cls()
             actor._world_size,actor._rank,actor._training_round=4,rank,0
@@ -61,11 +61,36 @@ def compare_updates(rank,path):
                 actor.optimizer.step()
                 weights.append(actor.model.p.detach().clone())
                 return grads[-1].norm().item(),[.001]
-            actor.optimizer_step=step
-            with modules_for_test({nested.__name__:nested}):
+            modules={nested.__name__:nested}
+            if trace:
+                from . import lag_trace
+                actor.version=7
+                cls.sync_model_to_rollout=lambda self: None
+                cls.optimizer_step=lambda self: step()
+                p=actor.model.p
+                actor.optimizer.state[p]=dict(step=torch.tensor(28.),exp_avg=torch.zeros_like(p),
+                                             exp_avg_sq=torch.zeros_like(p))
+            else:actor.optimizer_step=step
+            if observed:
+                from .test_row_measure_cpu import install_pinned_probe
+                alg=install_pinned_probe(Path(os.environ['RLINF_UPSTREAM_ROOT']),ns)
+                modules.update({'rlinf.algorithms':alg,'rlinf.algorithms.losses':alg.losses})
+            with modules_for_test(modules),TemporaryDirectory() as tmp:
+                work=Path(tmp).resolve()
+                actor.cfg.runner.logger=Config(log_path=str(work/'results'))
                 c.install(cls,'compact',reports.append,balance_rows=balance)
+                if trace:lag_trace.install_actor(cls,variants.PREFETCH,observe_rows=observed)
                 actor.run_training()
-            assert actor.optimizer.state[actor.model.p]['step'].item()==4
+                if trace:
+                    out=[json.loads(v)for v in (work/'lag'/f'actor{rank}.jsonl').read_bytes().splitlines()]
+                    assert [v['adam_after']for v in out]==[29,30,31,32]
+                    for v in out:
+                        assert v['actor_version']==v['behavior_version']==7
+                        for item in v['micro']:
+                            assert ('rows' in item)==(observed and v['index']in (0,3))
+                            if 'rows'in item:
+                                assert sum(item['rows']['actions'])==item['valid_actions']
+            assert actor.optimizer.state[actor.model.p]['step'].item()==(32 if trace else 4)
             return torch.stack(grads),torch.stack(weights),reports
         a,p,x=execute(False)
         b,q,y=execute(True)
@@ -73,7 +98,11 @@ def compare_updates(rank,path):
         torch.testing.assert_close(a,b,rtol=1e-5,atol=1e-8)
         torch.testing.assert_close(p,q,rtol=1e-5,atol=1e-7)
         assert all(l['micro_batches']>r['micro_batches'] for l,r in zip(x,y))
+        ref_g,ref_w,_=execute(True,trace=True)
+        obs_g,obs_w,_=execute(True,trace=True,observed=True)
+        assert torch.equal(ref_g,obs_g) and torch.equal(ref_w,obs_w)
         if rank==0:
+            print('Row-observed GRPO four-rank gradients and Adam steps 29-32 match bitwise',flush=True)
             print('Matched upstream gradient max abs',float((a-b).abs().max()),
                   'Adam weight max abs',float((p-q).abs().max()),
                   'microbatches',[r['micro_batches']for r in x],[r['micro_batches']for r in y],flush=True)
@@ -107,7 +136,8 @@ class JointTests(unittest.TestCase):
             self.assertEqual(name in variants.BALANCE,'-balance' in name)
             if name in variants.MPS:
                 self.assertEqual(base,{variants.SPAN_REFRESH3:run.REFRESH3,
-                                       variants.SPAN_ADAPTIVE:run.ADAPTIVE}.get(name,run.PREFETCH))
+                                       variants.SPAN_ADAPTIVE:run.ADAPTIVE,
+                                       variants.SPAN_ADAPTIVE_ROWS:run.ADAPTIVE}.get(name,run.PREFETCH))
 
     def test_snapshot_has_to_be_inside_real_workers(self):
         with TemporaryDirectory() as tmp:

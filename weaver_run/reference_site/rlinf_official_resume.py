@@ -378,6 +378,10 @@ def admission(work, model, source, dist, commit, p):
                         and all(cls._weaver_interleave_start==0 for cls in
                                 (EnvWorker,MultiStepRolloutWorker,RolloutOutput)),
                         'missing SFT stream pairing or index bounds')
+            if mode in control.variants.SPAN_OBSERVED:
+                from rlinf.algorithms import losses
+                require(EmbodiedFSDPActor._weaver_row_measurement is True
+                        and losses._weaver_row_sink.get() is None,'missing row observer or dirty context')
             if mode in control.variants.SHARE:
                 from rlinf.scheduler.cluster.cluster import Cluster
                 require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),
@@ -623,11 +627,13 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='per_window')
             receipt['actor_feedback']=dict(apply=True,sm=56,cache_policy='overlap_transition_pressure',
                 budget=mode==control.variants.SPAN_BUDGET)
-            if mode==control.variants.SPAN_ADAPTIVE:
+            if mode in control.variants.ADAPTIVE_SPANS:
                 from weaver_run.reference_site.rlinf_compact.freshness import RULE
                 receipt['actor_feedback']['admission_rule']=RULE
             if mode==control.variants.SPAN_REFRESH3:
                 receipt['actor_feedback']['fresh_data_steps']=[s for s in (8,11) if s<=p['target_step']]
+        if mode in control.variants.SPAN_OBSERVED:
+            receipt['observed_update_indices']=[0,3]
         if mode==control.variants.FIXED56:
             receipt['actor_feedback']=dict(apply=True,sm=56,policy='fixed56_until_local_D9_end')
         if mode in control.variants.ACTOR_FEEDBACK:

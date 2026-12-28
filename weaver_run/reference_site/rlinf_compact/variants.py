@@ -167,7 +167,12 @@ SPAN_REACTIVE=_PAIR+'-span-reactive-sgo-export'
 SPAN_BUDGET=_PAIR+'-span-budget-sgo-export'
 SPAN_REFRESH3=_PAIR+'-span-refresh3-sgo-export'
 SPAN_ADAPTIVE=_PAIR+'-span-adaptive-sgo-export'
-SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE}
+# Row diagnostics are opt-in in both the continuous and admission arms.
+SPAN_ADAPTIVE_ROWS=_PAIR+'-span-adaptive-rows-sgo-export'
+SPAN_REACTIVE_ROWS=_PAIR+'-span-reactive-rows-sgo-export'
+SPAN_OBSERVED={SPAN_REACTIVE_ROWS,SPAN_ADAPTIVE_ROWS}
+ADAPTIVE_SPANS={SPAN_ADAPTIVE,SPAN_ADAPTIVE_ROWS}
+SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE,*SPAN_OBSERVED}
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
 SPAN_SFT_FRESH=SFT_FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-sgo-export'
@@ -200,7 +205,7 @@ def protocol(name):
     if name==SPAN_SFT_FRESH:return SFT_FRESH
     if name==SPAN_SFT_DELAY:return SFT_DELAY
     if name==SPAN_REFRESH3:return REFRESH3
-    if name==SPAN_ADAPTIVE:return ADAPTIVE
+    if name in ADAPTIVE_SPANS:return ADAPTIVE
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name
 
 
