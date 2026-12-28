@@ -10,6 +10,7 @@ SFT_PROTOCOLS = (SFT_FRESH, SFT_DELAY)
 SFT_DRAW_OFFSET = 7
 # Six-step treatment: admit at most two stale generations after a fresh one.
 REFRESH3 = PREFETCH + '-refresh3'
+ADAPTIVE = PREFETCH + '-adaptive'
 MID_REFRESH_DATA = 11   # D8 is the first fresh step, D11 starts a second three-step block.
 # Base runner, use the existing MPS service, limit OFT to live slots, balance Actor.
 EXPERIMENTS = {
@@ -165,7 +166,8 @@ SPAN_SERIAL=DELAY+'-live-balance-interleave-span-sgo-export'
 SPAN_REACTIVE=_PAIR+'-span-reactive-sgo-export'
 SPAN_BUDGET=_PAIR+'-span-budget-sgo-export'
 SPAN_REFRESH3=_PAIR+'-span-refresh3-sgo-export'
-SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3}
+SPAN_ADAPTIVE=_PAIR+'-span-adaptive-sgo-export'
+SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE}
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
 SPAN_SFT_FRESH=SFT_FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-sgo-export'
@@ -198,6 +200,7 @@ def protocol(name):
     if name==SPAN_SFT_FRESH:return SFT_FRESH
     if name==SPAN_SFT_DELAY:return SFT_DELAY
     if name==SPAN_REFRESH3:return REFRESH3
+    if name==SPAN_ADAPTIVE:return ADAPTIVE
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name
 
 

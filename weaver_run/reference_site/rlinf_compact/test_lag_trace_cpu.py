@@ -63,7 +63,7 @@ class Actor:
         return (1., [.001])
 
 
-async def fixture(work, mode, end=9):
+async def fixture(work, mode, end=9, windows=None):
     first=lag.origin(mode)+1
     fresh=mode in (lag.FRESH,lag.SFT_FRESH)
     wcls, acls = type('HF', (Worker,), {}), type('FSDP', (Actor,), {})
@@ -81,7 +81,7 @@ async def fixture(work, mode, end=9):
                              state={p: {'step': torch.tensor(4.*(first-1))} for p in range(2)})
         for step in range(first,end+1):
             actor.version = worker.global_step = step - 1
-            if step==first or fresh or (mode==lag.REFRESH3 and step==11):
+            if step==first or fresh or (mode==lag.REFRESH3 and step==11) or (windows is not None and step not in windows):
                 assert await actor.sync_model_to_rollout() == step - 1
                 await worker.sync_model_from_actor()
             lp = -torch.arange(16384 * 56, dtype=torch.float32).reshape(16384, 56) - step - 100 * r
@@ -91,7 +91,8 @@ async def fixture(work, mode, end=9):
             mask.view(4, 4096, 8)[:, -33, :r+1] = True
             actor.rollout_batches = [dict(prev_logprobs=lp, versions=torch.full_like(lp, worker.version),
                                           loss_mask=mask)]
-            if not fresh and first<step<end and not (mode==lag.REFRESH3 and step in (10,11)):
+            if (not fresh and first<step<end and not (mode==lag.REFRESH3 and step in (10,11))
+                    and (windows is None or (step in windows and step+1 in windows))):
                 # Consume Dk completely before transferring v(k-1) for D(k+1).
                 assert await actor.sync_model_to_rollout() == step-1
                 await worker.sync_model_from_actor()

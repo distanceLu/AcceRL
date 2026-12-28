@@ -31,7 +31,9 @@ def encoded(z):
     return json.dumps(z,allow_nan=False,separators=(',',':'))+'\n'
 
 
-def simulate(w,enabled,seed=401,end=13,*,refresh=False):
+def simulate(w,enabled,seed=401,end=13,*,refresh=False,windows=None):
+    def alone(s):
+        return (refresh and s==11) or (windows is not None and s not in windows)
     t=w/'timeline'
     for name in ('timeline','groups','seeded_rollout','lag_runner'):(w/name).mkdir()
     log={};messages={};clock=Clock()
@@ -39,7 +41,7 @@ def simulate(w,enabled,seed=401,end=13,*,refresh=False):
     def get(folder,role,r):return messages.get((folder,role,r))
     def save(k,data):(w/k).write_text(''.join(map(encoded,data)),encoding='utf8')
     def span(key,r,s,start,stop):
-        x=dict(role=key,rank=r,step=s,start_ns=start,end_ns=stop,version=s-1 if key=='actor'or (refresh and s==11)else max(7,s-2))
+        x=dict(role=key,rank=r,step=s,start_ns=start,end_ns=stop,version=s-1 if key=='actor'or alone(s)else max(7,s-2))
         (w/f'lag_runner/{key}-{r}-{s}.json').write_text(encoded(x))
     def complete(s):
         for r in range(4):
@@ -61,9 +63,9 @@ def simulate(w,enabled,seed=401,end=13,*,refresh=False):
             log[f'infer{r}.jsonl']=[];log[f'actor{r}.jsonl']=[]
             a=object.__new__(h.Actor)
             a.root=t;a.rank=r;a.end=end;a.current=7;a.seed=seed;a.enabled=enabled
-            a.previous_width=78;a.preparation_ns=1;a.refresh=refresh
+            a.previous_width=78;a.preparation_ns=1;a.refresh=refresh;a.adaptive=windows is not None
             act.append(a)
-            inf.append(h.Rollout(t,r,seed,end,refresh=refresh))
+            inf.append(h.Rollout(t,r,seed,end,refresh=refresh,adaptive=windows is not None))
 
         def infer(s,r,j):
             seq=(s-8)*1024+j
@@ -110,7 +112,7 @@ def simulate(w,enabled,seed=401,end=13,*,refresh=False):
         for s in range(8,end):
             n={8:25,9:24,10:31,11:18,12:26}[s]
             start=clock()
-            if refresh and s==10:
+            if alone(s+1):
                 for k in range(4*n):
                     for r in range(4):actor(s,r,k,n)
                 for r in range(4):span('actor',r,s,start,clock())

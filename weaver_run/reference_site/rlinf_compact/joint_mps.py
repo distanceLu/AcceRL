@@ -33,7 +33,16 @@ def _windows(target, refresh=False):
     return [s for s in range(9,target+1) if not (refresh and s==MID_REFRESH_DATA)]
 
 
-def observe(cls,key,*,series=False,refresh=False):
+def observe(cls,key,*,series=False,refresh=False,adaptive=False):
+    _check(not (adaptive and refresh),'conflicting overlap policy')
+    def wanted(obj,step):
+        if step not in _windows(int(obj.cfg.runner.max_steps) if series else 9,refresh):
+            return False
+        if adaptive:
+            from .freshness import admitted
+            return admitted(Path(obj.cfg.runner.logger.log_path).parent,step)
+        return True
+
     # These hooks only run after initialization or reload, never on CPU admission.
     _check(key in ('actor','worker') and not hasattr(cls,'_weaver_mps_peer'),'wrong peer')
     if key=='actor':
@@ -41,7 +50,7 @@ def observe(cls,key,*,series=False,refresh=False):
         @wraps(original)
         def call(self,*args,**kwargs):
             step=int(self.version)+2
-            if step in _windows(int(self.cfg.runner.max_steps) if series else 9,refresh):_register(self,'actor',step)
+            if wanted(self,step):_register(self,'actor',step)
             return original(self,*args,**kwargs)
         cls._order_training_batch=call
     else:
@@ -49,15 +58,22 @@ def observe(cls,key,*,series=False,refresh=False):
         @wraps(original)
         async def generate(self,*args,**kwargs):
             step=int(self.global_step)+1
-            if step in _windows(int(self.cfg.runner.max_steps) if series else 9,refresh):_register(self,'infer',step)
+            if wanted(self,step):_register(self,'infer',step)
             return await original(self,*args,**kwargs)
         cls.generate_one_step=generate
     cls._weaver_mps_peer=key
 
 
-def _verify(folder,proof,target=9,*,refresh=False):
+def _verify(folder,proof,target=9,*,refresh=False,adaptive=False):
     _check(type(target)is int and target in (9,11,13),'MPS window count')
     steps=_windows(target,refresh)
+    if adaptive:
+        from .freshness import admitted
+        _check(not refresh,'conflicting overlap policy')
+        steps=[s for s in steps if admitted(folder.parent,s)]
+        _check({p.name for p in folder.glob('*.ready')}==
+               {f'{_prefix(s)}{role}-{rank}.ready' for s in steps for role,rank in PARTIES},
+               'unexpected overlap client')
     tags={_prefix(i)+phase for i in steps for phase in ('early','late')}
     _check(set(proof)==tags,'incomplete MPS registration')
     stop=0
@@ -87,7 +103,20 @@ def _verify_window(folder,rollout_step,prefix,a,b):
                'MPS registration outside concurrent peer intervals')
 
 
-def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None,refresh=False):
+def _next(folder,windows,completed,target,adaptive):
+    # A later decision cannot be assumed while the driver is still running.
+    # Skip confirmed fresh generations without waiting for their MPS clients.
+    if adaptive:
+        from .freshness import _marker,admitted
+        while completed<len(windows):
+            s=windows[completed]
+            if not _marker(folder.parent,s).is_file():return target+1
+            if admitted(folder.parent,s):break
+            windows.pop(completed)
+    return windows[completed] if completed<len(windows) else target+1
+
+
+def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None,refresh=False,adaptive=False):
     proof={}
     windows=_windows(target,refresh)
     _check(type(target)is int and target in (9,11,13),'MPS window count')
@@ -97,7 +126,7 @@ def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None,refres
         now=time.monotonic()
         if now>=deadline:raise TimeoutError('MPS training deadline')
         if folder.exists():_check(folder.resolve(strict=True)==folder,'redirected MPS evidence')
-        step=windows[len(proof)//2] if len(proof)//2<len(windows) else target+1
+        step=_next(folder,windows,len(proof)//2,target,adaptive)
         prefix=_prefix(step)
         paths={p:folder/f'{prefix}{p[0]}-{p[1]}.ready'for p in PARTIES}
         if step<=target and all(f.is_file()for f in paths.values()):
@@ -124,5 +153,5 @@ def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None,refres
         except subprocess.TimeoutExpired:pass
     if child.returncode:
         raise subprocess.CalledProcessError(child.returncode,child.args)
-    _verify(folder,proof,target,refresh=refresh)
+    _verify(folder,proof,target,refresh=refresh,adaptive=adaptive)
     return proof

@@ -12,11 +12,11 @@ import json
 from pathlib import Path
 import time
 
-from .variants import (FRESH, DELAY, PREFETCH, REFRESH3, MID_REFRESH_DATA,
+from .variants import (FRESH, DELAY, PREFETCH, REFRESH3, ADAPTIVE, MID_REFRESH_DATA,
                        SFT_PROTOCOLS, SFT_FRESH, origin, valid_end)
 
 WARM_MODES = (FRESH, DELAY, PREFETCH, REFRESH3)
-MODES = (*WARM_MODES, *SFT_PROTOCOLS)
+MODES = (*WARM_MODES, *SFT_PROTOCOLS, ADAPTIVE)
 
 
 def _check(ok, why):
@@ -35,24 +35,27 @@ def _write(path, row):
         json.dump(row, stream, allow_nan=False)
 
 
-def fresh(mode, step):
-    """The extra refresh can only occur at D11 in the bounded S8--S13 range."""
+def fresh(mode, step, schedule=None):
+    """Only the adaptive arm consumes the per-run admission ledger."""
+    if mode == ADAPTIVE:
+        from .freshness import admitted
+        return not admitted(schedule, step)
     return (step == origin(mode)+1 or mode in (FRESH,SFT_FRESH)
             or (mode == REFRESH3 and step == MID_REFRESH_DATA))
 
 
-def prefetched(mode, data_step):
-    return mode in (PREFETCH, REFRESH3) and not fresh(mode, data_step)
+def prefetched(mode, data_step, schedule=None):
+    return mode in (PREFETCH, REFRESH3, ADAPTIVE) and not fresh(mode, data_step, schedule)
 
 
-def _version(mode, step):
-    return step - 1 if fresh(mode, step) else step - 2
+def _version(mode, step, schedule=None):
+    return step - 1 if fresh(mode, step, schedule) else step - 2
 
 
-def _transmit(mode, step, end):
+def _transmit(mode, step, end, schedule=None):
     # Publish current weights for this step, or after consuming Dk if D(k+1)
     # needs them. A fresh generation shares its version with its next prefetch.
-    return fresh(mode, step) or (step < end and not fresh(mode, step+1))
+    return fresh(mode, step, schedule) or (step < end and not fresh(mode, step+1, schedule))
 
 
 @contextmanager
@@ -69,7 +72,7 @@ def _span(worker, key, mode, series):
     start = origin(mode)
     _check(0 <= rank < 4 and start < step <= start+(6 if series else 2) and worker.version == version
            and (key == 'actor' or worker.global_step == step-1)
-           and version == (step-1 if key == 'actor' else _version(mode, step)),
+           and version == (step-1 if key == 'actor' else _version(mode, step, _work(worker))),
            'worker rank, step or policy version')
     _write(_work(worker)/'lag_runner'/f'{key}-{rank}-{step}.json', row)
 
@@ -142,17 +145,27 @@ def _run(runner, mode, series=False):
     start = time.time()
     summary = dict(mode=mode, wall_start_ns=time.time_ns(), start_ns=time.monotonic_ns(), cycles=[])
     pending = None
+    plan = {}
+    adaptive = mode == ADAPTIVE
+    if adaptive:
+        from . import freshness
+        _check(series, 'adaptive admission requires a bounded series')
+        summary.update(admission_seed=int(runner.cfg.actor.seed), admissions=plan)
     if series:summary['series_end']=end
     for index in range(start_step,end):
         step = index + 1
-        row = dict(step=step, version=_version(mode, step), transmitted=_transmit(mode,step,end),
+        current_fresh = fresh(mode, step, plan)
+        row = dict(step=step, version=_version(mode, step, plan),
+                   transmitted=current_fresh if adaptive else _transmit(mode,step,end),
                    start_ns=time.monotonic_ns())
         def transmit():
             row['sync_start_ns']=time.monotonic_ns()
             runner.update_rollout_weights()
             row['sync_end_ns']=time.monotonic_ns()
-        after = row['transmitted'] and not fresh(mode, step)
-        _check((pending is not None) == prefetched(mode, step), 'unexpected pending generation')
+        # Only D(step+1) can require a transmission after collection.
+        # Do not speculate about a still-open generation.
+        after = not current_fresh and (step < end if adaptive else row['transmitted'])
+        _check((pending is not None) == prefetched(mode, step, plan), 'unexpected pending generation')
         with runner.timer('step', trace_args={'step_idx': index}):
             # The Actor already holds the next policy. Never overwrite a
             # pending rollout's weights while that version is still in use.
@@ -172,11 +185,18 @@ def _run(runner, mode, series=False):
                 env = _Snapshot(eh)
                 rollout = _Snapshot(rh)
                 row['collected_ns'] = time.monotonic_ns()
+            if adaptive and step < end:
+                flag, begin, finish = freshness.publish(_work(runner), summary['admission_seed'], step+1, plan)
+                plan[str(step+1)] = flag
+                row.update(decision_start_ns=begin, decision_end_ns=finish)
+                if after:
+                    row['transmitted'] = flag
             if after:
-                with runner.timer('sync_weights'):transmit()
+                with runner.timer('sync_weights'):
+                    if row['transmitted']:transmit()
             with runner.timer('cal_adv_and_returns'):
                 rm = runner.actor.compute_advantages_and_returns().wait()
-            if step < end and prefetched(mode, step+1):
+            if step < end and prefetched(mode, step+1, plan):
                 pending = _launch(runner,step+1)
             with runner.timer('actor_training'):
                 row['train_ns'] = time.monotonic_ns()
@@ -228,7 +248,7 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def evidence(work, mode, *, series_end=None):
+def evidence(work, mode, *, series_end=None, seed=None):
     """Verify driver order, policy barriers, every rank and every overlap window."""
     out = dict(valid=False, errors=[])
     try:
@@ -239,18 +259,23 @@ def evidence(work, mode, *, series_end=None):
         _check(valid_end(start_step,target) and d.get('series_end')==series_end and
                mode in MODES and d['mode']==mode and d['saved_step']==target,'mode or endpoint')
         _check(len(d['cycles'])==target-start_step and d['end_ns']==d['cycles'][-1]['end_ns'],'driver length')
+        plan = None
+        if mode == ADAPTIVE:
+            from . import freshness
+            _check(series_end is not None, 'unbounded adaptive plan')
+            plan = freshness.verify(root, d, expected_seed=seed)
         workers = []
         paths = set()
         previous=None
         for step, cycle in enumerate(d['cycles'], start_step+1):
-            _check(cycle['step'] == step and cycle['version'] == _version(mode, step)
-                   and cycle['transmitted'] is _transmit(mode,step,target), 'wrong policy control')
+            _check(cycle['step'] == step and cycle['version'] == _version(mode, step, plan)
+                   and cycle['transmitted'] is _transmit(mode,step,target,plan), 'wrong policy control')
             _check((previous['end_ns']if previous else d['start_ns'])<=cycle['start_ns'],'driver order')
             _check(cycle['start_ns'] <= cycle['receive_ns'] < cycle['collected_ns']
                    <= cycle['train_ns'] < cycle['trained_ns'] <= cycle['end_ns'], 'driver phase order')
             if series_end is not None:
                 if cycle['transmitted']:
-                    left,right=(('start_ns','dispatch_ns') if fresh(mode,step)
+                    left,right=(('start_ns','dispatch_ns') if fresh(mode,step,plan)
                                 else ('collected_ns','train_ns'))
                     _check(cycle[left]<=cycle['sync_start_ns']<cycle['sync_end_ns']<=cycle[right],
                            'weight transfer raced rollout or training')
@@ -262,7 +287,7 @@ def evidence(work, mode, *, series_end=None):
                            'checkpoint outside update boundary')
                 else:
                     _check('save_start_ns'not in cycle and 'save_end_ns'not in cycle,'extra checkpoint')
-            if previous and prefetched(mode,step):
+            if previous and prefetched(mode,step,plan):
                 _check(max(previous['collected_ns'],previous.get('sync_end_ns',0)) <=
                        cycle['dispatch_ns'] <= previous['train_ns'],'prefetch before publication or after training')
             else:
@@ -289,7 +314,7 @@ def evidence(work, mode, *, series_end=None):
             spans = [[max(x,u),min(y,v)]for x,y in _union(a)for u,v in _union(b)if max(x,u)<min(y,v)]
             duration=sum(y-x for x,y in spans)/1e9
             all_peers=max(0,min(r['end_ns']for r in a+b)-max(r['start_ns']for r in a+b))/1e9
-            _check((all_peers>0 if prefetched(mode,step) else duration==0),'unexpected overlap')
+            _check((all_peers>0 if prefetched(mode,step,plan) else duration==0),'unexpected overlap')
             intervals.extend(spans)
             windows.append(dict(rollout_step=step,actor_step=step-1,overlap_s=duration,
                                 all_peers_overlap_s=all_peers))

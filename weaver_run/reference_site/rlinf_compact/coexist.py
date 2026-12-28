@@ -15,7 +15,7 @@ import shlex
 import threading
 import time
 
-from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56, SPAN_SHARED, SPAN_DYNAMIC, SPAN_BUDGET, SPAN_REFRESH3, MID_REFRESH_DATA
+from .variants import PACED, SHARE, TRACES, ACTOR_LANES, FORECAST, ACTIVE_FEEDBACK, PAIR_MPS, PRESSURE_MODES, PAIR_SKEW, FIXED56, SPAN_SHARED, SPAN_DYNAMIC, SPAN_BUDGET, SPAN_REFRESH3, SPAN_ADAPTIVE, MID_REFRESH_DATA
 
 CLUSTER='rlinf/scheduler/cluster/cluster.py'
 WORKERS='rlinf/scheduler/worker/worker_group.py'
@@ -140,10 +140,10 @@ class Recorder:
         if mode in SPAN_DYNAMIC:
             from . import horizon
             if role=='actor':
-                self.actor_control=horizon.Actor(obj,root,self.rank,mode==SPAN_BUDGET,refresh=mode==SPAN_REFRESH3)
+                self.actor_control=horizon.Actor(obj,root,self.rank,mode==SPAN_BUDGET,refresh=mode==SPAN_REFRESH3,adaptive=mode==SPAN_ADAPTIVE)
             else:
                 self.control=horizon.Rollout(root,self.rank,int(obj._weaver_rollout_seed),
-                                             int(obj.cfg.runner.max_steps),refresh=mode==SPAN_REFRESH3)
+                                             int(obj.cfg.runner.max_steps),refresh=mode==SPAN_REFRESH3,adaptive=mode==SPAN_ADAPTIVE)
         if mode in ACTOR_LANES and role=='actor':
             from .actor_lane import Control
             self.actor_control=Control(obj,root,self.rank,mode in ACTIVE_FEEDBACK or mode==FIXED56,
@@ -238,7 +238,8 @@ def install(cls,key,mode):
             rec.end(row,evt['chunk']==63,source=evt['source'],wave=evt['epoch'],chunk=evt['chunk'],
                     active=info['physical'],predict_ns=info['predict_ns'],shadow_ns=info.get('shadow_ns',0),
                     **({'gate':info['gate']}if (mode in PACED and row['step']==9)
-                       or (mode in SPAN_DYNAMIC and row['step']>8 and
+                       or (mode==SPAN_ADAPTIVE and 'gate' in info)
+                       or (mode in SPAN_DYNAMIC and mode!=SPAN_ADAPTIVE and row['step']>8 and
                            not (mode==SPAN_REFRESH3 and row['step']==MID_REFRESH_DATA)) else {}))
             return result
         cls._predict_rollout_actions=timed
@@ -288,7 +289,7 @@ def evidence(work,mode):
     result=dict(valid=True,events=counts,diagnostic=mode in TRACES,nsys_bytes=reports)
     if mode in SPAN_DYNAMIC:
         from . import horizon
-        result['horizon']=horizon.evidence(root,_rows,mode==SPAN_BUDGET,refresh=mode==SPAN_REFRESH3)
+        result['horizon']=horizon.evidence(root,_rows,mode==SPAN_BUDGET,refresh=mode==SPAN_REFRESH3,adaptive=mode==SPAN_ADAPTIVE)
     if mode in PACED:
         from .pace import verify
         result['pacing']=verify(root,_rows,protect=mode in FORECAST,actor_applied=mode in ACTIVE_FEEDBACK,paired=mode in PAIR_MPS)

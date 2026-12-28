@@ -112,7 +112,9 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         payload=coexist.prepare(source,mode)
         with (destination/'cluster.py').open('xb')as f:f.write(payload)
         module_hashes['coexist.py']=sha((HERE/'coexist.py').read_bytes())
-        from .variants import ACTOR_LANES,FORECAST,SPAN_DYNAMIC
+        from .variants import ACTOR_LANES,FORECAST,SPAN_DYNAMIC,SPAN_ADAPTIVE
+        if mode==SPAN_ADAPTIVE:
+            module_hashes['freshness.py']=sha((HERE/'freshness.py').read_bytes())
         if mode in SPAN_DYNAMIC:
             for file in ('horizon.py','pace.py','slack.py'):
                 module_hashes[file]=sha((HERE/file).read_bytes())
@@ -254,8 +256,8 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
             from .joint_mps import observe
-            from .variants import SPAN_REFRESH3
-            observe(cls,key,series=mode in SERIES,refresh=mode==SPAN_REFRESH3)
+            from .variants import SPAN_REFRESH3,SPAN_ADAPTIVE
+            observe(cls,key,series=mode in SERIES,refresh=mode==SPAN_REFRESH3,adaptive=mode==SPAN_ADAPTIVE)
         if mode in SHARE:
             from . import coexist
             coexist.install(cls,key,mode)
@@ -308,7 +310,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
     if mode in LAG:
         from . import lag_runner,lag_trace
         end=steps[-1]['step'] if mode in SERIES else None
-        result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end)
+        result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end,seed=seed)
         result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE,series_end=end)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
         if mode in SHARE:

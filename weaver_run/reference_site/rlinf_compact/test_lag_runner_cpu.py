@@ -33,12 +33,19 @@ class Handle:
         return {'step': result}, [{'step': result}]*4
 
 
-def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=False):
+def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=False, windows=None):
     origin = lag.origin(mode)
     cfg = NS(runner=Config(save_interval=2 if end>9 or not origin else 9, max_steps=end,
                            val_check_interval=-1, logger=NS(log_path=str(root/'results'))))
     barrier, started = Barrier(8), Event()
-    pre = mode in (lag.PREFETCH,lag.REFRESH3)
+    pre = mode in (lag.PREFETCH,lag.REFRESH3,lag.ADAPTIVE)
+    if mode == lag.ADAPTIVE:
+        assert 9 in windows
+        cfg.actor = NS(seed=401)
+    def shared(d):
+        if mode == lag.ADAPTIVE:
+            return d in windows
+        return pre and 9 <= d <= end and not (mode==lag.REFRESH3 and d==11)
 
     class Peer:
         def __init__(self, rank):
@@ -48,7 +55,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
     class Worker(Peer):
         async def generate(self, **kw):
             assert kw == dict(input_channel='Rollout', output_channel='Env', actor_channel='Actor')
-            if pre and self.global_step>=8 and not (mode==lag.REFRESH3 and self.global_step==10):
+            if shared(self.global_step+1):
                 if not actor_first:
                     started.set()
                 barrier.wait(timeout=4)
@@ -58,7 +65,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
 
     class Actor(Peer):
         def run_training(self):
-            if pre and self.version<end-1 and not (mode==lag.REFRESH3 and self.version==9):
+            if shared(self.version+2):
                 if actor_first:
                     started.set()
                 barrier.wait(timeout=4)

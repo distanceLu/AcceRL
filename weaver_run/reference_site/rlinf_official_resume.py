@@ -248,7 +248,7 @@ def series_points(p):
     points=[]
     last=runner['start_ns']
     for i,(item,row,d)in enumerate(zip(p['per_step'],runner['cycles'],trace['cycles'],strict=True),start+1):
-        behavior=rollout_version(protocol,i)
+        behavior=rollout_version(protocol,i,runner.get('admissions'))
         distance=4*(i-1-behavior)
         ck=item['checkpoint']
         require(item['step']==row['step']==d['step']==i and row['end_ns']>last and
@@ -623,6 +623,9 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='per_window')
             receipt['actor_feedback']=dict(apply=True,sm=56,cache_policy='overlap_transition_pressure',
                 budget=mode==control.variants.SPAN_BUDGET)
+            if mode==control.variants.SPAN_ADAPTIVE:
+                from weaver_run.reference_site.rlinf_compact.freshness import RULE
+                receipt['actor_feedback']['admission_rule']=RULE
             if mode==control.variants.SPAN_REFRESH3:
                 receipt['actor_feedback']['fresh_data_steps']=[s for s in (8,11) if s<=p['target_step']]
         if mode==control.variants.FIXED56:

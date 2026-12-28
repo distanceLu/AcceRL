@@ -197,12 +197,21 @@ class Profile:
               dict(model=self.model,rank=self.rank,seed=self.seed,start_ns=before,end_ns=after))
 
 
+def overlap_allowed(root,d,refresh,adaptive):
+    if adaptive:
+        from .freshness import admitted
+        return admitted(root.parent,d)
+    return not (refresh and d==MID_REFRESH_DATA)
+
+
 class Rollout:
     """One set of provisioned streams per process, no progress reuse."""
     rolling=True
 
-    def __init__(self,root,rank,seed,end,*,refresh=False):
-        self.refresh=refresh
+    def __init__(self,root,rank,seed,end,*,refresh=False,adaptive=False):
+        check(not (refresh and adaptive),'conflicting decisions')
+        self.refresh,self.adaptive=refresh,adaptive
+        self.admission_step=None
         check(end in (9,11,13) and rank in range(4),'rollout horizon')
         self.root,self.rank,self.seed,self.end=root,rank,seed,end
         self.pos=0;self.ends=[];self.price=None;self.feedback=None;self.progress=None
@@ -211,12 +220,18 @@ class Rollout:
         write(root/f'lanes{rank}.json',dict(rank=rank,sm=sorted(self.lanes.streams),
                                             creation_ns=time.monotonic_ns()-before))
 
+    def _overlap(self,d):
+        if self.admission_step!=d:
+            self.overlap=overlap_allowed(self.root,d,self.refresh,self.adaptive)
+            self.admission_step=d
+        return self.overlap
+
     def run(self,wave,chunk,active,call):
         d=8+self.pos//1024
         slot=pace.position(wave,chunk,paired=True)
         check(9<=d<=self.end and slot==self.pos%1024 and self.price is not None,
               'unpriced or reordered rollout call')
-        if self.refresh and d==MID_REFRESH_DATA:
+        if not self._overlap(d):
             # No overlapping Actor. Retain the original action sampler and stream.
             self.progress=self.feedback=None
             return call(),None
@@ -238,7 +253,7 @@ class Rollout:
         if d==8:
             self.ends.append(row['end_ns'])
             if len(self.ends)==1024:self.price=pace.prices(self.ends,paired=True)
-        elif not (self.refresh and d==MID_REFRESH_DATA):
+        elif self._overlap(d):
             if not slot and self.progress!=self.root/f'window_{d}':self.progress=window(self.root,d)
             pace._emit(self.progress,'infer',self.rank,
                        dict(seq=slot+1,progress=pace.fraction(self.price,slot+1),stamp=row['end_ns']))
@@ -246,10 +261,11 @@ class Rollout:
 
 class Actor(lane.Control):
     refresh=False
+    adaptive=False
 
-    def __init__(self,obj,root,rank,enabled,*,refresh=False):
-        check(not (refresh and enabled),'overlapping policies')
-        self.refresh=refresh
+    def __init__(self,obj,root,rank,enabled,*,refresh=False,adaptive=False):
+        check(sum((enabled,refresh,adaptive))<=1,'overlapping policies')
+        self.refresh,self.adaptive=refresh,adaptive
         super().__init__(obj,root,rank,True,paired=True,reclaim=True)
         self.end=int(obj.cfg.runner.max_steps)
         check(self.end in (9,11,13),'actor horizon')
@@ -267,11 +283,12 @@ class Actor(lane.Control):
             self.current=step
             self.rules=None
             self.model_key=None
-            if step<self.end and not (self.refresh and step+1==MID_REFRESH_DATA):
+            if step<self.end and overlap_allowed(self.root,step+1,self.refresh,self.adaptive):
                 d=step+1
                 self.progress=window(self.root,d)
                 curves,model=forecast(self.root,self.seed,d)
-                history=None if self.refresh and d==MID_REFRESH_DATA+1 else finished_cost(self.root,d,model)
+                resumed=d>9 and not overlap_allowed(self.root,d-1,self.refresh,self.adaptive)
+                history=None if resumed else finished_cost(self.root,d,model)
                 self.rules=Rules(self.rank,curves,history,self.enabled)
                 self.model_key=model['curves_sha256']
                 write(self.progress/f'price{self.rank}.json',
@@ -329,8 +346,8 @@ def verify_infer(rows,actors,rank,d,curves,model,prices):
     return dict(widths=dict(rates),lookup_ns=lookups)
 
 
-def verify_actor(events,worker,rank,s,end,info,enabled,*,refresh=False):
-    overlapping=s<end and not (refresh and s+1==MID_REFRESH_DATA)
+def verify_actor(events,worker,rank,s,end,info,enabled,*,refresh=False,drain_only=False):
+    overlapping=s<end and not drain_only and not (refresh and s+1==MID_REFRESH_DATA)
     check((info is not None)==overlapping,'wrong overlap state')
     if overlapping:
         curves,model,history=info
@@ -388,14 +405,14 @@ def verify_actor(events,worker,rank,s,end,info,enabled,*,refresh=False):
     return dict(micros=len(group),estimates=sim.estimates if overlapping else [],**metrics)
 
 
-def evidence(root,reader,enabled,*,refresh=False):
-    check(not (enabled and refresh),'mixed feedback protocols')
+def evidence(root,reader,enabled,*,refresh=False,adaptive=False):
+    check(sum((enabled,refresh,adaptive))<=1,'mixed feedback protocols')
     actors=[reader(root/f'actor{r}.jsonl')for r in range(4)]
     infers=[reader(root/f'infer{r}.jsonl')for r in range(4)]
     steps=sorted(set(x['step']for x in actors[0]))
     check(steps==list(range(8,steps[-1]+1)) and steps[-1]in (9,11,13),'incomplete horizon')
     end=steps[-1];cost=[]
-    windows=[s for s in steps[1:] if not (refresh and s==MID_REFRESH_DATA)]
+    windows=[s for s in steps[1:] if overlap_allowed(root,s,refresh,adaptive)]
     schedules=[]
     for r in range(4):
         z=load(root/f'lanes{r}.json')
@@ -413,7 +430,7 @@ def evidence(root,reader,enabled,*,refresh=False):
     panels=[]
     for d in windows:
         curves,model=forecast(root,seed,d)
-        history=None if refresh and d==MID_REFRESH_DATA+1 else finished_cost(root,d,model)
+        history=None if d>9 and d-1 not in windows else finished_cost(root,d,model)
         crossing=root/f'window_{d}'
         roles=[]
         for r in range(4):
@@ -434,6 +451,15 @@ def evidence(root,reader,enabled,*,refresh=False):
         panels.append(dict(data_step=d,ranks=roles,forecast=model,history=history))
     drain_receipts=[verify_actor(actors[r],infers[r],r,end,end,None,enabled)for r in range(4)]
     result=dict(valid=True,budget=enabled,windows=panels,drain=drain_receipts)
+    if adaptive:
+        result['admission_drains']={}
+        check({p.name for p in root.glob('window_*')}=={f'window_{i}' for i in windows},
+              'unexpected progress ledger')
+        for d in steps[1:]:
+            if d not in windows:
+                result['admission_drains'][str(d)]=[
+                    verify_actor(actors[r],infers[r],r,d-1,end,None,False,drain_only=True)
+                    for r in range(4)]
     if refresh and end>=MID_REFRESH_DATA:
         check(not (root/f'window_{MID_REFRESH_DATA}').exists(),'unexpected D11 progress')
         result['mid_drain']=[verify_actor(actors[r],infers[r],r,MID_REFRESH_DATA-1,end,None,False,refresh=True)

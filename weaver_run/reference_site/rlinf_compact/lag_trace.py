@@ -14,7 +14,7 @@ import time
 
 
 from .lag_runner import (FRESH, REFRESH3, MODES, WARM_MODES, SFT_FRESH,
-                         origin, valid_end, _transmit, _version as expected_version)
+                         origin, valid_end, _transmit, _work, _version as expected_version)
 
 
 def _check(ok, why):
@@ -22,9 +22,9 @@ def _check(ok, why):
         raise ValueError('lag trace: ' + why)
 
 
-def _version(mode, step):
+def _version(mode, step, work=None):
     _check(mode in MODES and type(step) is int and origin(mode)<step<=origin(mode)+6, 'unknown mode or data step')
-    return expected_version(mode,step)
+    return expected_version(mode,step,work)
 
 
 def _write(worker, role, mode, row):
@@ -79,7 +79,7 @@ def install_worker(cls, mode):
     @wraps(generate)
     async def observed(self, *args, **kwargs):
         step = int(self.global_step) + 1
-        _check(self.version == _version(mode, step), 'incorrect applied version')
+        _check(self.version == _version(mode, step, _work(self)), 'incorrect applied version')
         row = dict(event='generate', step=step, version=self.version, requests=0,
                    start_ns=time.time_ns())
         self._weaver_lag_pass = row
@@ -129,7 +129,7 @@ def _draw_digest(logp):
 def _ordered(actor, mode, original, args, kwargs):
     import numpy as np
     step = int(actor.version) + 1
-    behavior = _version(mode, step)
+    behavior = _version(mode, step, _work(actor))
     cfg = actor.cfg.algorithm
     _check(not cfg.get('recompute_logprobs', False) and
            not cfg.get('importance_sampling_fix', False) and cfg.logprob_type == 'token_level'
@@ -225,10 +225,10 @@ def _events(work, role, mode, rank, hashes, target=9):
     for step in range(origin(mode)+1,target+1):
         # Actor publishes v(k-1) before updating Ak. A lagged worker applies
         # it after finishing Dk, so the worker-side record precedes D(k+1).
-        if role=='actor' and _transmit(mode,step,target):
+        if role=='actor' and _transmit(mode,step,target,work):
             expected.append(('sync',step-1))
-        if role=='worker' and (step==origin(mode)+1 or _version(mode,step)!=_version(mode,step-1)):
-            expected.append(('sync',_version(mode,step)))
+        if role=='worker' and (step==origin(mode)+1 or _version(mode,step,work)!=_version(mode,step-1,work)):
+            expected.append(('sync',_version(mode,step,work)))
         expected.extend([(kind, step)] * (4 if role == 'actor' else 1))
     _check([(r['event'], r.get('step', r.get('version'))) for r in rows] == expected,
            'wrong number or order of synchronizations or phases')
@@ -269,10 +269,10 @@ def _weighted(rows):
     return result
 
 
-def _verify_update(row, batch, source, mode, rank, step, index, balanced=False):
+def _verify_update(row, batch, source, mode, rank, step, index, balanced=False, work=None):
     before = 4 * (step - 1) + index
     _check(row['index'] == index and row['actor_version'] == step - 1 and
-           row['behavior_version'] == _version(mode, step) and
+           row['behavior_version'] == _version(mode, step, work) and
            (row['adam_before'], row['adam_after']) == (before, before + 1) and
            row['start_ns'] <= row['last_micro_ns'] <= row['end_ns'], 'invalid actor clock')
     _check(('exchange' in batch) == balanced, 'unexpected exchange mode')
@@ -314,7 +314,7 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
     _check(all(len(b) == 4*len(steps) for b in compact), 'incorrect number of compact batches')
     cycles = []
     for step, native in enumerate(steps,start+1):
-        behavior = _version(mode, step)
+        behavior = _version(mode, step, work)
         gen = [x for stream in workers for x in stream if x.get('step') == step]
         _check(len(gen) == 4 and all(x['version'] == behavior and x['requests'] == 1024 for x in gen),
                'inconsistent rollout versions or counts')
@@ -323,7 +323,7 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
         for u in range(4):
             part = [stream[u] for stream in per_rank]
             for r, row in enumerate(part):
-                _verify_update(row, compact[r][4 * (step - start - 1) + u], draws[step, r], mode, r, step, u, balanced)
+                _verify_update(row, compact[r][4 * (step - start - 1) + u], draws[step, r], mode, r, step, u, balanced, work)
             if balanced:
                 from .balance import verify
                 group = [v[4*(step-start-1)+u] for v in compact]
@@ -347,7 +347,7 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
                            generate_start_ns=min(x['start_ns'] for x in gen),
                            generate_end_ns=max(x['end_ns'] for x in gen)))
     return dict(valid=True, errors=[], mode=mode, cycles=cycles,
-                sync_versions=sorted({_version(mode,s)for s in range(start+1,target+1)}),
+                sync_versions=sorted({_version(mode,s,work)for s in range(start+1,target+1)}),
                 clock='time.time_ns', log_sha256=hashes)
 
 
