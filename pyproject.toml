@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "accerl"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+runtime = ["ray", "torch", "tensorboard", "deepspeed"]
+pi05 = ["openpi", "ray", "torch", "tensorboard", "deepspeed"]
+test = ["pytest"]
+
+[project.scripts]
+accerl-train = "accerl.cli.train:main"
+
+[tool.setuptools.package-data]
+accerl = ["configs/*.toml"]
