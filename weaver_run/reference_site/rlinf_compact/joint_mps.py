@@ -6,6 +6,7 @@ import subprocess
 import time
 
 from .interference import _write, PARTIES
+from .variants import MID_REFRESH_DATA
 from .static_probe import _check, _read, _snapshot, _clients, _birth
 
 
@@ -27,7 +28,12 @@ def _register(obj,role,step=9):
           start_ns=time.monotonic_ns()))
 
 
-def observe(cls,key,*,series=False):
+def _windows(target, refresh=False):
+    _check(type(target)is int and target in (9,11,13) and type(refresh)is bool,'invalid overlap plan')
+    return [s for s in range(9,target+1) if not (refresh and s==MID_REFRESH_DATA)]
+
+
+def observe(cls,key,*,series=False,refresh=False):
     # These hooks only run after initialization or reload, never on CPU admission.
     _check(key in ('actor','worker') and not hasattr(cls,'_weaver_mps_peer'),'wrong peer')
     if key=='actor':
@@ -35,7 +41,7 @@ def observe(cls,key,*,series=False):
         @wraps(original)
         def call(self,*args,**kwargs):
             step=int(self.version)+2
-            if step<=(self.cfg.runner.max_steps if series else 9):_register(self,'actor',step)
+            if step in _windows(int(self.cfg.runner.max_steps) if series else 9,refresh):_register(self,'actor',step)
             return original(self,*args,**kwargs)
         cls._order_training_batch=call
     else:
@@ -43,18 +49,20 @@ def observe(cls,key,*,series=False):
         @wraps(original)
         async def generate(self,*args,**kwargs):
             step=int(self.global_step)+1
-            if step>=9 and (series or step==9):_register(self,'infer',step)
+            if step in _windows(int(self.cfg.runner.max_steps) if series else 9,refresh):_register(self,'infer',step)
             return await original(self,*args,**kwargs)
         cls.generate_one_step=generate
     cls._weaver_mps_peer=key
 
 
-def _verify(folder,proof,target=9):
+def _verify(folder,proof,target=9,*,refresh=False):
     _check(type(target)is int and target in (9,11,13),'MPS window count')
-    tags={_prefix(i)+phase for i in range(9,target+1)for phase in ('early','late')}
+    steps=_windows(target,refresh)
+    tags={_prefix(i)+phase for i in steps for phase in ('early','late')}
     _check(set(proof)==tags,'incomplete MPS registration')
     stop=0
-    for i in range(9,target+1):
+    if refresh:_check(not any(folder.glob(f'd{MID_REFRESH_DATA}-*.ready')), 'unexpected D11 overlap client')
+    for i in steps:
         prefix=_prefix(i)
         a,b=proof[prefix+'early'],proof[prefix+'late']
         _check(a['start_ns']>stop and a['workers']==proof['early']['workers'],'changed or stale MPS client')
@@ -79,8 +87,9 @@ def _verify_window(folder,rollout_step,prefix,a,b):
                'MPS registration outside concurrent peer intervals')
 
 
-def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None):
+def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None,refresh=False):
     proof={}
+    windows=_windows(target,refresh)
     _check(type(target)is int and target in (9,11,13),'MPS window count')
     next_check=0.
     attempts=0
@@ -88,7 +97,7 @@ def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None):
         now=time.monotonic()
         if now>=deadline:raise TimeoutError('MPS training deadline')
         if folder.exists():_check(folder.resolve(strict=True)==folder,'redirected MPS evidence')
-        step=9+len(proof)//2
+        step=windows[len(proof)//2] if len(proof)//2<len(windows) else target+1
         prefix=_prefix(step)
         paths={p:folder/f'{prefix}{p[0]}-{p[1]}.ready'for p in PARTIES}
         if step<=target and all(f.is_file()for f in paths.values()):
@@ -115,5 +124,5 @@ def monitor(child,folder,short,auth,retries,deadline,target=9,*,caps=None):
         except subprocess.TimeoutExpired:pass
     if child.returncode:
         raise subprocess.CalledProcessError(child.returncode,child.args)
-    _verify(folder,proof,target)
+    _verify(folder,proof,target,refresh=refresh)
     return proof

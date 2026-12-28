@@ -223,11 +223,12 @@ def series_points(p):
     require(runner['valid'] and trace['valid'] and runner['series_end']==p['target_step'] and
             len(p['per_step'])==len(runner['cycles'])==len(trace['cycles'])==p['target_step']-7,
             'incomplete multi-round execution')
-    fresh=control.variants.protocol(mode)==control.variants.FRESH
+    from weaver_run.reference_site.rlinf_compact.lag_runner import _version as rollout_version
+    protocol=control.variants.protocol(mode)
     points=[]
     last=runner['start_ns']
     for i,(item,row,d)in enumerate(zip(p['per_step'],runner['cycles'],trace['cycles'],strict=True),8):
-        behavior=i-1 if fresh or i==8 else i-2
+        behavior=rollout_version(protocol,i)
         distance=4*(i-1-behavior)
         ck=item['checkpoint']
         require(item['step']==row['step']==d['step']==i and row['end_ns']>last and
@@ -595,6 +596,8 @@ def execute(root,ev,host,p,record,temp=None):
             receipt.update(dynamic_infer_sms=[24,48,78],progress_control='per_window')
             receipt['actor_feedback']=dict(apply=True,sm=56,cache_policy='overlap_transition_pressure',
                 budget=mode==control.variants.SPAN_BUDGET)
+            if mode==control.variants.SPAN_REFRESH3:
+                receipt['actor_feedback']['fresh_data_steps']=[s for s in (8,11) if s<=p['target_step']]
         if mode==control.variants.FIXED56:
             receipt['actor_feedback']=dict(apply=True,sm=56,policy='fixed56_until_local_D9_end')
         if mode in control.variants.ACTOR_FEEDBACK:

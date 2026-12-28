@@ -47,7 +47,7 @@ class ShareTests(unittest.TestCase):
             self.assertIn(mode,v.EXPORT)
             self.assertEqual(mode in v.SERIES,mode in v.SPAN_SHARED)
             self.assertIn(mode,v.MPS & v.BALANCE & v.LIVE)
-            self.assertEqual(v.protocol(mode),v.PREFETCH)
+            self.assertEqual(v.protocol(mode),v.REFRESH3 if mode==v.SPAN_REFRESH3 else v.PREFETCH)
             static=mode in (v.STATIC_FULL,v.STATIC_FULL.removesuffix('-export')+'-sgo-export',
                             v.PAIR_FULL,v.PAIR_STATIC,v.FIXED56,v.SPAN_STATIC)
             self.assertEqual(caps==(100,100),mode in v.PACED or mode in v.SPAN_DYNAMIC or static)

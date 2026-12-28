@@ -1,7 +1,8 @@
 """Bounded four-GPU GRPO pipeline. Original D8/D9 trials stay two rounds.
 
 In a longer opt-in series, D8 always uses v7. Dk uses v(k-1) for fresh,
-v(k-2) otherwise. Only prefetch overlaps generation with the prior update.
+v(k-2) for the fixed-lag arms. REFRESH3 restarts from the latest policy at D11.
+Only prefetched data overlaps generation with the prior update.
 Every weight transfer waits for all workers to finish the preceding rollout.
 """
 from contextlib import contextmanager
@@ -10,11 +11,9 @@ import json
 from pathlib import Path
 import time
 
+from .variants import FRESH, DELAY, PREFETCH, REFRESH3, MID_REFRESH_DATA
 
-FRESH = 'spatial10-seed-fresh4'
-DELAY = 'spatial10-seed-delay4'
-PREFETCH = 'spatial10-seed-prefetch4'
-MODES = (FRESH, DELAY, PREFETCH)
+MODES = (FRESH, DELAY, PREFETCH, REFRESH3)
 
 
 def _check(ok, why):
@@ -33,14 +32,23 @@ def _write(path, row):
         json.dump(row, stream, allow_nan=False)
 
 
+def fresh(mode, step):
+    """The extra refresh can only occur at D11 in the bounded S8--S13 range."""
+    return step == 8 or mode == FRESH or (mode == REFRESH3 and step == MID_REFRESH_DATA)
+
+
+def prefetched(mode, data_step):
+    return mode in (PREFETCH, REFRESH3) and not fresh(mode, data_step)
+
+
 def _version(mode, step):
-    return step-1 if mode == FRESH else max(7,step-2)
+    return step - 1 if fresh(mode, step) else step - 2
 
 
 def _transmit(mode, step, end):
-    # D8 publishes immediately. Stale controls reuse v7 once, then publish
-    # v(k-1) for D(k+1) *after* Dk was consumed and *before* training Ak.
-    return step == 8 or mode == FRESH or step < end
+    # Publish current weights for this step, or after consuming Dk if D(k+1)
+    # needs them. A fresh generation shares its version with its next prefetch.
+    return fresh(mode, step) or (step < end and not fresh(mode, step+1))
 
 
 @contextmanager
@@ -137,7 +145,8 @@ def _run(runner, mode, series=False):
             row['sync_start_ns']=time.monotonic_ns()
             runner.update_rollout_weights()
             row['sync_end_ns']=time.monotonic_ns()
-        after = mode!=FRESH and 8<step<end
+        after = row['transmitted'] and not fresh(mode, step)
+        _check((pending is not None) == prefetched(mode, step), 'unexpected pending generation')
         with runner.timer('step', trace_args={'step_idx': index}):
             # The Actor already holds the next policy. Never overwrite a
             # pending rollout's weights while that version is still in use.
@@ -161,7 +170,7 @@ def _run(runner, mode, series=False):
                 with runner.timer('sync_weights'):transmit()
             with runner.timer('cal_adv_and_returns'):
                 rm = runner.actor.compute_advantages_and_returns().wait()
-            if mode == PREFETCH and step < end:
+            if step < end and prefetched(mode, step+1):
                 pending = _launch(runner,step+1)
             with runner.timer('actor_training'):
                 row['train_ns'] = time.monotonic_ns()
@@ -233,7 +242,7 @@ def evidence(work, mode, *, series_end=None):
                    <= cycle['train_ns'] < cycle['trained_ns'] <= cycle['end_ns'], 'driver phase order')
             if series_end is not None:
                 if cycle['transmitted']:
-                    left,right=(('start_ns','dispatch_ns') if step==8 or mode==FRESH
+                    left,right=(('start_ns','dispatch_ns') if fresh(mode,step)
                                 else ('collected_ns','train_ns'))
                     _check(cycle[left]<=cycle['sync_start_ns']<cycle['sync_end_ns']<=cycle[right],
                            'weight transfer raced rollout or training')
@@ -245,7 +254,7 @@ def evidence(work, mode, *, series_end=None):
                            'checkpoint outside update boundary')
                 else:
                     _check('save_start_ns'not in cycle and 'save_end_ns'not in cycle,'extra checkpoint')
-            if previous and mode == PREFETCH:
+            if previous and prefetched(mode,step):
                 _check(max(previous['collected_ns'],previous.get('sync_end_ns',0)) <=
                        cycle['dispatch_ns'] <= previous['train_ns'],'prefetch before publication or after training')
             else:
@@ -272,7 +281,7 @@ def evidence(work, mode, *, series_end=None):
             spans = [[max(x,u),min(y,v)]for x,y in _union(a)for u,v in _union(b)if max(x,u)<min(y,v)]
             duration=sum(y-x for x,y in spans)/1e9
             all_peers=max(0,min(r['end_ns']for r in a+b)-max(r['start_ns']for r in a+b))/1e9
-            _check((all_peers>0 if mode==PREFETCH else duration==0),'unexpected overlap')
+            _check((all_peers>0 if prefetched(mode,step) else duration==0),'unexpected overlap')
             intervals.extend(spans)
             windows.append(dict(rollout_step=step,actor_step=step-1,overlap_s=duration,
                                 all_peers_overlap_s=all_peers))

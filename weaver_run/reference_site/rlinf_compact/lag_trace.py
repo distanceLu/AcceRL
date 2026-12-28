@@ -13,8 +13,7 @@ from pathlib import Path
 import time
 
 
-FRESH = 'spatial10-seed-fresh4'
-MODES = {FRESH, 'spatial10-seed-delay4', 'spatial10-seed-prefetch4'}
+from .lag_runner import FRESH, REFRESH3, MODES, _transmit, _version as expected_version
 
 
 def _check(ok, why):
@@ -24,7 +23,7 @@ def _check(ok, why):
 
 def _version(mode, step):
     _check(mode in MODES and type(step) is int and 8 <= step <= 13, 'unknown mode or data step')
-    return step - 1 if mode == FRESH else max(7,step-2)
+    return expected_version(mode,step)
 
 
 def _write(worker, role, mode, row):
@@ -225,9 +224,9 @@ def _events(work, role, mode, rank, hashes, target=9):
     for step in range(8,target+1):
         # Actor publishes v(k-1) before updating Ak. A lagged worker applies
         # it after finishing Dk, so the worker-side record precedes D(k+1).
-        if role=='actor' and (step==8 or mode==FRESH or step<target):
+        if role=='actor' and _transmit(mode,step,target):
             expected.append(('sync',step-1))
-        if role=='worker' and (step==8 or mode==FRESH or step>9):
+        if role=='worker' and (step==8 or _version(mode,step)!=_version(mode,step-1)):
             expected.append(('sync',_version(mode,step)))
         expected.extend([(kind, step)] * (4 if role == 'actor' else 1))
     _check([(r['event'], r.get('step', r.get('version'))) for r in rows] == expected,
@@ -346,7 +345,7 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
                            generate_start_ns=min(x['start_ns'] for x in gen),
                            generate_end_ns=max(x['end_ns'] for x in gen)))
     return dict(valid=True, errors=[], mode=mode, cycles=cycles,
-                sync_versions=list(range(7,target if mode==FRESH else target-1)),
+                sync_versions=sorted({_version(mode,s)for s in range(8,target+1)}),
                 clock='time.time_ns', log_sha256=hashes)
 
 

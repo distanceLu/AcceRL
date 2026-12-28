@@ -31,7 +31,7 @@ def encoded(z):
     return json.dumps(z,allow_nan=False,separators=(',',':'))+'\n'
 
 
-def simulate(w,enabled,seed=401,end=13):
+def simulate(w,enabled,seed=401,end=13,*,refresh=False):
     t=w/'timeline'
     for name in ('timeline','groups','seeded_rollout','lag_runner'):(w/name).mkdir()
     log={};messages={};clock=Clock()
@@ -39,7 +39,7 @@ def simulate(w,enabled,seed=401,end=13):
     def get(folder,role,r):return messages.get((folder,role,r))
     def save(k,data):(w/k).write_text(''.join(map(encoded,data)),encoding='utf8')
     def span(key,r,s,start,stop):
-        x=dict(role=key,rank=r,step=s,start_ns=start,end_ns=stop,version=s-1 if key=='actor'else max(7,s-2))
+        x=dict(role=key,rank=r,step=s,start_ns=start,end_ns=stop,version=s-1 if key=='actor'or (refresh and s==11)else max(7,s-2))
         (w/f'lag_runner/{key}-{r}-{s}.json').write_text(encoded(x))
     def complete(s):
         for r in range(4):
@@ -61,16 +61,17 @@ def simulate(w,enabled,seed=401,end=13):
             log[f'infer{r}.jsonl']=[];log[f'actor{r}.jsonl']=[]
             a=object.__new__(h.Actor)
             a.root=t;a.rank=r;a.end=end;a.current=7;a.seed=seed;a.enabled=enabled
-            a.previous_width=78;a.preparation_ns=1
+            a.previous_width=78;a.preparation_ns=1;a.refresh=refresh
             act.append(a)
-            inf.append(h.Rollout(t,r,seed,end))
+            inf.append(h.Rollout(t,r,seed,end,refresh=refresh))
 
         def infer(s,r,j):
             seq=(s-8)*1024+j
             wave,chunk=order[j]
             z=dict(seq=seq,source=r,step=s,wave=wave,chunk=chunk,active=max(1,16-chunk//4),start_ns=clock())
             if s>8:
-                _,z['gate']=inf[r].run(wave,chunk,z['active'],lambda:None)
+                _,gate=inf[r].run(wave,chunk,z['active'],lambda:None)
+                if gate is not None:z['gate']=gate
             z['end_ns']=clock()
             z['predict_ns']=z['end_ns']-z['start_ns']
             inf[r].finish(z)
@@ -84,7 +85,7 @@ def simulate(w,enabled,seed=401,end=13):
             sm=note['rule']['selected']
             last=i==n-1
             z=dict(seq=seq,step=s,update=u,micro=i,last=last,actor_lane=note)
-            if s!=end:z['publish']=a.publish(rec,u,i,n,sm)
+            if a.rules is not None:z['publish']=a.publish(rec,u,i,n,sm)
             z['start_ns']=clock()
             c=None
             if sm!=a.previous_width:
@@ -96,7 +97,7 @@ def simulate(w,enabled,seed=401,end=13):
             clock.ns+=(50000 if sm==56 else 20000)
             z['end_ns']=clock()
             rows.append(z)
-            if s!=end and u==3 and last:
+            if a.rules is not None and u==3 and last:
                 rec.index+=1
                 a.publish(rec,3,n,n)
 
@@ -109,6 +110,17 @@ def simulate(w,enabled,seed=401,end=13):
         for s in range(8,end):
             n={8:25,9:24,10:31,11:18,12:26}[s]
             start=clock()
+            if refresh and s==10:
+                for k in range(4*n):
+                    for r in range(4):actor(s,r,k,n)
+                for r in range(4):span('actor',r,s,start,clock())
+                start=clock()
+                for j in range(1024):
+                    clock.ns+=10**6
+                    for r in range(4):infer(s+1,r,j)
+                for r in range(4):span('worker',r,s+1,start,clock())
+                complete(s+1)
+                continue
             for j in range(1024):
                 clock.ns+=10**6
                 for r in range(4):infer(s+1,r,j)

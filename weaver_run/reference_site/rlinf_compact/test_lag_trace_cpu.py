@@ -79,7 +79,7 @@ async def fixture(work, mode, end=9):
                              state={p: {'step': torch.tensor(28.)} for p in range(2)})
         for step in range(8,end+1):
             actor.version = worker.global_step = step - 1
-            if step == 8 or mode == lag.FRESH:
+            if step==8 or mode==lag.FRESH or (mode==lag.REFRESH3 and step==11):
                 assert await actor.sync_model_to_rollout() == step - 1
                 await worker.sync_model_from_actor()
             lp = -torch.arange(16384 * 56, dtype=torch.float32).reshape(16384, 56) - step - 100 * r
@@ -89,7 +89,7 @@ async def fixture(work, mode, end=9):
             mask.view(4, 4096, 8)[:, -33, :r+1] = True
             actor.rollout_batches = [dict(prev_logprobs=lp, versions=torch.full_like(lp, worker.version),
                                           loss_mask=mask)]
-            if mode!=lag.FRESH and 8<step<end:
+            if mode!=lag.FRESH and 8<step<end and not (mode==lag.REFRESH3 and step in (10,11)):
                 # Consume Dk completely before transferring v(k-1) for D(k+1).
                 assert await actor.sync_model_to_rollout() == step-1
                 await worker.sync_model_from_actor()
@@ -176,9 +176,9 @@ class LagTest(unittest.TestCase):
                 steps=asyncio.run(fixture(work,mode,13))
                 report=lag.evidence(work,steps,mode,series_end=13)
                 self.assertTrue(report['valid'],report['errors'])
-                self.assertEqual(report['sync_versions'],list(range(7,13 if mode==lag.FRESH else 12)))
+                self.assertEqual(report['sync_versions'],[7,8,10,11] if mode==lag.REFRESH3 else list(range(7,13 if mode==lag.FRESH else 12)))
                 for step,row in enumerate(report['cycles'],8):
-                    age=0 if mode==lag.FRESH or step==8 else 4
+                    age=0 if mode==lag.FRESH or step==8 or (mode==lag.REFRESH3 and step==11) else 4
                     self.assertEqual(row['lags'],[age+j for j in range(4)])
                     self.assertEqual(row['behavior_version'],step-1-age//4)
                 self.assertFalse(lag.evidence(work,steps,mode)['valid'])

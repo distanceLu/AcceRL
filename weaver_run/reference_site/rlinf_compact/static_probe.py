@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 
 from .interference import MPS100, PARTIES as PEERS
-from .variants import EXPORT,MPS,SERIES,SHARE
+from .variants import EXPORT,MPS,SERIES,SHARE,SPAN_REFRESH3
 
 CONCURRENT = ('E2a','E2b')
 
@@ -333,7 +333,8 @@ def run(work,prefix,argv,env,*,log,timeout,mode=MPS100):
             else:
                 from .joint_mps import monitor
                 target=_read(work.parent/'experiment.json')['settings']['target_step']if mode in SERIES else 9
-                proof = monitor(child,folder,short,auth,retries,deadline,target,caps=caps)
+                proof = monitor(child,folder,short,auth,retries,deadline,target,caps=caps,
+                                refresh=mode==SPAN_REFRESH3)
         finally:
             # Only the subprocess we created. Never signal a server or client
             # selected from the MPS control listing.

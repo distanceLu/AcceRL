@@ -103,7 +103,8 @@ class JointTests(unittest.TestCase):
             self.assertEqual(name in variants.MPS,'-mps' in name)
             self.assertEqual(name in variants.LIVE,'-live' in name)
             self.assertEqual(name in variants.BALANCE,'-balance' in name)
-            if name in variants.MPS:self.assertEqual(base,run.PREFETCH)
+            if name in variants.MPS:
+                self.assertEqual(base,run.REFRESH3 if name==variants.SPAN_REFRESH3 else run.PREFETCH)
 
     def test_snapshot_has_to_be_inside_real_workers(self):
         with TemporaryDirectory() as tmp:

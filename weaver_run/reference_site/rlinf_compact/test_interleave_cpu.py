@@ -26,7 +26,10 @@ class Interleave(TestCase):
             if mode in v.PAIR_MPS:
                 self.assertEqual(v.SHARE[mode],(100,100))
                 self.assertNotIn(mode,v.REDIRECT)
-            self.assertEqual(v.protocol(mode),v.protocol(ref))
+            if mode==v.SPAN_REFRESH3:
+                self.assertEqual((v.protocol(mode),v.protocol(ref)),(v.REFRESH3,v.PREFETCH))
+            else:
+                self.assertEqual(v.protocol(mode),v.protocol(ref))
             self.assertTrue(mode in v.EXPORT and mode in v.LIVE and mode in v.BALANCE)
 
     def test_reorder_before_original_accumulator(self):

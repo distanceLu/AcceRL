@@ -2,6 +2,9 @@
 FRESH = 'spatial10-seed-fresh4'
 DELAY = 'spatial10-seed-delay4'
 PREFETCH = 'spatial10-seed-prefetch4'
+# Six-step treatment: admit at most two stale generations after a fresh one.
+REFRESH3 = PREFETCH + '-refresh3'
+MID_REFRESH_DATA = 11   # D8 is the first fresh step, D11 starts a second three-step block.
 # Base runner, use the existing MPS service, limit OFT to live slots, balance Actor.
 EXPERIMENTS = {
     PREFETCH+'-mps':              (PREFETCH, True, False, False),
@@ -155,7 +158,8 @@ SPAN_FRESH=FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SERIAL=DELAY+'-live-balance-interleave-span-sgo-export'
 SPAN_REACTIVE=_PAIR+'-span-reactive-sgo-export'
 SPAN_BUDGET=_PAIR+'-span-budget-sgo-export'
-SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET}
+SPAN_REFRESH3=_PAIR+'-span-refresh3-sgo-export'
+SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3}
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
 SPAN={SPAN_SERIAL,SPAN_FRESH,*SPAN_SHARED}
 for _name in sorted(SPAN):
@@ -180,6 +184,9 @@ END_FRAME = {CALIBRATE, *REPLAYS, *FRAME_SERIES}
 
 
 def protocol(name):
+    # The refresh variant keeps the same physical layout and export recipe.
+    # Its driver and provenance checks must agree on the extra D11 barrier.
+    if name==SPAN_REFRESH3:return REFRESH3
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name
 
 

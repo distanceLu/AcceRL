@@ -10,13 +10,13 @@ from . import horizon as h
 
 class HorizonTests(unittest.TestCase):
     def test_aligned_windows_and_programs(self):
-        self.assertEqual(v.SPAN_DYNAMIC,{v.SPAN_REACTIVE,v.SPAN_BUDGET})
+        self.assertEqual(v.SPAN_DYNAMIC,{v.SPAN_REACTIVE,v.SPAN_BUDGET,v.SPAN_REFRESH3})
         for mode in sorted(v.SPAN_DYNAMIC):
             self.assertIn(mode,v.SPAN_SHARED & v.PAIR_MPS & v.SPAN)
             self.assertIn(mode,v.SERIES)
             self.assertIn(mode,v.EXPORT)
             self.assertEqual(v.sharding(mode),'shard_grad_op')
-            self.assertEqual(v.protocol(mode),v.PREFETCH)
+            self.assertEqual(v.protocol(mode),v.REFRESH3 if mode==v.SPAN_REFRESH3 else v.PREFETCH)
             self.assertNotIn(mode,v.PACED|v.END_FRAME|set(v.REDIRECT))
             self.assertEqual(v.SHARE[mode],(100,100))
         for n in range(9,14):

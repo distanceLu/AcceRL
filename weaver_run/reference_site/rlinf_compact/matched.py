@@ -250,7 +250,8 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
             from .joint_mps import observe
-            observe(cls,key,series=mode in SERIES)
+            from .variants import SPAN_REFRESH3
+            observe(cls,key,series=mode in SERIES,refresh=mode==SPAN_REFRESH3)
         if mode in SHARE:
             from . import coexist
             coexist.install(cls,key,mode)

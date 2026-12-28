@@ -37,7 +37,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
     cfg = NS(runner=Config(save_interval=2 if end>9 else 9, max_steps=end,
                            val_check_interval=-1, logger=NS(log_path=str(root/'results'))))
     barrier, started = Barrier(8), Event()
-    pre = mode == lag.PREFETCH
+    pre = mode in (lag.PREFETCH,lag.REFRESH3)
 
     class Peer:
         def __init__(self, rank):
@@ -47,7 +47,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
     class Worker(Peer):
         async def generate(self, **kw):
             assert kw == dict(input_channel='Rollout', output_channel='Env', actor_channel='Actor')
-            if pre and self.global_step >= 8:
+            if pre and self.global_step>=8 and not (mode==lag.REFRESH3 and self.global_step==10):
                 if not actor_first:
                     started.set()
                 barrier.wait(timeout=4)
@@ -57,7 +57,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
 
     class Actor(Peer):
         def run_training(self):
-            if pre and self.version < end-1:
+            if pre and self.version<end-1 and not (mode==lag.REFRESH3 and self.version==9):
                 if actor_first:
                     started.set()
                 barrier.wait(timeout=4)
@@ -208,14 +208,14 @@ class LagRunner(unittest.TestCase):
                     self.assertTrue(report['valid'],report)
                     self.assertEqual(r.logs,list(range(7,end)))
                     self.assertEqual(r.saves,list(range(9,end+1,2)))
-                    expected=[s-1 if mode==lag.FRESH else max(7,s-2)for s in range(8,end+1)]
+                    expected=[s-1 if mode==lag.FRESH or (mode==lag.REFRESH3 and s==11) else max(7,s-2)for s in range(8,end+1)]
                     self.assertEqual(r.received,[[i]*4 for i in expected])
                     self.assertEqual(r.syncs,sorted(set(expected)))
-                    self.assertEqual(report['all_peers_overlap_s']>0,mode==lag.PREFETCH)
+                    self.assertEqual(report['all_peers_overlap_s']>0,mode in (lag.PREFETCH,lag.REFRESH3))
                     self.assertEqual(len(report['windows']),end-8)
                     for i,window in enumerate(report['windows'],9):
                         self.assertEqual(window['rollout_step'],i)
-                        self.assertEqual(window['all_peers_overlap_s']>0,mode==lag.PREFETCH)
+                        self.assertEqual(window['all_peers_overlap_s']>0,mode==lag.PREFETCH or (mode==lag.REFRESH3 and i!=11))
                     self.assertEqual(len(report['workers']),8*(end-7))
                     self.assertFalse(lag.evidence(folder,mode)['valid'])
                     self.assertFalse(lag.evidence(folder,mode,series_end=10)['valid'])

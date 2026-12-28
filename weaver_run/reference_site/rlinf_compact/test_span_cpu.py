@@ -28,7 +28,7 @@ class Span(TestCase):
         self.assertEqual(v.SHARE[v.SPAN_STATIC],(100,100))
         for m in v.SPAN:
             self.assertIn(m,set(v.EXPORT)&set(v.SERIES)&v.LIVE&v.BALANCE&set(v.INTERLEAVE))
-            self.assertEqual(m in v.MPS,v.protocol(m)==v.PREFETCH)
+            self.assertEqual(m in v.MPS,v.protocol(m)in (v.PREFETCH,v.REFRESH3))
             self.assertNotIn(m,set(v.REDIRECT)|v.END_FRAME)
             self.assertEqual(q.TIMEOUT_BY_MODE[m],36000)
             self.assertEqual(r.control.MODES[m],('compact','shard_grad_op'))
