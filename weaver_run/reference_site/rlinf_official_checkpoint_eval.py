@@ -104,7 +104,9 @@ def source_details(label, step, host):
     require(weights.resolve(strict=True) == weights and weights.is_file(), 'missing or redirected weights')
     extra={}
     if source['mode'] in resume.control.variants.EXPORT:
-        require((step==9 or (source['mode']in resume.control.variants.SPAN and step in (11,13)))
+        origin=resume.control.variants.origin(resume.control.variants.protocol(source['mode']))
+        require(source['source_step']==origin and resume.control.variants.valid_end(origin,step)
+                and (step==origin+2 or source['mode'] in resume.control.variants.SPAN)
                 and saved and source['report']['evaluation_only'],'frozen export scope')
         extra['evaluation_proof']={k:saved[k]for k in ('metadata_sha256','dcp_shards','counter_sha256')}
         if 'window_diagnostics_replay'in source:
@@ -156,7 +158,9 @@ def inspect_cpu(work, provenance, decoder):
         require((proof is not None)==(provenance.get('source_mode') in resume.control.variants.EXPORT),
                 'frozen proof not applicable')
         saved = resume.inspect_step(weights.parents[2], ev.model_dir(t.SFT), provenance['target_step'], full=True,
-                                    **({'proof':proof} if proof is not None else {}))
+                                    **({'proof':proof, 'origin':resume.control.variants.origin(
+                                        resume.control.variants.protocol(provenance['source_mode']))}
+                                       if proof is not None else {}))
         result = dict(checkpoint=saved, protocols=status)
         if provenance['source_evidence_retry']:
             train_dir = ev.HOME/'experiments'/provenance['source_label']/'train1'

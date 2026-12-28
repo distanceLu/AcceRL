@@ -13,7 +13,8 @@ from pathlib import Path
 import time
 
 
-from .lag_runner import FRESH, REFRESH3, MODES, _transmit, _version as expected_version
+from .lag_runner import (FRESH, REFRESH3, MODES, WARM_MODES, SFT_FRESH,
+                         origin, valid_end, _transmit, _version as expected_version)
 
 
 def _check(ok, why):
@@ -22,7 +23,7 @@ def _check(ok, why):
 
 
 def _version(mode, step):
-    _check(mode in MODES and type(step) is int and 8 <= step <= 13, 'unknown mode or data step')
+    _check(mode in MODES and type(step) is int and origin(mode)<step<=origin(mode)+6, 'unknown mode or data step')
     return expected_version(mode,step)
 
 
@@ -143,7 +144,7 @@ def _ordered(actor, mode, original, args, kwargs):
     ids = _cpu(actor._weaver_row_ids)
     shuffled = _cpu(pool['prev_logprobs'])
     mask = _cpu(pool['loss_mask'])
-    _check(actor._training_round == step - 7 and np.array_equal(shuffled, raw[ids])
+    _check(actor._training_round == step - origin(mode) and np.array_equal(shuffled, raw[ids])
            and mask.shape == (16384, 8) and mask.dtype == np.bool_, 'shuffle changed logp or mask')
     batches = []
     for index in range(4):
@@ -221,12 +222,12 @@ def _events(work, role, mode, rank, hashes, target=9):
     rows = _read(work / 'lag' / f'{role}{rank}.jsonl', hashes)
     kind = 'update' if role == 'actor' else 'generate'
     expected = []
-    for step in range(8,target+1):
+    for step in range(origin(mode)+1,target+1):
         # Actor publishes v(k-1) before updating Ak. A lagged worker applies
         # it after finishing Dk, so the worker-side record precedes D(k+1).
         if role=='actor' and _transmit(mode,step,target):
             expected.append(('sync',step-1))
-        if role=='worker' and (step==8 or _version(mode,step)!=_version(mode,step-1)):
+        if role=='worker' and (step==origin(mode)+1 or _version(mode,step)!=_version(mode,step-1)):
             expected.append(('sync',_version(mode,step)))
         expected.extend([(kind, step)] * (4 if role == 'actor' else 1))
     _check([(r['event'], r.get('step', r.get('version'))) for r in rows] == expected,
@@ -239,11 +240,11 @@ def _events(work, role, mode, rank, hashes, target=9):
     return rows
 
 
-def _draws(work, hashes, target=9):
+def _draws(work, hashes, target=9, *, start=7):
     table = {}
     for rank in range(4):
         source = _read(work / 'seeded_rollout' / f'rank{rank}.jsonl', hashes)
-        _check([x['step'] for x in source] == list(range(8,target+1)), 'missing behavior receipts')
+        _check([x['step'] for x in source] == list(range(start+1,target+1)), 'missing behavior receipts')
         for row in source:
             _check(row['rank'] == rank and row['complete'] is True and len(row['draws']) == 1024,
                    'missing behavior requests')
@@ -254,7 +255,7 @@ def _draws(work, hashes, target=9):
     # The trained source is the env rank, not necessarily the inference worker
     # rank. Compare all 16x64 request digests in their original epoch order.
     return {(step, rank): ''.join(table[step, rank, e, c] for e in range(16) for c in range(64))
-            for step in range(8,target+1) for rank in range(4)}
+            for step in range(start+1,target+1) for rank in range(4)}
 
 
 def _weighted(rows):
@@ -286,7 +287,7 @@ def _verify_update(row, batch, source, mode, rank, step, index, balanced=False):
            batch['valid_actions'] == after_exchange['actions'] and
            len(row['valid_logp_sha256']) == 64, 'behavior logp changed')
     _check((batch['rank'], batch['training_round'], batch['index'], batch['original_rows']) ==
-           (rank, step - 7, index, 4096) and
+           (rank, step - origin(mode), index, 4096) and
            all(row[k] == batch[k] for k in ('old_logp_sha256', 'order_sha256', 'mask_sha256')),
            'actor partition or probability mismatch')
     micro = row['micro']
@@ -301,17 +302,18 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
     """CPU-only validation, returning per-update and per-step token means."""
     work = Path(work)
     target=9 if series_end is None else series_end
-    _check(mode in MODES and type(target)is int and target in (9,11,13) and
-           [x['step'] for x in steps]==list(range(8,target+1)), 'missing or unexpected outer step')
+    start=origin(mode)
+    _check(mode in MODES and valid_end(start,target) and
+           [x['step'] for x in steps]==list(range(start+1,target+1)), 'missing or unexpected outer step')
     hashes = {}
-    draws = _draws(work, hashes, target)
+    draws = _draws(work, hashes, target, start=start)
     actor = [_events(work, 'actor', mode, r, hashes, target) for r in range(4)]
     workers = [_events(work, 'worker', mode, r, hashes, target) for r in range(4)]
     compact = [[x for x in _read(work / 'compact' / f'rank{r}.jsonl', hashes)
                 if x['event'] == 'batch'] for r in range(4)]
     _check(all(len(b) == 4*len(steps) for b in compact), 'incorrect number of compact batches')
     cycles = []
-    for step, native in enumerate(steps,8):
+    for step, native in enumerate(steps,start+1):
         behavior = _version(mode, step)
         gen = [x for stream in workers for x in stream if x.get('step') == step]
         _check(len(gen) == 4 and all(x['version'] == behavior and x['requests'] == 1024 for x in gen),
@@ -321,10 +323,10 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
         for u in range(4):
             part = [stream[u] for stream in per_rank]
             for r, row in enumerate(part):
-                _verify_update(row, compact[r][4 * (step - 8) + u], draws[step, r], mode, r, step, u, balanced)
+                _verify_update(row, compact[r][4 * (step - start - 1) + u], draws[step, r], mode, r, step, u, balanced)
             if balanced:
                 from .balance import verify
-                group = [v[4*(step-8)+u] for v in compact]
+                group = [v[4*(step-start-1)+u] for v in compact]
                 verify([v['exchange'] for v in group], [v['selected_rows'] for v in group], group[0]['physical_rows'])
             _check(len({len(x['micro']) for x in part}) == 1, 'rank microbatch counts differ')
             before = part[0]['adam_before']
@@ -345,7 +347,7 @@ def _audit(work, steps, mode, balanced=False, series_end=None):
                            generate_start_ns=min(x['start_ns'] for x in gen),
                            generate_end_ns=max(x['end_ns'] for x in gen)))
     return dict(valid=True, errors=[], mode=mode, cycles=cycles,
-                sync_versions=sorted({_version(mode,s)for s in range(8,target+1)}),
+                sync_versions=sorted({_version(mode,s)for s in range(start+1,target+1)}),
                 clock='time.time_ns', log_sha256=hashes)
 
 

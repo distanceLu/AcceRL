@@ -34,7 +34,8 @@ class Handle:
 
 
 def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=False):
-    cfg = NS(runner=Config(save_interval=2 if end>9 else 9, max_steps=end,
+    origin = lag.origin(mode)
+    cfg = NS(runner=Config(save_interval=2 if end>9 or not origin else 9, max_steps=end,
                            val_check_interval=-1, logger=NS(log_path=str(root/'results'))))
     barrier, started = Barrier(8), Event()
     pre = mode in (lag.PREFETCH,lag.REFRESH3)
@@ -117,7 +118,7 @@ def scenario(root, pool, mode, *, actor_first=False, fail=False, end=9, series=F
             return Handle([pool.submit(call, p) for p in self.peers], self)
 
     class Runner:
-        global_step, max_steps, weight_sync_interval = 7, end, 1
+        global_step, max_steps, weight_sync_interval = origin, end, 1
         overlap_env_bootstrap = False
         reward = reward_channel = None
         actor_channel, env_channel, rollout_channel = 'Actor', 'Env', 'Rollout'
@@ -198,7 +199,7 @@ class LagRunner(unittest.TestCase):
         self.check_run(lag.FRESH)
 
     def test_series_does_not_accumulate_lag(self):
-        for mode in lag.MODES:
+        for mode in lag.WARM_MODES:
             for end in (9,11,13):
                 with self.subTest(mode=mode,end=end), TemporaryDirectory() as td:
                     folder=Path(td).resolve()

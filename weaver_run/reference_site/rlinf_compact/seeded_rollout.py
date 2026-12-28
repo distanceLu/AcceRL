@@ -67,9 +67,11 @@ def _write(worker, trace):
         dest.write(json.dumps(trace,separators=(',',':'),allow_nan=False)+'\n')
 
 
-def install(cls,seed):
+def install(cls,seed,*,draw_step_offset=0):
     """Called at the end of the isolated HF worker module, never during evaluation."""
     import torch
+    from .variants import SFT_DRAW_OFFSET
+    _check(type(draw_step_offset)is int and draw_step_offset in (0,SFT_DRAW_OFFSET),'unknown draw stream offset')
     _check(type(seed) is int and 0<=seed<2**63, 'invalid master seed')
     _check(not hasattr(cls,'_weaver_rollout_seed'),'already installed')
     generate = cls.generate_one_step
@@ -82,6 +84,9 @@ def install(cls,seed):
         _check(getattr(self,'_weaver_draws',None) is None,'concurrent training steps')
         trace = dict(protocol=PROTOCOL,seed=seed,rank=int(self._rank),step=int(self.global_step)+1,
                      draws=[],unkeyed=0,warnings=[],complete=False)
+        if draw_step_offset:
+            _check(1<=trace['step']<=6,'offset only applies to initial SFT training')
+            trace['draw_step_offset']=draw_step_offset
         self._weaver_draws = trace
         try:
             result = await generate(self,*args,**kwargs)
@@ -113,7 +118,9 @@ def install(cls,seed):
                step+1==trace['step'] and 0<=rank<RANKS and 0<=e<EPOCHS and 0<=c<CHUNKS,
                'unexpected split, step, source or chunk')
         _check(torch.cuda.current_device()==self.device,'worker changed device')
-        expected = stream_seed(seed,step,rank,e,c)
+        # Match the random-number stream used by D8..D13 in the warm
+        # controls without offsetting policy, request or optimizer versions.
+        expected = stream_seed(seed,step+draw_step_offset,rank,e,c)
         torch.cuda.manual_seed(expected)
         actual = torch.cuda.initial_seed()
         _check(actual==expected,'CUDA seed readback mismatch')
@@ -140,6 +147,7 @@ def install(cls,seed):
 
     cls.generate_one_step = capture
     cls._predict_rollout_actions = keyed
+    cls._weaver_draw_step_offset = draw_step_offset
     cls._weaver_rollout_seed = seed
 
 
@@ -147,10 +155,14 @@ def _valid_hash(value):
     return isinstance(value,str) and len(value)==64 and all(c in '0123456789abcdef' for c in value)
 
 
-def evidence(work,steps,seed):
+def evidence(work,steps,seed,draw_step_offset=0):
     """Validate all logical draws and return per-step, route-independent digests."""
     _check(type(seed) is int and 0<=seed<2**63,'invalid master seed')
+    from .variants import SFT_DRAW_OFFSET
+    _check(type(draw_step_offset)is int and draw_step_offset in (0,SFT_DRAW_OFFSET),'invalid draw offset')
     expected = [s['step']for s in steps]
+    if draw_step_offset:
+        _check(expected==list(range(1,len(steps)+1)) and len(steps)in (2,4,6),'invalid offset schedule')
     _check(expected and expected[0]>=1 and expected==list(range(expected[0],expected[0]+len(expected))),
            'invalid expected step sequence')
     root = Path(work)/'seeded_rollout'
@@ -165,11 +177,13 @@ def evidence(work,steps,seed):
         entries = [json.loads(line)for line in payload.splitlines()]
         _check([entry['step']for entry in entries]==expected,'wrong outer steps')
         for row in entries:
+            _check(row.get('draw_step_offset',0)==draw_step_offset, 'wrong draw step offset')
             _check(row['protocol']==PROTOCOL and row['seed']==seed and row['rank']==rank
                    and row['complete'] is True and len(row['draws'])==EPOCHS*CHUNKS,
                    'wrong seed, rank or count')
             grouped[row['step']].append(row)
     report = dict(protocol=PROTOCOL,seed=seed,rank_log_sha256=digests,diagnostics_ok=True,cycles=[])
+    if draw_step_offset:report['draw_step_offset']=draw_step_offset
     for step,rows in grouped.items():
         draws = {}
         warnings = sum(len(row['warnings'])for row in rows)
@@ -178,7 +192,7 @@ def evidence(work,steps,seed):
                 key = (v['source'],v['epoch'],v['chunk'])
                 _check(key not in draws and 0<=key[0]<RANKS and 0<=key[1]<EPOCHS and 0<=key[2]<CHUNKS,
                        'duplicate or invalid request key')
-                _check(v['applied']==stream_seed(seed,step-1,*key) and _valid_hash(v['before']) and
+                _check(v['applied']==stream_seed(seed,step-1+draw_step_offset,*key) and _valid_hash(v['before']) and
                        _valid_hash(v['after']) and v['before']!=v['after'],'unverified CUDA stream')
                 draws[key] = v
         _check(len(draws)==RANKS*EPOCHS*CHUNKS,'missing action requests')

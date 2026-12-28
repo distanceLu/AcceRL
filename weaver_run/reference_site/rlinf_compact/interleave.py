@@ -55,8 +55,10 @@ def init(worker):
 
 async def interact(self,input_channel,rollout_channel,reward_channel,*,cooperative_yield):
     import torch
+    origin=getattr(self,'_weaver_interleave_start',7)
     check(not cooperative_yield and reward_channel is None and self._prefetched_train_bootstrap is None
-          and 7<=self._trajectory_step<getattr(self,'_weaver_interleave_end',9) and self._weaver_next_wave==(self._trajectory_step-7)*WAVES
+          and origin<=self._trajectory_step<getattr(self,'_weaver_interleave_end',9)
+          and self._weaver_next_wave==(self._trajectory_step-origin)*WAVES
           and not self.smooth_intervene.is_active(0),'unexpected interaction or trajectory step')
     now=time.monotonic_ns
     step=int(self._trajectory_step)+1
@@ -159,7 +161,8 @@ def install_collector(cls):
     def logical(self,chunk):
         k=chunk.key
         check(0<=k.epoch_id<WAVES and 0<=k.chunk_id<CHUNKS and k.stage_id==0
-              and 7<=k.step_id<getattr(self,'_weaver_interleave_end',9) and 0<=k.env_rank<4,'chunk key')
+              and getattr(self,'_weaver_interleave_start',7)<=k.step_id<getattr(self,'_weaver_interleave_end',9)
+              and 0<=k.env_rank<4,'chunk key')
         if not hasattr(self,'_weaver_queue'):self._weaver_queue={}
         state=self._weaver_queue.setdefault((k.step_id,k.env_rank),[0,{}])
         seq=k.epoch_id*CHUNKS+k.chunk_id
@@ -173,11 +176,13 @@ def install_collector(cls):
     cls.emit=logical
 
 
-def install(key,cls,*,series=False):
+def install(key,cls,*,series=False,origin=7):
+    check(origin==7 or (origin==0 and series),'unsupported interleave origin')
     check(not hasattr(cls,'_weaver_interleave'),'duplicate interleaving')
     {'coordinator':install_env,'worker':install_infer,'source':install_collector}[key](cls)
     cls._weaver_interleave=True
-    cls._weaver_interleave_end=13 if series else 9
+    cls._weaver_interleave_start=origin
+    cls._weaver_interleave_end=origin+(6 if series else 2)
 
 
 def analyze(env,trace):
@@ -220,20 +225,21 @@ def analyze(env,trace):
                 elapsed_s=(env['end_ns']-env['start_ns'])/1e9)
 
 
-def evidence(root,*,end=9):
-    check(end in (9,11,13),'unexpected horizon')
+def evidence(root,*,end=9,origin=7):
+    from .variants import valid_end
+    check(valid_end(origin,end),'unexpected horizon')
     from .live import _read
     out=[];files={}
     for r in range(4):
         traces=_read(root/'seeded_rollout'/f'rank{r}.jsonl')
-        check(len(traces)==end-7,'incomplete paired rollout history')
-        for step in range(8,end+1):
+        check(len(traces)==end-origin,'incomplete paired rollout history')
+        for step in range(origin+1,end+1):
             path=root/'interleave'/f'env-{r}-{step}.json'
             check(path.resolve(strict=True)==path,'receipt')
             raw=path.read_bytes();env=json.loads(raw)
             check(env['step']==step and env['rank']==r,'wrong receipt')
             files[path.name]=hashlib.sha256(raw).hexdigest()
-            row=analyze(env,traces[step-8])
+            row=analyze(env,traces[step-origin-1])
             check(row['overlap_pairs']>0 and row['overlap_s']>0,'no simulation overlap')
             out.append(row)
     return dict(valid=True,logical_stages=1,physical_banks=2,simultaneous_steps_per_rank=1,

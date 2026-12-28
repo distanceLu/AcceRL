@@ -2,6 +2,7 @@
 
 In a longer opt-in series, D8 always uses v7. Dk uses v(k-1) for fresh,
 v(k-2) for the fixed-lag arms. REFRESH3 restarts from the latest policy at D11.
+Public-SFT controls use D1--D6 and real version/optimizer clocks starting at zero.
 Only prefetched data overlaps generation with the prior update.
 Every weight transfer waits for all workers to finish the preceding rollout.
 """
@@ -11,9 +12,11 @@ import json
 from pathlib import Path
 import time
 
-from .variants import FRESH, DELAY, PREFETCH, REFRESH3, MID_REFRESH_DATA
+from .variants import (FRESH, DELAY, PREFETCH, REFRESH3, MID_REFRESH_DATA,
+                       SFT_PROTOCOLS, SFT_FRESH, origin, valid_end)
 
-MODES = (FRESH, DELAY, PREFETCH, REFRESH3)
+WARM_MODES = (FRESH, DELAY, PREFETCH, REFRESH3)
+MODES = (*WARM_MODES, *SFT_PROTOCOLS)
 
 
 def _check(ok, why):
@@ -34,7 +37,8 @@ def _write(path, row):
 
 def fresh(mode, step):
     """The extra refresh can only occur at D11 in the bounded S8--S13 range."""
-    return step == 8 or mode == FRESH or (mode == REFRESH3 and step == MID_REFRESH_DATA)
+    return (step == origin(mode)+1 or mode in (FRESH,SFT_FRESH)
+            or (mode == REFRESH3 and step == MID_REFRESH_DATA))
 
 
 def prefetched(mode, data_step):
@@ -62,7 +66,8 @@ def _span(worker, key, mode, series):
                wall_start_ns=time.time_ns(), start_ns=time.monotonic_ns())
     yield
     row.update(end_ns=time.monotonic_ns(), wall_end_ns=time.time_ns())
-    _check(0 <= rank < 4 and 8 <= step <= (13 if series else 9) and worker.version == version
+    start = origin(mode)
+    _check(0 <= rank < 4 and start < step <= start+(6 if series else 2) and worker.version == version
            and (key == 'actor' or worker.global_step == step-1)
            and version == (step-1 if key == 'actor' else _version(mode, step)),
            'worker rank, step or policy version')
@@ -125,19 +130,20 @@ def _launch(runner, step):
 def _run(runner, mode, series=False):
     cfg = runner.cfg.runner
     end=runner.max_steps
-    _check(runner.global_step == 7 and type(end) is int and
-           end in ((9,11,13) if series else (9,)) and
-           cfg.save_interval == (2 if end>9 else 9)
+    start_step=origin(mode)
+    _check(mode in MODES and runner.global_step == start_step and
+           valid_end(start_step,end) and (series or (start_step,end)==(7,9)) and
+           cfg.save_interval == (2 if end-start_step>2 else end)
            and cfg.val_check_interval <= 0 and runner.weight_sync_interval == 1
            and not runner.overlap_env_bootstrap and runner.reward is None
            and not cfg.get('use_training_pipeline', False)
-           and not any(runner._should_profile_step(i) for i in range(7,end)),
-           'unsupported S7 schedule, validation or auxiliary pipeline')
+           and not any(runner._should_profile_step(i) for i in range(start_step,end)),
+           'unsupported training origin, schedule, validation or auxiliary pipeline')
     start = time.time()
     summary = dict(mode=mode, wall_start_ns=time.time_ns(), start_ns=time.monotonic_ns(), cycles=[])
     pending = None
     if series:summary['series_end']=end
-    for index in range(7,end):
+    for index in range(start_step,end):
         step = index + 1
         row = dict(step=step, version=_version(mode, step), transmitted=_transmit(mode,step,end),
                    start_ns=time.monotonic_ns())
@@ -178,14 +184,15 @@ def _run(runner, mode, series=False):
                 tm = ah.wait()
                 row['trained_ns'] = time.monotonic_ns()
             runner.global_step += 1
-            if series:row['saved']=step%2==1
-            if step%2==1:
+            save=(step-start_step)%2==0
+            if series:row['saved']=save
+            if save:
                 if series:row['save_start_ns']=time.monotonic_ns()
                 runner._save_checkpoint()
                 if series:row['save_end_ns']=time.monotonic_ns()
         row.update(end_ns=time.monotonic_ns(), wall_end_ns=time.time_ns())
         summary['cycles'].append(row)
-        runner._log_step_metrics(step=index, start_time=start, start_step=7, env_handle=env,
+        runner._log_step_metrics(step=index, start_time=start, start_step=start_step, env_handle=env,
                                  rollout_handle=rollout, actor_training_handle=ah, reward_handle=None,
                                  actor_rollout_metrics=rm, actor_training_metrics=tm, eval_metrics={})
     summary.update(end_ns=row['end_ns'], wall_end_ns=row['wall_end_ns'], saved_step=runner.global_step)
@@ -228,13 +235,14 @@ def evidence(work, mode, *, series_end=None):
         root = Path(work)
         d = _read(root/'lag_runner.json')
         target=9 if series_end is None else series_end
-        _check(type(target)is int and target in (9,11,13) and d.get('series_end')==series_end and
+        start_step=origin(mode)
+        _check(valid_end(start_step,target) and d.get('series_end')==series_end and
                mode in MODES and d['mode']==mode and d['saved_step']==target,'mode or endpoint')
-        _check(len(d['cycles'])==target-7 and d['end_ns']==d['cycles'][-1]['end_ns'],'driver length')
+        _check(len(d['cycles'])==target-start_step and d['end_ns']==d['cycles'][-1]['end_ns'],'driver length')
         workers = []
         paths = set()
         previous=None
-        for step, cycle in enumerate(d['cycles'], 8):
+        for step, cycle in enumerate(d['cycles'], start_step+1):
             _check(cycle['step'] == step and cycle['version'] == _version(mode, step)
                    and cycle['transmitted'] is _transmit(mode,step,target), 'wrong policy control')
             _check((previous['end_ns']if previous else d['start_ns'])<=cycle['start_ns'],'driver order')
@@ -248,7 +256,7 @@ def evidence(work, mode, *, series_end=None):
                            'weight transfer raced rollout or training')
                 else:
                     _check('sync_start_ns'not in cycle and 'sync_end_ns'not in cycle,'extra transfer')
-                _check(cycle['saved'] is (step%2==1),'checkpoint schedule')
+                _check(cycle['saved'] is ((step-start_step)%2==0),'checkpoint schedule')
                 if cycle['saved']:
                     _check(cycle['trained_ns']<=cycle['save_start_ns']<cycle['save_end_ns']<=cycle['end_ns'],
                            'checkpoint outside update boundary')
@@ -275,7 +283,7 @@ def evidence(work, mode, *, series_end=None):
             previous=cycle
         _check(paths == set((root/'lag_runner').glob('*.json')), 'extra peer receipts')
         intervals=[]; windows=[]
-        for step in range(9,target+1):
+        for step in range(start_step+2,target+1):
             a = [r for r in workers if r['role']=='actor' and r['step']==step-1]
             b = [r for r in workers if r['role']=='worker' and r['step']==step]
             spans = [[max(x,u),min(y,v)]for x,y in _union(a)for u,v in _union(b)if max(x,u)<min(y,v)]

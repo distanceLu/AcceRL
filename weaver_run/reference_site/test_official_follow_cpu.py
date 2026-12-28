@@ -77,8 +77,15 @@ class Follow(unittest.TestCase):
             expected='shard_grad_op' if name.endswith('-sgo-export') else 'full_shard'
             self.assertEqual(r.control.MODES[name],('compact',expected))
             self.assertEqual(r.control.SEEDED[name],'fixed4')
-            spec=r.plan(p['root'].name,9,p,mode=name,training_seed=401)
-            self.assertEqual(r.checks(spec)['interval'],9)
+            if name in r.control.variants.SFT_PAIR:
+                with self.assertRaises(ValueError):
+                    r.plan(p['root'].name,9,p,mode=name,training_seed=401)
+                self.assertFalse(queue.accepts_checkpoint(name,r.MODE))
+                spec=r.plan(r.COLD,2,mode=name,training_seed=401)
+                self.assertEqual(r.checks(spec)['interval'],2)
+            else:
+                spec=r.plan(p['root'].name,9,p,mode=name,training_seed=401)
+                self.assertEqual(r.checks(spec)['interval'],9)
             self.assertTrue(spec['save_endpoint_only'])
             self.assertTrue(queue.accepts_checkpoint('official-spatial-checkpoint',name))
             with self.assertRaises(ValueError):r.plan(p['root'].name,8,p,mode=name,training_seed=401)

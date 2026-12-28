@@ -26,7 +26,10 @@ class Interleave(TestCase):
             if mode in v.PAIR_MPS:
                 self.assertEqual(v.SHARE[mode],(100,100))
                 self.assertNotIn(mode,v.REDIRECT)
-            if mode==v.SPAN_REFRESH3:
+            if mode in v.SFT_PAIR:
+                self.assertEqual(v.origin(v.protocol(mode)),0)
+                self.assertEqual(v.protocol(ref),v.FRESH if mode==v.SPAN_SFT_FRESH else v.DELAY)
+            elif mode==v.SPAN_REFRESH3:
                 self.assertEqual((v.protocol(mode),v.protocol(ref)),(v.REFRESH3,v.PREFETCH))
             else:
                 self.assertEqual(v.protocol(mode),v.protocol(ref))

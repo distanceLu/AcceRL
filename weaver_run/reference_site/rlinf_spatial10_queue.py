@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from weaver_run.reference_site.rlinf_spatial_modes import GRPO_MODE, TRAINING_MODES
 from weaver_run.reference_site.rlinf_compact_control import MODES as COMPACT_MODES, SEEDED, FOLLOW, PROFILE as PROFILE_MODES
-from weaver_run.reference_site.rlinf_compact.variants import SERIES as LAG_SERIES
+from weaver_run.reference_site.rlinf_compact.variants import SERIES as LAG_SERIES, SFT_PAIR
 from weaver_run.reference_site.spatial_fair import BATCH_SECONDS, CHECKPOINT_EVAL_SECONDS, FAIR_MODES, MPS_RETRY_SECONDS
 
 
@@ -19,6 +19,7 @@ RENDER_EVAL = "official-spatial-checkpoint-render3"
 
 
 def accepts_checkpoint(mode, source_mode):
+    if mode in SFT_PAIR:return False
     if mode in FOLLOW:
         return source_mode in (mode.replace('-follow-','-seed-'),mode)
     if mode in ('official-spatial-checkpoint',RENDER_EVAL) and source_mode in COMPACT_MODES:
@@ -126,7 +127,8 @@ def submit(
                     and official_source != label and type(official_step) is int and official_step > 0,
                     "Select an independent official source and a positive outer step")
         if official_source == "public-sft":
-            cli.require(mode == "official-spatial-resume", "Public SFT is already available in its own evaluation mode")
+            cli.require(mode == "official-spatial-resume" or (mode in SFT_PAIR and official_step in (2,4,6)),
+                        "Unsupported public SFT training origin or horizon")
         else:
             src = cli.EXPERIMENTS / official_source
             cli.require(src.resolve() == src and (src / "experiment.json").is_file(), "Missing official source")

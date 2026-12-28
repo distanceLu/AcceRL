@@ -27,7 +27,8 @@ def toy_rng(no_consume=False):
         yield rng if not no_consume else torch.Generator()
 
 
-def worker(out, seed=57, reverse=False, omit=False, diagnostic=False, no_consume=False):
+def worker(out, seed=57, reverse=False, omit=False, diagnostic=False, no_consume=False,
+           start=7, cycles=1, offset=0):
     import torch
 
     class Fake:
@@ -61,13 +62,15 @@ def worker(out, seed=57, reverse=False, omit=False, diagnostic=False, no_consume
                     self._predict_rollout_actions(NS(sources=[]))
             return "ok"
 
-    s.install(Fake, seed)
+    s.install(Fake, seed, draw_step_offset=offset)
     with toy_rng(no_consume) as rng:
         for rank in range(4):
             toy = Fake()
             toy._rank, toy.rng = rank, rng
-            if asyncio.run(toy.generate_one_step(None,None,None)) != "ok":
-                raise RuntimeError("wrapped function lost return value")
+            for i in range(start,start+cycles):
+                toy.global_step=i
+                if asyncio.run(toy.generate_one_step(None,None,None)) != "ok":
+                    raise RuntimeError("wrapped function lost return value")
     return Fake
 
 
@@ -99,6 +102,29 @@ class SeededRollout(TestCase):
             self.assertEqual(a['cycles'][0][name],b['cycles'][0][name],name)
             if name!='first_inputs_sha256':
                 self.assertNotEqual(a['cycles'][0][name],c['cycles'][0][name],name)
+
+    def test_sft_draw_offset_pairs_without_relabelling_the_policy(self):
+        warm,cold=self.root/'warm',self.root/'cold'
+        for p,origin in ((warm,7),(cold,0)):
+            p.mkdir()
+            worker(p,401,start=origin,cycles=6,offset=7-origin)
+        steps=[dict(step=i)for i in range(1,7)]
+        early=s.evidence(cold,steps,401,7)
+        later=s.evidence(warm,[dict(step=i)for i in range(8,14)],401)
+        self.assertEqual(early['draw_step_offset'],7)
+        for i,(a,b)in enumerate(zip(early['cycles'],later['cycles'],strict=True),1):
+            self.assertEqual(a['step'],i)
+            self.assertEqual(dict(a,step=i+7),b)
+        with self.assertRaises(ValueError):s.evidence(cold,steps,401)
+        with self.assertRaises(ValueError):s.evidence(cold,steps,401,1)
+        with self.assertRaises(ValueError):s.evidence(warm,steps,401,7)
+        f=cold/'seeded_rollout/rank3.jsonl'
+        rows=f.read_text().splitlines()
+        event=json.loads(rows[-1]);event['draw_step_offset']=0
+        rows[-1]=json.dumps(event)
+        f.write_text('\n'.join(rows)+'\n')
+        with self.assertRaisesRegex(ValueError,'draw step offset'):
+            s.evidence(cold,steps,401,7)
 
     def test_bad_seed_omitted_requests_and_rng_not_consumed(self):
         with self.assertRaises(ValueError):

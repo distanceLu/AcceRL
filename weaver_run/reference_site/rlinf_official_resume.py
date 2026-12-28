@@ -138,7 +138,9 @@ def source_record(ev, label, *, allow_evidence_retry=False, evaluation=False,fol
     extra={}
     if mode in control.variants.EXPORT:
         require(evaluation and not follow and a['evaluation_only'] and report['evaluation_only']
-                and start==7 and (end==9 or (mode in control.variants.SPAN and end in (11,13)))
+                and ((mode in control.variants.SFT_PAIR and start==0 and end in (2,4,6)) or
+                     (mode not in control.variants.SFT_PAIR and start==7 and
+                      (end==9 or (mode in control.variants.SPAN and end in (11,13)))))
                 and report['checkpoint']==report['per_step'][-1]['checkpoint']
                 and re.fullmatch('[0-9a-f]{64}',report['checkpoint']['counter_sha256']),
                 'ineligible frozen-only endpoint')
@@ -166,7 +168,11 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
     path = directory(record['root'], start) if record else None
     if record:
         require(record['root'].name == label and path.resolve(strict=True) == path, 'source step or path mismatch')
-    if mode in control.MODES:
+    cold_pair=mode in control.variants.SFT_PAIR
+    if cold_pair:
+        require(record is None and start==0 and control.variants.valid_end(start,target)
+                and control.valid_cycles(mode,target),'SFT serial controls require a public, untrained origin')
+    elif mode in control.MODES:
         require(record and not record['needs_recheck'] and control.valid_cycles(mode,target-start),
                 'experimental runs require a completed official parent and a valid cycle count')
     if mode in control.FOLLOW:
@@ -179,15 +185,16 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
     if mode in (control.variants.CALIBRATE,*control.variants.REPLAYS):
         require(label=='261217_official_s7' and record['mode']==MODE,'calibration requires the S7 reference')
     series=mode in control.variants.SERIES
-    if mode in control.LAG:
+    if mode in control.LAG and not cold_pair:
         require(start==7 and target in ((9,11,13) if series else (9,)) and record['mode']==MODE
                 and label=='261217_official_s7','unexpected origin or horizon for paired training')
     return dict(source_label=label, source_step=start, target_step=target,
                 **({'transient_checkpoint':True} if mode in control.PROFILE else {}),
                 **({'evaluation_only':True} if mode in control.variants.EXPORT else {}),
                 **({'save_endpoint_only':True,'stream_origin':7} if mode in control.FOLLOW else {}),
-                **({'save_endpoint_only':target==9,'lag_protocol':mode} if mode in control.LAG else {}),
-                **({'save_steps':list(range(9,target+1,2))} if series else {}),
+                **({'save_endpoint_only':target-start==2,'lag_protocol':mode} if mode in control.LAG else {}),
+                **({'save_steps':list(range(start+2,target+1,2))} if series else {}),
+                **({'draw_step_offset':control.variants.SFT_DRAW_OFFSET} if cold_pair else {}),
                 **({'experiment': mode} if mode in control.MODES else {}),
                 **({'training_seed':training_seed} if mode in control.SEEDED else {}),
                 resume_dir=str(path) if path else None, env_seed=training_seed or 4*start,
@@ -200,9 +207,17 @@ def plan(label, target, record=None, *, mode=MODE, training_seed=None):
 def save_points(p):
     start,end=p['source_step'],p['target_step']
     if p.get('experiment') in control.variants.SERIES:
-        expected=list(range(9,end+1,2))
-        require(start==7 and end in (9,11,13) and p['save_steps']==expected and
-                p['save_endpoint_only'] is (end==9) and
+        expected=list(range(start+2,end+1,2))
+        mode=p['experiment']
+        if mode in control.variants.SFT_PAIR:
+            require(p.get('source_label')==COLD and p.get('source_job_id') is None
+                    and p.get('source_commit') is None and p.get('resume_dir') is None
+                    and p.get('draw_step_offset')==control.variants.SFT_DRAW_OFFSET
+                    and not p.get('parent_checkpoint') and not p.get('resume_message_seen'),
+                    'public SFT control cannot inherit optimizer state')
+        require(start==control.variants.origin(control.variants.protocol(mode))
+                and control.variants.valid_end(start,end) and p['save_steps']==expected and
+                p['save_endpoint_only'] is (end-start==2) and
                 p.get('evaluation_only',False) is (p['experiment'] in control.variants.SPAN)
                 and not p.get('transient_checkpoint'),'incorrect series retention policy')
         return set(expected)
@@ -217,17 +232,22 @@ def series_points(p):
             p['recipe'].get('skip_intermediate_renders',False) is (mode in control.variants.END_FRAME),
             'wrong series recipe')
     schedule=save_points(p)
+    start=p['source_step']
     m=p['matched']
+    if mode in control.variants.SFT_PAIR:
+        require(m['draws']['draw_step_offset']==p['draw_step_offset'] and
+                m['lag_runner']['mode']==m['lag_trace']['mode']==control.variants.protocol(mode)
+                and m['lag_runner']['overlap_s']==0,'unexpected SFT policy, stream or overlap')
     require(m['diagnostics_ok']is True,'missing long-run evidence')
     runner,trace=m['lag_runner'],m['lag_trace']
     require(runner['valid'] and trace['valid'] and runner['series_end']==p['target_step'] and
-            len(p['per_step'])==len(runner['cycles'])==len(trace['cycles'])==p['target_step']-7,
+            len(p['per_step'])==len(runner['cycles'])==len(trace['cycles'])==p['target_step']-start,
             'incomplete multi-round execution')
     from weaver_run.reference_site.rlinf_compact.lag_runner import _version as rollout_version
     protocol=control.variants.protocol(mode)
     points=[]
     last=runner['start_ns']
-    for i,(item,row,d)in enumerate(zip(p['per_step'],runner['cycles'],trace['cycles'],strict=True),8):
+    for i,(item,row,d)in enumerate(zip(p['per_step'],runner['cycles'],trace['cycles'],strict=True),start+1):
         behavior=rollout_version(protocol,i)
         distance=4*(i-1-behavior)
         ck=item['checkpoint']
@@ -242,7 +262,7 @@ def series_points(p):
             require(ck['tensor_count']==982,'unexpected model layout')
             elapsed=(last-runner['start_ns'])/1e9
             points.append(dict(step=i,net_seconds=elapsed,net_gpu_h=elapsed/900,
-                               updates_added=(i-7)*4,sha256=ck['sha256']))
+                               updates_added=(i-start)*4,sha256=ck['sha256']))
     return points
 
 
@@ -252,6 +272,8 @@ def arguments(work, model, p):
     if p['resume_dir']:
         base.extend(['runner.resume_dir='+p['resume_dir'], 'env.train.seed='+str(p['env_seed'])])
     if 'training_seed' in p:
+        if p.get('experiment') in control.variants.SFT_PAIR:
+            base.append('env.train.seed='+str(p['env_seed']))
         base.append('actor.seed='+str(p['training_seed']))
     if p.get('experiment')in control.variants.END_FRAME:
         base.append('+env.train.skip_intermediate_renders=true')
@@ -270,12 +292,12 @@ def checks(p):
                 **({'end_frame':True} if p.get('experiment')in control.variants.END_FRAME else {}))
 
 
-def inspect_step(folder, model, step, *, full, export=False, proof=None):
+def inspect_step(folder, model, step, *, full, export=False, proof=None, origin=7):
     from torch.distributed.checkpoint import FileSystemReader
     actor = folder/'actor'
     location='evaluation_proof' if proof is not None else 'dcp_checkpoint'
     require(not (proof is not None and export) and
-            ((proof is None and not export) or (step in (9,11,13) and full)), 'unsupported endpoint proof')
+            ((proof is None and not export) or (control.variants.valid_end(origin,step) and full)), 'unsupported endpoint proof')
     require(folder.resolve(strict=True) == folder and all(
         (actor/sub).resolve(strict=True) == actor/sub for sub in (location,'model_state_dict')),
         'checkpoint directories must be local to the training output')
@@ -351,6 +373,11 @@ def admission(work, model, source, dist, commit, p):
                 require(EnvWorker._weaver_match==(mode,p['training_seed']) and all(
                         cls._weaver_interleave for cls in (EnvWorker,MultiStepRolloutWorker,RolloutOutput)),
                         'missing environment interleave or ordered collector')
+            if mode in control.variants.SFT_PAIR:
+                require(MultiStepRolloutWorker._weaver_draw_step_offset==p['draw_step_offset']
+                        and all(cls._weaver_interleave_start==0 for cls in
+                                (EnvWorker,MultiStepRolloutWorker,RolloutOutput)),
+                        'missing SFT stream pairing or index bounds')
             if mode in control.variants.SHARE:
                 from rlinf.scheduler.cluster.cluster import Cluster
                 require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),
@@ -420,7 +447,7 @@ def verify(work, model, p):
     require(set(paths[end].parent.glob('global_step_*')) == set(paths.values()), 'unexpected checkpoint sequence')
     steps = []
     for step in metrics:
-        opts={'export':True} if p.get('evaluation_only') else {}
+        opts={'export':True,'origin':start} if p.get('evaluation_only') else {}
         full=step==end or p.get('experiment')in control.variants.SERIES
         saved = inspect_step(paths[step], model, step, full=full,**opts) if step in paths else None
         steps.append(dict(step=step, metrics=metrics[step], checkpoint=saved))
@@ -466,12 +493,12 @@ def preflight(work, ev, host, p, record):
     return dict(status, release=release)
 
 
-def _stage_endpoint(root,temp,saved,step):
+def _stage_endpoint(root,temp,saved,step,*,origin=7):
     """Publish the exact full weights, original DCP metadata and all raw Adam
     step scalars. Only the new temporary training state's tensors expire.
     No truncation, rewriting of checkpoints, or changes to another job.
     """
-    require(step in (9,11,13),'unexpected export step')
+    require(control.variants.valid_end(origin,step),'unexpected export step')
     target=directory(root,step)
     require(temp.parent==root and temp.name.startswith('.profile-') and temp.resolve(strict=True)==temp
             and not os.path.lexists(target) and target.resolve()==target,'unsafe export location')
@@ -518,19 +545,19 @@ def _stage_endpoint(root,temp,saved,step):
     return stage,target
 
 
-def retain_span(root,temp,evidence,end):
+def retain_span(root,temp,evidence,end,*,origin=7):
     # Verify each newly produced milestone before publishing any of them.
     # Other runs and previous checkpoints are never inputs to the export.
     rows=evidence['per_step']
-    require(end in (9,11,13) and len(rows)==end-7 and rows[-1]['checkpoint']==evidence['checkpoint'],
+    require(control.variants.valid_end(origin,end) and len(rows)==end-origin and rows[-1]['checkpoint']==evidence['checkpoint'],
             'wrong export horizon or final checkpoint')
     staged=[]
-    for step,row in enumerate(rows,8):
+    for step,row in enumerate(rows,origin+1):
         saved=row['checkpoint']
         require(row.get('step',step if end==9 else None)==step and
-                (saved is not None)==(step%2==1),'missing, unordered or extra milestone')
+                (saved is not None)==((step-origin)%2==0),'missing, unordered or extra milestone')
         if saved is not None:
-            stage,target=_stage_endpoint(root,temp,saved,step)
+            stage,target=_stage_endpoint(root,temp,saved,step,origin=origin)
             staged.append((stage,target,saved))
     for stage,target,saved in staged:
         target.parent.mkdir(exist_ok=True,parents=True)
@@ -549,7 +576,7 @@ def run(root, ev, host, p, record):
         points=save_points(p)
         require(p.get('experiment')in control.variants.EXPORT and
                 ((p['target_step']==9 and p['save_endpoint_only'])or
-                 (p['experiment']in control.variants.SPAN and p['target_step']in (11,13)))
+                 (p['experiment']in control.variants.SPAN and control.variants.valid_end(p['source_step'],p['target_step'])))
                 and not p.get('transient_checkpoint'),'unexpected endpoint policy')
         with tempfile.TemporaryDirectory(prefix='.profile-',dir=root)as scratch:
             try:
@@ -644,7 +671,7 @@ def execute(root,ev,host,p,record,temp=None):
         evidence = cpu_read(work,ev,host,p,finished=True,temp=temp)
         require(evidence['recipe'] == status['recipe'], 'training configuration changed')
         if p.get('evaluation_only'):
-            retain_span(root,temp,evidence,p['target_step'])
+            retain_span(root,temp,evidence,p['target_step'],origin=p['source_step'])
         receipt.update(evidence)
         if 'experiment' in p:
             receipt['execution'] = control.verify_training(work,mode,receipt['per_step'])
@@ -659,6 +686,10 @@ def execute(root,ev,host,p,record,temp=None):
             require(parent['sha256'] != receipt['checkpoint']['sha256'], 'identical serialized checkpoint')
             receipt['resume_message_seen'] = 'Resuming training from checkpoint directory' in (
                 work/'driver.log').read_text(errors='replace')
+        elif mode in control.variants.SFT_PAIR:
+            receipt['resume_message_seen']='Resuming training from checkpoint directory' in (
+                work/'driver.log').read_text(errors='replace')
+            require(not receipt['resume_message_seen'],'unexpected resume in public SFT control')
         receipt.update(complete=True,state='completed',phase='done')
     except BaseException as exc:
         receipt.update(state='failed',error=str(exc)[:500])

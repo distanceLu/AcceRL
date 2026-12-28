@@ -21,6 +21,19 @@ class FrozenOnly(TestCase):
             r.directory(parent,7).mkdir(parents=True)
             row=dict(target_step=7,root=parent,job_id='source',git_commit='a'*40,mode=r.MODE,needs_recheck=False)
             for mode in r.control.variants.EXPORT:
+                if mode in r.control.variants.SFT_PAIR:
+                    with self.assertRaises(ValueError):
+                        r.plan(parent.name,9,row,mode=mode,training_seed=401)
+                    a=r.plan(r.COLD,2,mode=mode,training_seed=401)
+                    self.assertTrue(a['evaluation_only'] and a['save_endpoint_only'])
+                    self.assertFalse(r.control.can_follow(mode))
+                    self.assertTrue(q.accepts_checkpoint('official-spatial-checkpoint',mode))
+                    self.assertEqual(r.checks(a)['sharding'],'shard_grad_op')
+                    self.assertNotIn(mode,r.control.PROFILE)
+                    self.assertEqual(r.save_points(a),{2})
+                    self.assertIn('actor.fsdp_config.sharding_strategy=shard_grad_op',
+                                  r.arguments(parent,'model',a))
+                    continue
                 spec=r.plan(parent.name,9,row,mode=mode,training_seed=401)
                 self.assertTrue(spec['evaluation_only'])
                 self.assertTrue(spec['save_endpoint_only'])

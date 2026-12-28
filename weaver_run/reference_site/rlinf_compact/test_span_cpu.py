@@ -32,6 +32,11 @@ class Span(TestCase):
             self.assertNotIn(m,set(v.REDIRECT)|v.END_FRAME)
             self.assertEqual(q.TIMEOUT_BY_MODE[m],36000)
             self.assertEqual(r.control.MODES[m],('compact','shard_grad_op'))
+            if m in v.SFT_PAIR:
+                for t in (9,11,13):
+                    with self.assertRaises(ValueError):
+                        r.plan(self.parent.name,t,self.prior,mode=m,training_seed=503)
+                continue
             for t in (9,11,13):
                 x=r.plan(self.parent.name,t,self.prior,mode=m,training_seed=503)
                 self.assertTrue(x['evaluation_only'])
@@ -68,12 +73,12 @@ class Span(TestCase):
                 with self.assertRaises(ValueError):get(9)
             with self.assertRaises(ValueError):get(13)
 
-    def synthetic(self,end=13):
+    def synthetic(self,end=13,*,origin=7):
         tmp=self.root/'.profile-new';tmp.mkdir()
         steps=[]
-        for s in range(8,end+1):
+        for s in range(origin+1,end+1):
             z=None
-            if s%2:
+            if (s-origin)%2==0:
                 path=tmp/f'global_step_{s}'/'actor'
                 d=path/'dcp_checkpoint';d.mkdir(parents=True)
                 (path/'model_state_dict').mkdir()
@@ -88,6 +93,21 @@ class Span(TestCase):
                        counter_sha256=hashlib.sha256(bytes([s])*982).hexdigest())
             steps.append(dict(step=s,checkpoint=z))
         return tmp,dict(per_step=steps,checkpoint=dict(steps[-1]['checkpoint']))
+
+    def test_public_sft_export_keeps_actual_step_names_and_counters(self):
+        tmp,x=self.synthetic(6,origin=0)
+        with self.assertRaises(ValueError):r.retain_span(self.root,tmp,x,6)
+        r.retain_span(self.root,tmp,x,6,origin=0)
+        for s in range(1,7):
+            t=r.directory(self.root,s)
+            self.assertEqual(t.is_dir(),s%2==0)
+            if s%2:continue
+            point=x['per_step'][s-1]['checkpoint']
+            self.assertEqual(point['optimizer_step_histogram'],{str(4*s):982})
+            self.assertNotIn('_counter_ranges',point)
+            self.assertEqual((t/'actor/model_state_dict/full_weights.pt').read_bytes(),bytes([s])*7)
+            self.assertEqual((t/'actor/evaluation_proof/adam_steps.bin').read_bytes(),bytes([s])*982)
+            self.assertFalse((t/'actor/dcp_checkpoint').exists())
 
     def test_publish_every_validated_milestone_once(self):
         tmp,x=self.synthetic()

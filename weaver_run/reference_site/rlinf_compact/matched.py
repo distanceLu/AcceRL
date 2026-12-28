@@ -203,6 +203,7 @@ def mount(prefix,work,source,mode=None):
 
 
 def activate(key,cls,mode,seed,variant,schedule,start=None):
+    from .variants import origin, SFT_PAIR, SFT_DRAW_OFFSET
     from . import interference
     check(not hasattr(cls,'_weaver_match'),'matched plugin already active')
     if key=='actor':
@@ -226,7 +227,10 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
             interference_actor.install(cls)
     elif key=='worker':
         from . import seeded_rollout,terminal
-        seeded_rollout.install(cls,seed)
+        if mode in SFT_PAIR:
+            seeded_rollout.install(cls,seed,draw_step_offset=SFT_DRAW_OFFSET)
+        else:
+            seeded_rollout.install(cls,seed)
         cls._weaver_live=mode in LIVE
         if terminal.applies(mode):
             terminal.install(cls,seed)
@@ -263,16 +267,17 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
             oft_window.install(cls,key)
     if mode in INTERLEAVE and key in ('worker','source','coordinator'):
         from . import interleave
-        interleave.install(key,cls,series=mode in SERIES)
+        interleave.install(key,cls,series=mode in SERIES,origin=origin(protocol(mode)))
     cls._weaver_match=(mode,seed)
 
 
 def evidence(work,steps,seed,schedule,mode=None,start=None):
     from . import group_trace,rollout_schedule,seeded_rollout,terminal,interference
-    from .variants import REDIRECT
+    from .variants import REDIRECT, SFT_PAIR, SFT_DRAW_OFFSET, origin
     result={}
+    draw_offset=SFT_DRAW_OFFSET if mode in SFT_PAIR else 0
     for name,fn,args in [('groups',group_trace.evidence,()),('reset',rollout_schedule.evidence,(schedule,seed)),
-                         ('draws',seeded_rollout.evidence,(seed,))]:
+                         ('draws',seeded_rollout.evidence,(seed,draw_offset))]:
         try:
             record=fn(work,steps,*args)
             json.dumps(record,allow_nan=False)
@@ -322,7 +327,7 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
                 result['live']=live.evidence(work,steps)
                 if mode in INTERLEAVE:
                     from . import interleave
-                    result['interleave']=interleave.evidence(work,end=steps[-1]['step'])
+                    result['interleave']=interleave.evidence(work,end=steps[-1]['step'],origin=origin(protocol(mode)))
                 if mode in WINDOWS:
                     from . import oft_window
                     result['oft_window']=oft_window.evidence(work,result,restored=mode in RESTORE_MODES,

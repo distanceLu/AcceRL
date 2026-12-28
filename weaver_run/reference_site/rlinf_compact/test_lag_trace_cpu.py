@@ -64,6 +64,8 @@ class Actor:
 
 
 async def fixture(work, mode, end=9):
+    first=lag.origin(mode)+1
+    fresh=mode in (lag.FRESH,lag.SFT_FRESH)
     wcls, acls = type('HF', (Worker,), {}), type('FSDP', (Actor,), {})
     lag.install_worker(wcls, mode)
     lag.install_actor(acls, mode)
@@ -76,10 +78,10 @@ async def fixture(work, mode, end=9):
                                     algorithm=Algorithm(logprob_type='token_level', adv_type='grpo',
                                                         loss_type='actor'))
         actor.optimizer = NS(param_groups=[{'params': [0, 1]}],
-                             state={p: {'step': torch.tensor(28.)} for p in range(2)})
-        for step in range(8,end+1):
+                             state={p: {'step': torch.tensor(4.*(first-1))} for p in range(2)})
+        for step in range(first,end+1):
             actor.version = worker.global_step = step - 1
-            if step==8 or mode==lag.FRESH or (mode==lag.REFRESH3 and step==11):
+            if step==first or fresh or (mode==lag.REFRESH3 and step==11):
                 assert await actor.sync_model_to_rollout() == step - 1
                 await worker.sync_model_from_actor()
             lp = -torch.arange(16384 * 56, dtype=torch.float32).reshape(16384, 56) - step - 100 * r
@@ -89,7 +91,7 @@ async def fixture(work, mode, end=9):
             mask.view(4, 4096, 8)[:, -33, :r+1] = True
             actor.rollout_batches = [dict(prev_logprobs=lp, versions=torch.full_like(lp, worker.version),
                                           loss_mask=mask)]
-            if mode!=lag.FRESH and 8<step<end and not (mode==lag.REFRESH3 and step in (10,11)):
+            if not fresh and first<step<end and not (mode==lag.REFRESH3 and step in (10,11)):
                 # Consume Dk completely before transferring v(k-1) for D(k+1).
                 assert await actor.sync_model_to_rollout() == step-1
                 await worker.sync_model_from_actor()
@@ -98,7 +100,7 @@ async def fixture(work, mode, end=9):
             metrics = {}
             for i in range(4):
                 sl = slice(i*4096, (i+1)*4096)
-                batch = dict(event='batch', rank=r, index=i, training_round=step-7,
+                batch = dict(event='batch', rank=r, index=i, training_round=step-first+1,
                              valid_actions=257+r, original_rows=4096, physical_rows=64, micro_batches=2,
                              old_logp_sha256=lag._sha(ordered['prev_logprobs'][sl].numpy().tobytes()),
                              order_sha256=lag._sha(actor._weaver_row_ids[sl].numpy().tobytes()),
@@ -112,7 +114,7 @@ async def fixture(work, mode, end=9):
                         micro['prev_logprobs'][1:] = -1234  # padding is not a training token
                     actor.train_micro_batch(micro, metrics, is_last=j == 1, global_batch_rows=64)
                 assert actor.optimizer_step() == (1., [.001])
-    return [dict(step=step, metrics=dict(post_filter_actions=4136)) for step in range(8,end+1)]
+    return [dict(step=step, metrics=dict(post_filter_actions=4136)) for step in range(first,end+1)]
 
 
 class LagTest(unittest.TestCase):
@@ -122,7 +124,7 @@ class LagTest(unittest.TestCase):
         torch.set_num_threads(1)
 
     def test_three_schedules(self):
-        for mode in sorted(lag.MODES):
+        for mode in sorted(lag.WARM_MODES):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
                 work = Path(root).resolve()
                 steps = asyncio.run(fixture(work, mode))
@@ -170,7 +172,7 @@ class LagTest(unittest.TestCase):
             self.assertFalse(lag.evidence(work/'absent', steps, mode)['valid'])
 
     def test_series_publications_and_lag(self):
-        for mode in lag.MODES:
+        for mode in lag.WARM_MODES:
             with self.subTest(mode=mode),tempfile.TemporaryDirectory()as root:
                 work=Path(root).resolve()
                 steps=asyncio.run(fixture(work,mode,13))

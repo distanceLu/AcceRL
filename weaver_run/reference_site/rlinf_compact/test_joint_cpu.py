@@ -99,7 +99,9 @@ class JointTests(unittest.TestCase):
             self.assertTrue(controls.valid_cycles(name,2))
             self.assertFalse(controls.valid_cycles(name,1))
             self.assertTrue(terminal.applies(name))
-            self.assertEqual(base==run.FRESH,'-fresh4' in name)
+            self.assertEqual(base in (run.FRESH,run.SFT_FRESH),
+                             '-fresh4' in name or '-sftfresh4' in name)
+            self.assertEqual(run.origin(base)==0,name in variants.SFT_PAIR)
             self.assertEqual(name in variants.MPS,'-mps' in name)
             self.assertEqual(name in variants.LIVE,'-live' in name)
             self.assertEqual(name in variants.BALANCE,'-balance' in name)

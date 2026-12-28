@@ -2,6 +2,12 @@
 FRESH = 'spatial10-seed-fresh4'
 DELAY = 'spatial10-seed-delay4'
 PREFETCH = 'spatial10-seed-prefetch4'
+# Public SFT has no optimizer history. Only these two serial controls may
+# start at true policy version zero; offset only the draw RNG, never Adam.
+SFT_FRESH = 'spatial10-seed-sftfresh4'
+SFT_DELAY = 'spatial10-seed-sftdelay4'
+SFT_PROTOCOLS = (SFT_FRESH, SFT_DELAY)
+SFT_DRAW_OFFSET = 7
 # Six-step treatment: admit at most two stale generations after a fresh one.
 REFRESH3 = PREFETCH + '-refresh3'
 MID_REFRESH_DATA = 11   # D8 is the first fresh step, D11 starts a second three-step block.
@@ -161,9 +167,12 @@ SPAN_BUDGET=_PAIR+'-span-budget-sgo-export'
 SPAN_REFRESH3=_PAIR+'-span-refresh3-sgo-export'
 SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3}
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
-SPAN={SPAN_SERIAL,SPAN_FRESH,*SPAN_SHARED}
+SPAN_SFT_FRESH=SFT_FRESH+'-live-balance-interleave-span-sgo-export'
+SPAN_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-sgo-export'
+SFT_PAIR={SPAN_SFT_FRESH,SPAN_SFT_DELAY}
+SPAN={SPAN_SERIAL,SPAN_FRESH,*SPAN_SHARED,*SFT_PAIR}
 for _name in sorted(SPAN):
-    _ref=(FRESH if _name==SPAN_FRESH else DELAY)+'-live-balance'
+    _ref=(FRESH if _name in (SPAN_FRESH,SPAN_SFT_FRESH) else DELAY)+'-live-balance'
     if _name in SPAN_SHARED:
         _ref=_BASE
         SHARE[_name]=(100,100)
@@ -186,8 +195,18 @@ END_FRAME = {CALIBRATE, *REPLAYS, *FRAME_SERIES}
 def protocol(name):
     # The refresh variant keeps the same physical layout and export recipe.
     # Its driver and provenance checks must agree on the extra D11 barrier.
+    if name==SPAN_SFT_FRESH:return SFT_FRESH
+    if name==SPAN_SFT_DELAY:return SFT_DELAY
     if name==SPAN_REFRESH3:return REFRESH3
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name
+
+
+def origin(protocol_name):
+    return 0 if protocol_name in SFT_PROTOCOLS else 7
+
+
+def valid_end(start,end):
+    return type(start) is int and type(end) is int and start in (0,7) and end-start in (2,4,6)
 
 
 def sharding(name):
