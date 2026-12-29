@@ -2,7 +2,7 @@
 FRESH = 'spatial10-seed-fresh4'
 DELAY = 'spatial10-seed-delay4'
 PREFETCH = 'spatial10-seed-prefetch4'
-# Public SFT has no optimizer history. Only these two serial controls may
+# Public SFT has no optimizer history. Only the serial controls may
 # start at true policy version zero; offset only the draw RNG, never Adam.
 SFT_FRESH = 'spatial10-seed-sftfresh4'
 SFT_DELAY = 'spatial10-seed-sftdelay4'
@@ -182,8 +182,12 @@ SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE,*SPAN_OBSERV
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
 SPAN_SFT_FRESH=SFT_FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-sgo-export'
-SFT_PAIR={SPAN_SFT_FRESH,SPAN_SFT_DELAY,GIPO_SFT_DELAY}
-SPAN={SPAN_SERIAL,SPAN_FRESH,GIPO_FRESH,*SPAN_SHARED,*SFT_PAIR}
+# Fixed-input diagnostics keep the two serial delay protocols and their Adam clocks.
+SPAN_SFT_PROBE=SFT_DELAY+'-live-balance-interleave-span-probe-sgo-export'
+SPAN_PROBE=DELAY+'-live-balance-interleave-span-probe-sgo-export'
+FIXED_PROBES={SPAN_SFT_PROBE,SPAN_PROBE}
+SFT_PAIR={SPAN_SFT_FRESH,SPAN_SFT_DELAY,GIPO_SFT_DELAY,SPAN_SFT_PROBE}
+SPAN={SPAN_SERIAL,SPAN_FRESH,GIPO_FRESH,SPAN_PROBE,*SPAN_SHARED,*SFT_PAIR}
 for _name in sorted(SPAN):
     _ref=(FRESH if _name in (SPAN_FRESH,SPAN_SFT_FRESH,GIPO_FRESH) else DELAY)+'-live-balance'
     if _name in SPAN_SHARED:
@@ -209,7 +213,7 @@ def protocol(name):
     # The refresh variant keeps the same physical layout and export recipe.
     # Its driver and provenance checks must agree on the extra D11 barrier.
     if name==SPAN_SFT_FRESH:return SFT_FRESH
-    if name in (SPAN_SFT_DELAY,GIPO_SFT_DELAY):return SFT_DELAY
+    if name in (SPAN_SFT_DELAY,GIPO_SFT_DELAY,SPAN_SFT_PROBE):return SFT_DELAY
     if name==SPAN_REFRESH3:return REFRESH3
     if name in ADAPTIVE_SPANS:return ADAPTIVE
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name

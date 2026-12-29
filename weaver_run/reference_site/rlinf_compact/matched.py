@@ -8,11 +8,12 @@ from functools import partial,wraps
 import hashlib
 import json
 from pathlib import Path
-from .variants import GIPO
+from .variants import (BALANCE, CALIBRATE, FIXED_PROBES, FULL_SINGLETON, GIPO, GUARDED, INTERLEAVE,
+                       LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES,
+                       SPAN_OBSERVED, protocol, sharding)
 
 
 HERE=Path(__file__).resolve().parent
-from .variants import BALANCE, CALIBRATE, FULL_SINGLETON, GUARDED, INTERLEAVE, LAG, LIVE, MPS, PACED, REPLAYS, SERIES, SHARE, STRICT, WINDOWS, RESTORE_MODES, SPAN_OBSERVED, protocol, sharding
 FILES={
     'actor': ('rlinf/workers/actor/embodied_fsdp_actor_worker.py','EmbodiedFSDPActor',
               '43fe0fe9283879e046302925bfcb562fb178e4ecf3e7654d448fac60de1af53e'),
@@ -77,12 +78,12 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
     if mode in GIPO:
         from . import gipo
-        check(mode not in SPAN_OBSERVED,'incompatible loss overlays')
+        check(mode not in SPAN_OBSERVED and mode not in FIXED_PROBES,'incompatible loss overlays')
         payload=gipo.patch((source/gipo.LOSS).read_bytes(),GIPO[mode])
         with (destination/'gipo_loss.py').open('xb') as f:f.write(payload)
         module_hashes['gipo.py']=sha((HERE/'gipo.py').read_bytes())
         overlay[gipo.LOSS]=sha(payload)
-    if mode in SPAN_OBSERVED:
+    if mode in SPAN_OBSERVED or mode in FIXED_PROBES:
         from . import row_measure
         payload=row_measure.patch((source/row_measure.LOSS).read_bytes())
         with (destination/'rows_loss.py').open('xb')as f:f.write(payload)
@@ -107,6 +108,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
                 original[str(oft_window.HF)]=oft_window.SHA
                 overlay[str(oft_window.HF)]=sha(adapted)
         payload=patch((source/seeded_rollout.MODEL).read_bytes())
+        if mode in FIXED_PROBES:
+            from . import probe_rollout
+            payload=probe_rollout.patch(payload)
+            from . import fixed_probe
+            payload=fixed_probe.patch(payload)
+            for name in ('fixed_probe.py','probe_rollout.py','probe_metrics.py','align.py'):
+                module_hashes[name]=sha((HERE/name).read_bytes())
         with (destination/'live_model.py').open('xb') as f:f.write(payload)
         overlay[seeded_rollout.MODEL]=sha(payload)
         module_hashes['live.py']=sha((HERE/'live.py').read_bytes())
@@ -195,7 +203,7 @@ def mount(prefix,work,source,mode=None):
         check(patch.is_file() and patch.resolve()==patch and target.resolve()==target
               and patch.read_bytes()==gipo.patch(target.read_bytes(),GIPO[mode]),'invalid GIPO loss mount')
         args.extend(['--ro-bind',str(patch),str(target)])
-    if mode in SPAN_OBSERVED:
+    if mode in SPAN_OBSERVED or mode in FIXED_PROBES:
         from . import row_measure
         patch=work/'compact'/'rows_loss.py'
         target=source/row_measure.LOSS
@@ -218,6 +226,10 @@ def mount(prefix,work,source,mode=None):
         patch=work/'compact'/'live_model.py'
         target=source/seeded_rollout.MODEL
         check(patch.is_file()and patch.resolve()==patch and target.resolve()==target,'invalid model mount')
+        if mode in FIXED_PROBES:
+            from . import live,probe_rollout,fixed_probe
+            check(patch.read_bytes()==fixed_probe.patch(probe_rollout.patch(live.patch(target.read_bytes()))),
+                  'invalid fixed-input model mount')
         args.extend(['--ro-bind',str(patch),str(target)])
     if mode in interference.PROBES or mode in LAG:
         patch=work/'compact'/('lag_runner.py' if mode in LAG else 'interference_runner.py')
@@ -262,6 +274,8 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         else:
             seeded_rollout.install(cls,seed)
         cls._weaver_live=mode in LIVE
+        if mode in FIXED_PROBES:
+            cls._weaver_probe_rollout=True
         if terminal.applies(mode):
             terminal.install(cls,seed)
         if mode in interference.PROBES:
@@ -280,8 +294,12 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         check(key=='source'or (key=='coordinator'and mode in INTERLEAVE),'unknown module')
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
-        if key=='actor':lag_trace.install_actor(cls,protocol(mode),observe_rows=mode in SPAN_OBSERVED,
-                                                gipo_sigma=GIPO.get(mode))
+        if key=='actor':
+            lag_trace.install_actor(cls,protocol(mode),observe_rows=mode in SPAN_OBSERVED,
+                                    gipo_sigma=GIPO.get(mode))
+            if mode in FIXED_PROBES:
+                from . import fixed_probe
+                fixed_probe.install(cls,mode)
         else:lag_trace.install_worker(cls,protocol(mode))
         lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
@@ -347,6 +365,16 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
             from . import gipo
             result['gipo']=gipo.evidence(work,result['lag_trace'],GIPO[mode])
             result['diagnostics_ok'] &= result['gipo']['valid']
+        if mode in FIXED_PROBES:
+            try:
+                from . import fixed_probe
+                record=fixed_probe.evidence(work,steps,mode)
+                json.dumps(record,allow_nan=False)
+                check(type(record['valid']) is bool,'invalid fixed probe verdict')
+                result['fixed_probe']=record
+            except Exception as exc:
+                result['fixed_probe']=dict(valid=False,error=str(exc)[:500])
+            result['diagnostics_ok'] &= result['fixed_probe']['valid']
         if mode in SPAN_OBSERVED:
             from . import row_measure
             result['row_measure']=row_measure.evidence(work,result['lag_trace'])

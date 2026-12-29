@@ -378,10 +378,14 @@ def admission(work, model, source, dist, commit, p):
                         and all(cls._weaver_interleave_start==0 for cls in
                                 (EnvWorker,MultiStepRolloutWorker,RolloutOutput)),
                         'missing SFT stream pairing or index bounds')
-            if mode in control.variants.SPAN_OBSERVED:
+            fixed=mode in control.variants.FIXED_PROBES
+            if fixed or mode in control.variants.SPAN_OBSERVED:
                 from rlinf.algorithms import losses
-                require(EmbodiedFSDPActor._weaver_row_measurement is True
+                require(EmbodiedFSDPActor._weaver_row_measurement is (mode in control.variants.SPAN_OBSERVED)
                         and losses._weaver_row_sink.get() is None,'missing row observer or dirty context')
+            require(getattr(EmbodiedFSDPActor,'_weaver_fixed_probe',None)==(mode if fixed else None)
+                    and getattr(MultiStepRolloutWorker,'_weaver_probe_rollout',False) is fixed,
+                    'incorrect fixed-input probe hooks')
             if mode in control.variants.GIPO:
                 from rlinf.algorithms import losses
                 require(EmbodiedFSDPActor._weaver_gipo==losses._weaver_gipo_spec and
@@ -623,7 +627,8 @@ def execute(root,ev,host,p,record,temp=None):
     if mode in control.variants.GIPO:
         from weaver_run.reference_site.rlinf_compact import gipo
         receipt['policy_objective']=gipo.spec(control.variants.GIPO[mode])
-    if mode in control.PROBES or mode in (control.variants.CALIBRATE,*control.variants.REPLAYS):
+    if (mode in control.PROBES or mode in control.variants.FIXED_PROBES
+            or mode in (control.variants.CALIBRATE,*control.variants.REPLAYS)):
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     if mode in control.variants.SHARE:
         receipt['requested_caps']=dict(zip(('actor','infer'),control.variants.SHARE[mode]))

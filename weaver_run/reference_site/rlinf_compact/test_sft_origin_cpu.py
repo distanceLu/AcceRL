@@ -2,20 +2,60 @@
 from pathlib import Path
 import asyncio
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 
 from .. import rlinf_official_resume as resume, rlinf_spatial10_queue as queue
-from . import variants as v, lag_runner as runner, lag_trace as trace, interleave
+from . import variants as v, lag_runner as runner, lag_trace as trace, interleave, matched
 from .test_lag_runner_cpu import scenario
 from .test_lag_trace_cpu import fixture
 
 
 class SFTOrigin(TestCase):
-    def test_two_serial_branches_use_public_weights_and_actual_counters(self):
-        self.assertEqual(set(v.SFT_PAIR), {v.SPAN_SFT_FRESH, v.SPAN_SFT_DELAY, v.GIPO_SFT_DELAY})
+    def test_fixed_probes_follow_the_original_serial_delay_clocks(self):
+        for prefix,start,policy in (('sftdelay4',0,v.SFT_DELAY),('delay4',7,v.DELAY)):
+            mode=f'spatial10-seed-{prefix}-live-balance-interleave-span-probe-sgo-export'
+            self.assertIn(mode,queue.TIMEOUT_BY_MODE)
+            self.assertIn(mode,v.FIXED_PROBES & v.SPAN)
+            self.assertEqual(v.protocol(mode),policy)
+            self.assertEqual(v.origin(v.protocol(mode)),start)
+            self.assertNotIn(mode,v.MPS|v.SPAN_OBSERVED|set(v.GIPO))
+            self.assertEqual([runner._version(v.protocol(mode),step) for step in range(start+1,start+7)],
+                             [start,start,start+1,start+2,start+3,start+4])
+            with TemporaryDirectory() as folder:
+                work=Path(folder).resolve()
+                steps=[dict(step=start+i) for i in (1,2)]
+                # A missing probe must appear in the audit, never silently pass.
+                report=matched.evidence(work,steps,401,'fixed4',mode)
+                self.assertFalse(report['fixed_probe']['valid'])
+                self.assertFalse(report['diagnostics_ok'])
+                self.assertNotIn('gipo', report)
+        self.assertEqual(v.FIXED_PROBES,{v.SPAN_SFT_PROBE,v.SPAN_PROBE})
+
+    @skipUnless(os.environ.get('RLINF_UPSTREAM_ROOT'),'requires pinned RLinf source')
+    def test_fixed_probes_mount_both_model_and_loss_with_no_gipo(self):
+        from . import row_measure, seeded_rollout, live, probe_rollout, fixed_probe
+        src=Path(os.environ['RLINF_UPSTREAM_ROOT']).resolve()
+        for mode in v.FIXED_PROBES:
+            with TemporaryDirectory() as folder:
+                work=Path(folder).resolve()
+                manifest=resume.control.prepare(work,src,mode,seed=401)
+                args=matched.mount(['bwrap','python','-Bu'],work,src,mode)
+                binds={args[i+2]:Path(args[i+1]) for i,x in enumerate(args) if x=='--ro-bind'}
+                for rel,fn in ((row_measure.LOSS,row_measure.patch),
+                               (seeded_rollout.MODEL,lambda raw:fixed_probe.patch(probe_rollout.patch(live.patch(raw))))):
+                    payload=binds[str(src/rel)].read_bytes()
+                    self.assertEqual(payload,fn((src/rel).read_bytes()))
+                    self.assertEqual(manifest['patches'][rel],matched.sha(payload))
+                self.assertNotIn('gipo.py',manifest['extension'])
+                self.assertTrue({'fixed_probe.py','probe_rollout.py','probe_metrics.py','align.py',
+                                 'row_measure.py'}.issubset(manifest['extension']))
+
+    def test_serial_branches_use_public_weights_and_actual_counters(self):
+        self.assertEqual(set(v.SFT_PAIR), {v.SPAN_SFT_FRESH, v.SPAN_SFT_DELAY, v.GIPO_SFT_DELAY, v.SPAN_SFT_PROBE})
         for mode in v.SFT_PAIR:
             self.assertIn(mode, v.LIVE & v.BALANCE & set(v.INTERLEAVE))
             self.assertNotIn(mode, v.MPS | v.END_FRAME | set(v.SHARE))

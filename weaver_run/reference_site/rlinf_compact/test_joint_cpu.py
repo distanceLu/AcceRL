@@ -20,7 +20,7 @@ def compare_updates(rank,path):
         ns,platform,names=pinned_api(Path(os.environ['RLINF_UPSTREAM_ROOT']))
         nested=ModuleType('rlinf.utils.nested_dict_process')
         nested.__dict__.update(ns)
-        def execute(balance,trace=False,observed=False,gipo_sigma=None):
+        def execute(balance,trace=False,observed=False,gipo_sigma=None,fixed=False):
             cls=type('EmbodiedFSDPActor',(),{n:ns[n] for n in names})
             actor=cls()
             actor._world_size,actor._rank,actor._training_round=4,rank,0
@@ -37,6 +37,7 @@ def compare_updates(rank,path):
                                  entropy_bonus=0,kl_beta=0,group_size=8,clip_ratio_low=.2,clip_ratio_high=.28,
                                  filter_rewards=True))
             pool=sample(16384)
+            pool['forward_inputs']['attention_mask']=torch.ones(16384,2,dtype=torch.long)
             pool['versions']=torch.full_like(pool['prev_logprobs'],7.)
             # One entirely empty source rank, skewed durations and partial last chunks.
             dur=8+rank*7
@@ -71,7 +72,7 @@ def compare_updates(rank,path):
                 actor.optimizer.state[p]=dict(step=torch.tensor(28.),exp_avg=torch.zeros_like(p),
                                              exp_avg_sq=torch.zeros_like(p))
             else:actor.optimizer_step=step
-            if observed:
+            if observed or fixed:
                 from .test_row_measure_cpu import install_pinned_probe
                 alg=install_pinned_probe(Path(os.environ['RLINF_UPSTREAM_ROOT']),ns)
                 modules.update({'rlinf.algorithms':alg,'rlinf.algorithms.losses':alg.losses})
@@ -80,7 +81,38 @@ def compare_updates(rank,path):
                 actor.cfg.runner.logger=Config(log_path=str(work/'results'))
                 c.install(cls,'compact',reports.append,balance_rows=balance)
                 if trace:lag_trace.install_actor(cls,variants.PREFETCH,observe_rows=observed,gipo_sigma=gipo_sigma)
+                if fixed:
+                    from . import fixed_probe
+                    folder=work/'fixed_probe'
+                    folder.mkdir()
+                    panel=dict(ids=torch.arange(0,16384,8),left=31744,
+                               active=torch.ones(2048,dtype=torch.bool),
+                               logits=torch.zeros(2048,8,7,256),
+                               actions=pool['forward_inputs']['action_tokens'][::8].clone()-31744,
+                               logp=pool['prev_logprobs'][::8].clone().view(-1,8,7))
+                    torch.save(dict(step=8,source=rank,panel=panel),folder/f'rollout-8-{rank}.pt')
+                    actual=actor.model.forward
+                    def scoring(*,forward_inputs,**kw):
+                        out=actual(forward_inputs=forward_inputs,**kw)
+                        if kw.get('_weaver_action_bins'):
+                            out['probe_logits']=out['logprobs'][...,None].expand(-1,-1,256)
+                        return out
+                    actor.model.forward=scoring
+                    fixed_probe.install(cls,variants.SPAN_PROBE)
                 actor.run_training()
+                if fixed:
+                    ledger=[json.loads(x) for x in (folder/f'actor-{rank}.jsonl').read_text().splitlines()]
+                    assert [e['adam'] for e in ledger]==[28,29,30,31,32]
+                    assert len({e['anchor_sha256']for e in ledger})==1
+                    obs=torch.load(folder/f'panel-8-{rank}.pt',weights_only=True)
+                    for k in range(5):
+                        logit=torch.load(folder/f'score-8-{rank}-{k}.pt',weights_only=True)['logits']
+                        assert torch.equal(logit[:96],logit[96:192])
+                        if k:
+                            want=torch.nn.functional.logsigmoid(obs['inputs']['pixel_values']*weights[k-1])
+                            torch.testing.assert_close(logit[96:,...,0],want)
+                            trained=torch.load(folder/f'train-8-{rank}-{k}.pt',weights_only=True)
+                            assert int(trained['mask'].sum())==reports[k-1]['valid_actions']
                 if trace:
                     out=[json.loads(v)for v in (work/'lag'/f'actor{rank}.jsonl').read_bytes().splitlines()]
                     assert [v['adam_after']for v in out]==[29,30,31,32]
@@ -105,6 +137,10 @@ def compare_updates(rank,path):
         ref_g,ref_w,_=execute(True,trace=True)
         obs_g,obs_w,_=execute(True,trace=True,observed=True)
         assert torch.equal(ref_g,obs_g) and torch.equal(ref_w,obs_w)
+        fixed_g,fixed_w,_=execute(True,trace=True,fixed=True)
+        assert torch.equal(ref_g,fixed_g) and torch.equal(ref_w,fixed_w)
+        if rank==0:
+            print('Fixed replay scores match all four post-Adam weights; gradients and weights unchanged',flush=True)
         from .test_gipo_cpu import patched_api
         for sigma in (1., .5):
             ns=patched_api(Path(os.environ['RLINF_UPSTREAM_ROOT']),sigma)

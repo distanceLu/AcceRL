@@ -181,6 +181,9 @@ def predict(worker,request,trace,source,wave,chunk,call):
             del ref
         check(torch.equal(torch.cuda.get_rng_state(),target),'shadow perturbed CUDA stream')
         row['shadow_ns']=time.monotonic_ns()-begin
+    if getattr(worker, '_weaver_probe_rollout', False):
+        from .probe_rollout import record
+        record(worker, trace['step'], source, wave, chunk, frame, result[1])
     return result,row
 
 
