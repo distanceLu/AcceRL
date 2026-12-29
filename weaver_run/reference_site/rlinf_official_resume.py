@@ -382,6 +382,11 @@ def admission(work, model, source, dist, commit, p):
                 from rlinf.algorithms import losses
                 require(EmbodiedFSDPActor._weaver_row_measurement is True
                         and losses._weaver_row_sink.get() is None,'missing row observer or dirty context')
+            if mode in control.variants.GIPO:
+                from rlinf.algorithms import losses
+                require(EmbodiedFSDPActor._weaver_gipo==losses._weaver_gipo_spec and
+                        losses._weaver_gipo_spec['sigma']==control.variants.GIPO[mode],
+                        'missing Gaussian actor objective')
             if mode in control.variants.SHARE:
                 from rlinf.scheduler.cluster.cluster import Cluster
                 require(all(cls._weaver_share==mode for cls in (Cluster,EmbodiedFSDPActor,MultiStepRolloutWorker)),
@@ -615,6 +620,9 @@ def execute(root,ev,host,p,record,temp=None):
     receipt = dict(p, complete=False, state='running', mode=mode, job_id=job_id, git_commit=spec['git_commit'],
                    rlinf_git_commit=ev.COMMIT, started_ns=time.time_ns(), phase='admission')
     output = root/'official_results.json'
+    if mode in control.variants.GIPO:
+        from weaver_run.reference_site.rlinf_compact import gipo
+        receipt['policy_objective']=gipo.spec(control.variants.GIPO[mode])
     if mode in control.PROBES or mode in (control.variants.CALIBRATE,*control.variants.REPLAYS):
         receipt.update(diagnostic_only=True,comparable_training_time=False)
     if mode in control.variants.SHARE:

@@ -172,14 +172,20 @@ SPAN_ADAPTIVE_ROWS=_PAIR+'-span-adaptive-rows-sgo-export'
 SPAN_REACTIVE_ROWS=_PAIR+'-span-reactive-rows-sgo-export'
 SPAN_OBSERVED={SPAN_REACTIVE_ROWS,SPAN_ADAPTIVE_ROWS}
 ADAPTIVE_SPANS={SPAN_ADAPTIVE,SPAN_ADAPTIVE_ROWS}
-SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE,*SPAN_OBSERVED}
+# GRPO group advantages, Gaussian importance surrogate. No change to the driver.
+GIPO_REACTIVE=_PAIR+'-span-reactive-gipo05-sgo-export'
+GIPO_ORIGINAL=_PAIR+'-span-reactive-gipo10-sgo-export'
+GIPO_FRESH=FRESH+'-live-balance-interleave-span-gipo05-sgo-export'
+GIPO_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-gipo05-sgo-export'
+GIPO={GIPO_REACTIVE:.5,GIPO_FRESH:.5,GIPO_SFT_DELAY:.5,GIPO_ORIGINAL:1.}
+SPAN_DYNAMIC={SPAN_REACTIVE,SPAN_BUDGET,SPAN_REFRESH3,SPAN_ADAPTIVE,*SPAN_OBSERVED,GIPO_REACTIVE,GIPO_ORIGINAL}
 SPAN_SHARED={SPAN_STATIC,*SPAN_DYNAMIC}
 SPAN_SFT_FRESH=SFT_FRESH+'-live-balance-interleave-span-sgo-export'
 SPAN_SFT_DELAY=SFT_DELAY+'-live-balance-interleave-span-sgo-export'
-SFT_PAIR={SPAN_SFT_FRESH,SPAN_SFT_DELAY}
-SPAN={SPAN_SERIAL,SPAN_FRESH,*SPAN_SHARED,*SFT_PAIR}
+SFT_PAIR={SPAN_SFT_FRESH,SPAN_SFT_DELAY,GIPO_SFT_DELAY}
+SPAN={SPAN_SERIAL,SPAN_FRESH,GIPO_FRESH,*SPAN_SHARED,*SFT_PAIR}
 for _name in sorted(SPAN):
-    _ref=(FRESH if _name in (SPAN_FRESH,SPAN_SFT_FRESH) else DELAY)+'-live-balance'
+    _ref=(FRESH if _name in (SPAN_FRESH,SPAN_SFT_FRESH,GIPO_FRESH) else DELAY)+'-live-balance'
     if _name in SPAN_SHARED:
         _ref=_BASE
         SHARE[_name]=(100,100)
@@ -203,7 +209,7 @@ def protocol(name):
     # The refresh variant keeps the same physical layout and export recipe.
     # Its driver and provenance checks must agree on the extra D11 barrier.
     if name==SPAN_SFT_FRESH:return SFT_FRESH
-    if name==SPAN_SFT_DELAY:return SFT_DELAY
+    if name in (SPAN_SFT_DELAY,GIPO_SFT_DELAY):return SFT_DELAY
     if name==SPAN_REFRESH3:return REFRESH3
     if name in ADAPTIVE_SPANS:return ADAPTIVE
     return EXPERIMENTS[name][0] if name in EXPERIMENTS else name

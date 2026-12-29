@@ -160,12 +160,17 @@ def _ordered(actor, mode, original, args, kwargs):
     return result
 
 
-def install_actor(cls, mode, *, observe_rows=False):
+def install_actor(cls, mode, *, observe_rows=False, gipo_sigma=None):
     _check(mode in MODES and not getattr(cls, '_weaver_lag_actor', False), 'actor install')
     _sync(cls, 'actor', mode)
     if observe_rows:
         from . import row_measure
     cls._weaver_row_measurement = observe_rows
+    use_gipo = gipo_sigma is not None
+    if use_gipo:
+        from . import gipo
+        _check(not observe_rows, 'incompatible loss measurements')
+        cls._weaver_gipo = gipo.spec(gipo_sigma)
     order = cls._order_training_batch
     train = cls.train_micro_batch
     update = cls.optimizer_step
@@ -200,6 +205,8 @@ def install_actor(cls, mode, *, observe_rows=False):
             result = train(self, micro_batch, metrics, is_last=is_last, global_batch_rows=global_batch_rows)
         item = dict(valid_actions=len(active), approx_kl=float(metrics['actor/approx_kl'][-1]),
                     clip_fraction=float(metrics['actor/clip_fraction'][-1]))
+        if use_gipo:
+            item.update({k:float(metrics['actor/'+k][-1]) for k in gipo.METRICS})
         if observe:
             item['rows'] = row_measure.summarize(sink, original_mask, item)
         row['micro'].append(item)

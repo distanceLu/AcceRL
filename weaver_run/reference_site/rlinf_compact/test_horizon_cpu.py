@@ -10,7 +10,7 @@ from . import horizon as h
 
 class HorizonTests(unittest.TestCase):
     def test_aligned_windows_and_programs(self):
-        self.assertEqual(v.SPAN_DYNAMIC,{v.SPAN_REACTIVE,v.SPAN_BUDGET,v.SPAN_REFRESH3,v.SPAN_ADAPTIVE,v.SPAN_ADAPTIVE_ROWS,v.SPAN_REACTIVE_ROWS})
+        self.assertEqual(v.SPAN_DYNAMIC,{v.SPAN_REACTIVE,v.SPAN_BUDGET,v.SPAN_REFRESH3,v.SPAN_ADAPTIVE,v.SPAN_ADAPTIVE_ROWS,v.SPAN_REACTIVE_ROWS,v.GIPO_REACTIVE,v.GIPO_ORIGINAL})
         for mode in sorted(v.SPAN_DYNAMIC):
             self.assertIn(mode,v.SPAN_SHARED & v.PAIR_MPS & v.SPAN)
             self.assertIn(mode,v.SERIES)

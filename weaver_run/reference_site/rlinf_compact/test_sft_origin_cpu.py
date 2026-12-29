@@ -15,7 +15,7 @@ from .test_lag_trace_cpu import fixture
 
 class SFTOrigin(TestCase):
     def test_two_serial_branches_use_public_weights_and_actual_counters(self):
-        self.assertEqual(set(v.SFT_PAIR), {v.SPAN_SFT_FRESH, v.SPAN_SFT_DELAY})
+        self.assertEqual(set(v.SFT_PAIR), {v.SPAN_SFT_FRESH, v.SPAN_SFT_DELAY, v.GIPO_SFT_DELAY})
         for mode in v.SFT_PAIR:
             self.assertIn(mode, v.LIVE & v.BALANCE & set(v.INTERLEAVE))
             self.assertNotIn(mode, v.MPS | v.END_FRAME | set(v.SHARE))

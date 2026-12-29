@@ -1,7 +1,6 @@
 """Detached reverse-time GAE on the trainer device; no host scalar reads."""
 from __future__ import annotations
 
-import math
 import torch
 
 
@@ -36,10 +35,19 @@ class ReverseGAE:
                 torch.stack([returns[i] for i in bundle.selected]))
 
 
-def gipo_weight(log_ratio):
+def gipo_weight(log_ratio, *, sigma=1.0, return_gate=False):
     """Compute ratio times its detached Gaussian gate without exponentiating the ratio."""
+    import math
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError("positive finite GIPO sigma required")
     gate_log_ratio = log_ratio.detach().clamp_min(math.log(1e-9))
-    return (log_ratio - 0.5 * gate_log_ratio.square()).exp()
+    if sigma != 1.0:
+        gate_log_ratio = gate_log_ratio / sigma
+    penalty = 0.5 * gate_log_ratio.square()
+    multiplier = (log_ratio - penalty).exp()
+    if return_gate:
+        return multiplier, (-penalty).exp()
+    return multiplier
 
 
 def categorical_forward_kl(old, current):

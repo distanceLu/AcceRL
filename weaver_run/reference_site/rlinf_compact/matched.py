@@ -8,6 +8,7 @@ from functools import partial,wraps
 import hashlib
 import json
 from pathlib import Path
+from .variants import GIPO
 
 
 HERE=Path(__file__).resolve().parent
@@ -74,6 +75,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
         module_hashes['terminal.py']=sha((HERE/'terminal.py').read_bytes())
     overlay={}
     original={**hashes,seeded_rollout.MODEL:seeded_rollout.MODEL_SHA}
+    if mode in GIPO:
+        from . import gipo
+        check(mode not in SPAN_OBSERVED,'incompatible loss overlays')
+        payload=gipo.patch((source/gipo.LOSS).read_bytes(),GIPO[mode])
+        with (destination/'gipo_loss.py').open('xb') as f:f.write(payload)
+        module_hashes['gipo.py']=sha((HERE/'gipo.py').read_bytes())
+        overlay[gipo.LOSS]=sha(payload)
     if mode in SPAN_OBSERVED:
         from . import row_measure
         payload=row_measure.patch((source/row_measure.LOSS).read_bytes())
@@ -180,6 +188,13 @@ def prepare(work,source,mode,seed,hashes,variant,schedule,start=None):
 def mount(prefix,work,source,mode=None):
     from . import interference,seeded_rollout
     args=[]
+    if mode in GIPO:
+        from . import gipo
+        patch=work/'compact'/'gipo_loss.py'
+        target=source/gipo.LOSS
+        check(patch.is_file() and patch.resolve()==patch and target.resolve()==target
+              and patch.read_bytes()==gipo.patch(target.read_bytes(),GIPO[mode]),'invalid GIPO loss mount')
+        args.extend(['--ro-bind',str(patch),str(target)])
     if mode in SPAN_OBSERVED:
         from . import row_measure
         patch=work/'compact'/'rows_loss.py'
@@ -265,7 +280,8 @@ def activate(key,cls,mode,seed,variant,schedule,start=None):
         check(key=='source'or (key=='coordinator'and mode in INTERLEAVE),'unknown module')
     if mode in LAG and key in ('actor','worker'):
         from . import lag_trace,lag_runner
-        if key=='actor':lag_trace.install_actor(cls,protocol(mode),observe_rows=mode in SPAN_OBSERVED)
+        if key=='actor':lag_trace.install_actor(cls,protocol(mode),observe_rows=mode in SPAN_OBSERVED,
+                                                gipo_sigma=GIPO.get(mode))
         else:lag_trace.install_worker(cls,protocol(mode))
         lag_runner.install_worker(cls,key,protocol(mode),series=mode in SERIES)
         if mode in MPS:
@@ -327,6 +343,10 @@ def evidence(work,steps,seed,schedule,mode=None,start=None):
         result['lag_runner']=lag_runner.evidence(work,protocol(mode),series_end=end,seed=seed)
         result['lag_trace']=lag_trace.evidence(work,steps,protocol(mode),balanced=mode in BALANCE,series_end=end)
         result['diagnostics_ok'] &= bool(result['lag_runner']['valid']and result['lag_trace']['valid'])
+        if mode in GIPO:
+            from . import gipo
+            result['gipo']=gipo.evidence(work,result['lag_trace'],GIPO[mode])
+            result['diagnostics_ok'] &= result['gipo']['valid']
         if mode in SPAN_OBSERVED:
             from . import row_measure
             result['row_measure']=row_measure.evidence(work,result['lag_trace'])

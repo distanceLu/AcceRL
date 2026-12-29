@@ -20,7 +20,7 @@ def compare_updates(rank,path):
         ns,platform,names=pinned_api(Path(os.environ['RLINF_UPSTREAM_ROOT']))
         nested=ModuleType('rlinf.utils.nested_dict_process')
         nested.__dict__.update(ns)
-        def execute(balance,trace=False,observed=False):
+        def execute(balance,trace=False,observed=False,gipo_sigma=None):
             cls=type('EmbodiedFSDPActor',(),{n:ns[n] for n in names})
             actor=cls()
             actor._world_size,actor._rank,actor._training_round=4,rank,0
@@ -79,7 +79,7 @@ def compare_updates(rank,path):
                 work=Path(tmp).resolve()
                 actor.cfg.runner.logger=Config(log_path=str(work/'results'))
                 c.install(cls,'compact',reports.append,balance_rows=balance)
-                if trace:lag_trace.install_actor(cls,variants.PREFETCH,observe_rows=observed)
+                if trace:lag_trace.install_actor(cls,variants.PREFETCH,observe_rows=observed,gipo_sigma=gipo_sigma)
                 actor.run_training()
                 if trace:
                     out=[json.loads(v)for v in (work/'lag'/f'actor{rank}.jsonl').read_bytes().splitlines()]
@@ -87,6 +87,10 @@ def compare_updates(rank,path):
                     for v in out:
                         assert v['actor_version']==v['behavior_version']==7
                         for item in v['micro']:
+                            if gipo_sigma is not None:
+                                assert item['clip_fraction']==0 and 0<=item['gipo_gate']<=1
+                                assert 0<=item['gipo_multiplier']<=1.649
+                                assert 0<=item['ppo_shadow_clip']<=1
                             assert ('rows' in item)==(observed and v['index']in (0,3))
                             if 'rows'in item:
                                 assert sum(item['rows']['actions'])==item['valid_actions']
@@ -101,6 +105,17 @@ def compare_updates(rank,path):
         ref_g,ref_w,_=execute(True,trace=True)
         obs_g,obs_w,_=execute(True,trace=True,observed=True)
         assert torch.equal(ref_g,obs_g) and torch.equal(ref_w,obs_w)
+        from .test_gipo_cpu import patched_api
+        for sigma in (1., .5):
+            ns=patched_api(Path(os.environ['RLINF_UPSTREAM_ROOT']),sigma)
+            plain,wp,_=execute(False,trace=True,gipo_sigma=sigma)
+            packed,wq,_=execute(True,trace=True,gipo_sigma=sigma)
+            torch.testing.assert_close(plain,packed,rtol=1e-5,atol=1e-8)
+            torch.testing.assert_close(wp,wq,rtol=1e-5,atol=1e-7)
+            assert not torch.equal(packed,ref_g)
+            if rank==0:
+                print('GIPO',sigma,'four-rank gradient max abs',float((plain-packed).abs().max()),
+                      'Adam weight max abs',float((wp-wq).abs().max()),flush=True)
         if rank==0:
             print('Row-observed GRPO four-rank gradients and Adam steps 29-32 match bitwise',flush=True)
             print('Matched upstream gradient max abs',float((a-b).abs().max()),
