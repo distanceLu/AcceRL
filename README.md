@@ -11,7 +11,24 @@ python -m accerl.cli.train --backend pi05 --help
 
 The local LIBERO training preset is `MODEL_CKPT=/absolute/path/to/model.safetensors bash examples/pi05_libero/train.sh --dry-run`. Review its CUDA, cache and asset paths first. Remove `--dry-run` for two-GPU training. Use `python examples/pi05_libero/eval.py --help` for evaluation. Data, weights and LIBERO are not vendored. Install LIBERO in the rollout environment.
 
-OpenPI retains the reference runner, denoising math and native transforms. The Ray actors, SMDP returns, replay and weight transport live in AcceRL and do not import OpenPI.
+AcceRL owns the RL runtime and pi05 PPO math. OpenPI supplies the model, supervised fine-tuning, observation and action transforms, and the shared LIBERO rendering helpers. The pi05 adapter uses `openpi.policies.libero_adapter` and `openpi.shared.libero_rendering`. OpenPI can run its evaluation scripts independently of AcceRL.
+
+## Original OpenPI training entry points
+
+The former OpenPI runner and RL modules are available under `accerl.legacy.AcceRL_run` and `accerl.legacy.rl`. The pi05 algorithms are shared with the main trainer through `accerl.adapters.pi05.rl`. Use these commands from the AcceRL root to keep the original experiment settings separate from the main preset.
+
+```sh
+bash examples/legacy_openpi/train_accerl.sh --dry-run
+bash examples/legacy_openpi/eval_accerl.sh --help
+python -m accerl.legacy.rl.run_pi05_libero_rl --help
+python -m accerl.legacy.rl.run_pi05_openpi_server --help
+python -m accerl.legacy.rl.run_pi05_libero_rollout --help
+python -m accerl.legacy.rl.run_pi05_deepspeed_trainer --help
+```
+
+For either Ray trainer, pass `--render-backend egl` to render on the inference GPU or add `--render-gpu GPU-...` to select a physical GPU by UUID. The standalone HTTP rollout client requires an explicit UUID for EGL. The legacy OpenVLA backend requires the external `experiments`, `prismatic` and OpenVLA `rl` packages.
+
+The original experiment notes are in `docs/legacy_openpi`. Their paths refer to the pre-migration checkout. The synthetic Flow-PPO prototype is in `examples/legacy_openpi/scripts`.
 
 ## PPO backends
 

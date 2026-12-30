@@ -18,3 +18,4 @@ accerl-train = "accerl.cli.train:main"
 
 [tool.setuptools.package-data]
 accerl = ["configs/*.toml"]
+"accerl.legacy.rl" = ["*.json"]

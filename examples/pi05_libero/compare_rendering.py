@@ -22,7 +22,7 @@ ENV_DIR = Path("/mnt/data1/lcx1/env_pi")
 
 
 def make_environment(args):
-    from openpi.rl.libero_rendering import prepare_evaluation
+    from openpi.shared.libero_rendering import prepare_evaluation
 
     prepare_evaluation(args.backend, args.render_gpu, "cpu")
     options = dict(task_suite_name="libero_spatial", task_id=args.task_id, seed=args.seed,
@@ -33,9 +33,9 @@ def make_environment(args):
         env, _ = make_env(args.libero_repo_dir, **options)
         return env
 
-    from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
+    from openpi.policies.libero_adapter import Pi05LiberoAdapter
 
-    adapter = Pi05LiberoRLAdapter(libero_repo_dir=args.libero_repo_dir, device="cpu",
+    adapter = Pi05LiberoAdapter(libero_repo_dir=args.libero_repo_dir, device="cpu",
                                   assets_dir=args.assets_dir)
     return adapter.make_libero_env(**options)
 

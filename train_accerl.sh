@@ -5,7 +5,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # 运行环境与输出目录。当前需要两张可见 GPU，分别用于训练和推理。
 export PYTHON="${PYTHON:-/mnt/data1/lcx1/env_pi/python/bin/python}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-1,0}"
 export OUTPUT_DIR="${OUTPUT_DIR:-$repo_root/output}"
 export EXP_NAME="${EXP_NAME:-pi05_accerl_full_noise_rms0.155_seed42}"
 export NUM_CPUS="${NUM_CPUS:-}"  # 留空由 Ray 自动检测

@@ -10,10 +10,12 @@ import numpy as np
 def add_render_arguments(parser):
     # The generic runtime can be installed without the optional pi05 dependency.
     try:
-        from openpi.rl.libero_rendering import add_render_arguments as add_options
+        from openpi.shared.libero_rendering import add_render_arguments as add_options
     except ModuleNotFoundError as exc:
-        if exc.name not in {"openpi", "openpi.rl", "openpi.rl.libero_rendering"}:
+        if exc.name not in {"openpi", "openpi.shared", "openpi.shared.libero_rendering"}:
             raise
+        if os.getenv("ACCERL_RENDER_BACKEND", os.getenv("MUJOCO_GL")) == "egl":
+            parser.error("EGL requires the OpenPI rendering module")
         parser.set_defaults(render_backend="osmesa", render_gpu="inference")
         return
     add_options(parser)
@@ -53,7 +55,7 @@ def make_env(repo_dir, task_suite_name: str = "libero_spatial", task_id: int = 0
 
     backend = os.getenv("ACCERL_RENDER_BACKEND", os.getenv("MUJOCO_GL", "osmesa"))
     if backend == "egl":
-        from openpi.rl.libero_rendering import prepare_environment, verify_renderer
+        from openpi.shared.libero_rendering import prepare_environment, verify_renderer
 
         prepare_environment()
     try:

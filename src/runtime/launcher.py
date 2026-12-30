@@ -183,7 +183,7 @@ def main(args: argparse.Namespace, cfg: BackendSpec) -> None:
             inference_uuid = ray.get(inference_actor.get_gpu_uuid.remote())
         for worker_id in range(args.num_rollout_workers):
             if args.render_backend == "egl":
-                from openpi.rl.libero_rendering import worker_options
+                from accerl.envs.libero_rendering import worker_options
 
                 options = worker_options(args.render_backend, args.render_gpu, inference_uuid, worker_id, rollout_python)
             else:

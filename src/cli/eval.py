@@ -121,7 +121,7 @@ def load_policy(args, label, checkpoints):
 def main() -> None:
     args = parse_args()
     if getattr(args, "render_backend", "osmesa") == "egl":
-        from openpi.rl.libero_rendering import prepare_evaluation
+        from openpi.shared.libero_rendering import prepare_evaluation
 
         prepare_evaluation(args.render_backend, args.render_gpu, args.device)
     else:

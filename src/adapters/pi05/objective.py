@@ -1,7 +1,7 @@
-from openpi.rl.pi05_denoising import normal_entropy
-from openpi.rl.pi05_losses import compute_diagonal_gaussian_kl_loss
-from openpi.rl.pi05_losses import compute_pi05_ppo_loss
-from openpi.rl.pi05_losses import compute_value_loss
+from accerl.adapters.pi05.rl.pi05_denoising import normal_entropy
+from accerl.adapters.pi05.rl.pi05_losses import compute_diagonal_gaussian_kl_loss
+from accerl.adapters.pi05.rl.pi05_losses import compute_pi05_ppo_loss
+from accerl.adapters.pi05.rl.pi05_losses import compute_value_loss
 
 
 def loss_terms(recomputed, old_logprobs, old_means, old_stds, advantages, returns, *, clip_eps,

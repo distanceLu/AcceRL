@@ -17,10 +17,10 @@ import torch
 
 if TYPE_CHECKING:
     from openpi.models import model as model_types
-    from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
-    from openpi.rl.pi05_nested_mdp import Pi05NestedMDP
-    from openpi.rl.pi05_types import Pi05LogProbOutput
-    from openpi.rl.pi05_types import Pi05RolloutOutput
+    from openpi.policies.libero_adapter import Pi05LiberoAdapter
+    from accerl.adapters.pi05.rl.pi05_nested_mdp import Pi05NestedMDP
+    from accerl.adapters.pi05.rl.pi05_types import Pi05LogProbOutput
+    from accerl.adapters.pi05.rl.pi05_types import Pi05RolloutOutput
 
 Pi05TrainableScope = Literal[
     "rl_heads_only",
@@ -73,15 +73,15 @@ class Pi05AcceRLConfig:
             raise TypeError("checkpoint_uses_extra_delta_transform must be explicitly set to bool")
 
 
-def create_adapter(cfg: Pi05AcceRLConfig, device: str = "cpu") -> Pi05LiberoRLAdapter:
+def create_adapter(cfg: Pi05AcceRLConfig, device: str = "cpu") -> Pi05LiberoAdapter:
     """Create the shared LIBERO transform/checkpoint adapter."""
 
     # Import inside the Ray worker. Importing OpenPI's model/config stack in
     # the driver initializes JAX, which can crash Ray when the first actor is
     # submitted on some systems.
-    from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
+    from openpi.policies.libero_adapter import Pi05LiberoAdapter
 
-    return Pi05LiberoRLAdapter(
+    return Pi05LiberoAdapter(
         train_config_name=cfg.train_config_name,
         checkpoint_path=cfg.checkpoint_path,
         lora_adapter_path=cfg.lora_adapter_path,
@@ -190,7 +190,7 @@ def _unfreeze_lora_parameters(model: torch.nn.Module) -> None:
 def load_pi05_policy(
     cfg: Pi05AcceRLConfig,
     device: str = "cuda",
-) -> tuple[Pi05LiberoRLAdapter, torch.nn.Module]:
+) -> tuple[Pi05LiberoAdapter, torch.nn.Module]:
     """Load the adapter and pretrained pi0.5 policy without constructing RL heads."""
 
     cfg.validate()
@@ -207,9 +207,9 @@ def build_pi05_rl_heads(
 ) -> Pi05NestedMDP:
     """Attach the stochastic denoising head and outer-MDP value head."""
 
-    from openpi.rl.pi05_action_head import Pi05GaussianActionHead
-    from openpi.rl.pi05_nested_mdp import Pi05NestedMDP
-    from openpi.rl.pi05_nested_mdp import Pi05NestedMDPConfig
+    from accerl.adapters.pi05.rl.pi05_action_head import Pi05GaussianActionHead
+    from accerl.adapters.pi05.rl.pi05_nested_mdp import Pi05NestedMDP
+    from accerl.adapters.pi05.rl.pi05_nested_mdp import Pi05NestedMDPConfig
 
     if cfg.sample_method == "flow_noise":
         if hasattr(model, "rl_action_head"):
@@ -238,7 +238,7 @@ def build_pi05_rl_heads(
 def build_pi05_actor_critic(
     cfg: Pi05AcceRLConfig,
     device: str = "cuda",
-) -> tuple[Pi05LiberoRLAdapter, torch.nn.Module, Pi05NestedMDP]:
+) -> tuple[Pi05LiberoAdapter, torch.nn.Module, Pi05NestedMDP]:
     """Load pi0.5 and attach the stochastic actor head and outer critic."""
 
     adapter, model = load_pi05_policy(cfg, device=device)
@@ -264,13 +264,13 @@ def build_pi05_actor_critic(
 
 def check_pi05_action_contract(
     cfg: Pi05AcceRLConfig,
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     model: torch.nn.Module,
     nested_mdp: Pi05NestedMDP | None = None,
 ) -> None:
     """Validate the checkpoint, transforms, action shapes, and denoising policy contract."""
 
-    from openpi.rl.pi05_action_head import Pi05GaussianActionHead
+    from accerl.adapters.pi05.rl.pi05_action_head import Pi05GaussianActionHead
 
     if not getattr(model, "pi05", False):
         raise ValueError("AcceRL pi0.5 requires a model constructed with pi05=True")
@@ -332,7 +332,7 @@ def check_pi05_action_contract(
 
 
 def prepare_one_obs(
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     observation: dict[str, Any],
     task_description: str,
 ) -> model_types.Observation[torch.Tensor]:
@@ -344,7 +344,7 @@ def prepare_one_obs(
 
 
 def prepare_inputs_batch(
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     observations: list[model_types.Observation[torch.Tensor]],
 ) -> model_types.Observation[torch.Tensor]:
     """Collate already-preprocessed observations for trainer replay batches."""
@@ -357,7 +357,7 @@ def prepare_inputs_batch(
 
 
 def prepare_obs_batch(
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     observations: list[dict[str, Any]],
     task_descriptions: list[str],
 ) -> model_types.Observation[torch.Tensor]:
@@ -616,7 +616,7 @@ def _check_transition_stds(name: str, tensor: torch.Tensor, *, sample_method: st
 
 
 def postprocess_action_chunk(
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     normalized_actions: torch.Tensor | np.ndarray,
     env_observation: dict[str, Any],
     max_steps: int,
@@ -644,6 +644,9 @@ def postprocess_action_chunk(
         raise FloatingPointError("Normalized pi0.5 action chunk contains NaN/Inf")
 
     action_count = min(max_steps, action_chunk.shape[0])
+    # Ray can deliver read-only NumPy views backed by its object store.
+    if not action_chunk.flags.writeable:
+        action_chunk = action_chunk.copy()
     env_actions = np.stack(
         [
             adapter.action_to_env_action(torch.from_numpy(action_chunk[index]), env_observation)
@@ -662,7 +665,7 @@ def postprocess_action_chunk(
 
 
 def action_chunk_to_env(
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     normalized_actions: torch.Tensor | np.ndarray,
     env_observation: dict[str, Any],
     max_steps: int,

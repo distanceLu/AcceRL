@@ -13,7 +13,7 @@ from accerl.runtime.trainer import TrainerActor
 from accerl.core.trajectory import Trajectory
 from accerl.runtime.weight_sync import InferenceActorCom
 
-from openpi.rl.pi05_losses import compute_diagonal_gaussian_kl_loss
+from accerl.adapters.pi05.rl.pi05_losses import compute_diagonal_gaussian_kl_loss
 
 
 def _trajectory(version: int, timestamp: int, steps: int = 2) -> Trajectory:

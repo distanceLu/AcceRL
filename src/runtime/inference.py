@@ -46,7 +46,7 @@ class InferenceActor(InferenceActorCom):
         )
 
     def get_gpu_uuid(self) -> str:
-        from openpi.rl.libero_rendering import gpu_uuid
+        from openpi.shared.libero_rendering import gpu_uuid
 
         return gpu_uuid()
 
