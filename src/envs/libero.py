@@ -1,9 +1,22 @@
+import os
 from pathlib import Path
 import torch
 import signal
 from typing import Any
 
 import numpy as np
+
+
+def add_render_arguments(parser):
+    # The generic runtime can be installed without the optional pi05 dependency.
+    try:
+        from openpi.rl.libero_rendering import add_render_arguments as add_options
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"openpi", "openpi.rl", "openpi.rl.libero_rendering"}:
+            raise
+        parser.set_defaults(render_backend="osmesa", render_gpu="inference")
+        return
+    add_options(parser)
 
 
 def reset_env(env: Any, timeout_seconds: float) -> dict[str, Any]:
@@ -38,6 +51,11 @@ def make_env(repo_dir, task_suite_name: str = "libero_spatial", task_id: int = 0
     if str(libero_repo_dir) not in sys.path:
         sys.path.insert(0, str(libero_repo_dir))
 
+    backend = os.getenv("ACCERL_RENDER_BACKEND", os.getenv("MUJOCO_GL", "osmesa"))
+    if backend == "egl":
+        from openpi.rl.libero_rendering import prepare_environment, verify_renderer
+
+        prepare_environment()
     try:
         from libero.libero import benchmark
         from libero.libero.envs import OffScreenRenderEnv
@@ -75,6 +93,12 @@ def make_env(repo_dir, task_suite_name: str = "libero_spatial", task_id: int = 0
         ignore_done=kwargs.pop("ignore_done", True),
         **kwargs,
     )
+    if backend == "egl":
+        try:
+            env.renderer_info = verify_renderer(env)
+        except Exception:
+            env.close()
+            raise
     if hasattr(env, "seed"):
         env.seed(seed)
 
@@ -86,8 +110,6 @@ def make_env(repo_dir, task_suite_name: str = "libero_spatial", task_id: int = 0
         # states contain NumPy arrays and therefore require the legacy mode.
         if "Weights only load failed" not in str(exc):
             raise
-        import os
-
         from libero.libero import get_libero_path
 
         init_states_path = os.path.join(
@@ -131,6 +153,7 @@ def make_env(repo_dir, task_suite_name: str = "libero_spatial", task_id: int = 0
             "init_state_index": initial_state_index,
             "cycle_init_states": cycle_init_states,
             "camera_resolution": [256, 256],
+            "renderer": getattr(env, "renderer_info", {"backend": backend, "physics": "cpu"}),
             "bddl_file": str(bddl_file),
         },
         flush=True,

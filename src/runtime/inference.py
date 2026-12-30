@@ -45,6 +45,11 @@ class InferenceActor(InferenceActorCom):
             flush=True,
         )
 
+    def get_gpu_uuid(self) -> str:
+        from openpi.rl.libero_rendering import gpu_uuid
+
+        return gpu_uuid()
+
     async def request(
         self,
         observation: Any,

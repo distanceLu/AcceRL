@@ -65,6 +65,10 @@ def _validate_first_version_args(args: argparse.Namespace) -> None:
 
 def main(args: argparse.Namespace, cfg: BackendSpec) -> None:
     _validate_first_version_args(args)
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+    task = f"task_{args.task_id}"
+    args.ckpt_dir = str(Path(args.ckpt_dir) / args.benchmark / task / timestamp)
+    log_dir = Path(args.log_dir) / args.benchmark / task / f"{timestamp}_{args.exp_name}"
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -80,8 +84,6 @@ def main(args: argparse.Namespace, cfg: BackendSpec) -> None:
         ray_kwargs["object_store_memory"] = int(args.object_store_memory_gb * 1024**3)
     ray.init(**ray_kwargs)
 
-    run_name = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{args.exp_name}"
-    log_dir = Path(args.log_dir) / args.benchmark / f"task_{args.task_id}" / run_name
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "args.json").write_text(json.dumps(vars(args), indent=2, ensure_ascii=True), encoding="utf-8")
     writer = SummaryWriter(str(log_dir))
@@ -173,35 +175,53 @@ def main(args: argparse.Namespace, cfg: BackendSpec) -> None:
         ]
     )
 
-    rollout_runtime_env = {"py_executable": str(Path(args.rollout_python).resolve())}
-    rollout_workers = [
-        RolloutWorkerActor.options(runtime_env=rollout_runtime_env).remote(
-            inference_actor=inference_actor,
-            replay_buffer=replay_buffer,
-            stats_actor=stats_actor,
-            worker_id=worker_id,
-            cfg=cfg,
-            benchmark=args.benchmark,
-            libero_repo_dir=args.libero_repo_dir,
-            action_chunk_steps=args.action_chunk_steps,
-            task_id=args.task_id,
-            rollout_local_buf=args.rollout_local_buf,
-            max_episode_steps=args.max_episode_steps,
-            gamma=args.gamma,
-            seed=args.seed,
-            libero_hard_reset=args.libero_hard_reset,
-            reset_timeout_seconds=args.reset_timeout_seconds,
-            rollout_request_timeout_seconds=args.rollout_request_timeout_seconds,
-        )
-        for worker_id in range(args.num_rollout_workers)
-    ]
-    rollout_tasks = [worker.run.remote() for worker in rollout_workers]
-    print(
-        f"AcceRL started: trainer={trainer_summary}, workers={len(rollout_workers)}, log_dir={log_dir}",
-        flush=True,
-    )
-
+    rollout_workers = []
     try:
+        rollout_python = str(Path(args.rollout_python).resolve())
+        inference_uuid = None
+        if args.render_backend == "egl" and args.render_gpu == "inference":
+            inference_uuid = ray.get(inference_actor.get_gpu_uuid.remote())
+        for worker_id in range(args.num_rollout_workers):
+            if args.render_backend == "egl":
+                from openpi.rl.libero_rendering import worker_options
+
+                options = worker_options(args.render_backend, args.render_gpu, inference_uuid, worker_id, rollout_python)
+            else:
+                options = {"runtime_env": {
+                    "py_executable": rollout_python,
+                    "env_vars": {"ACCERL_RENDER_BACKEND": "osmesa", "MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"},
+                }}
+            worker = RolloutWorkerActor.options(**options).remote(
+                inference_actor=inference_actor,
+                replay_buffer=replay_buffer,
+                stats_actor=stats_actor,
+                worker_id=worker_id,
+                cfg=cfg,
+                benchmark=args.benchmark,
+                libero_repo_dir=args.libero_repo_dir,
+                action_chunk_steps=args.action_chunk_steps,
+                task_id=args.task_id,
+                rollout_local_buf=args.rollout_local_buf,
+                max_episode_steps=args.max_episode_steps,
+                gamma=args.gamma,
+                seed=args.seed,
+                libero_hard_reset=args.libero_hard_reset,
+                reset_timeout_seconds=args.reset_timeout_seconds,
+                rollout_request_timeout_seconds=args.rollout_request_timeout_seconds,
+            )
+            rollout_workers.append(worker)
+        if args.render_backend == "egl":
+            renderers = ray.get(
+                [worker.get_renderer_info.remote() for worker in rollout_workers],
+                timeout=args.reset_timeout_seconds,
+            )
+            (log_dir / "rendering.json").write_text(json.dumps(renderers, indent=2))
+        rollout_tasks = [worker.run.remote() for worker in rollout_workers]
+        print(
+            f"AcceRL started: trainer={trainer_summary}, workers={len(rollout_workers)}, "
+            f"log_dir={log_dir}, ckpt_dir={args.ckpt_dir}",
+            flush=True,
+        )
         global_step = 0
         while global_step < args.train_iters:
             started_at = time.perf_counter()

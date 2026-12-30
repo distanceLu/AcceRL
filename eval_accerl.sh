@@ -14,20 +14,7 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     exec "$python_bin" "$eval_script" --help
 fi
 
-checkpoint="${ACCERL_CKPT:-}"
-if [[ -z "$checkpoint" ]]; then
-    manifest="$checkpoint_dir/latest.json"
-    if [[ ! -f "$manifest" ]]; then
-        printf 'No saved checkpoint for %s: %s not found. Wait for training to save, or set EXP_NAME / ACCERL_CKPT.\n' "$experiment" "$manifest" >&2
-        exit 1
-    fi
-    tag=$("$python_bin" -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text())["tag"])' "$manifest")
-    checkpoint="$checkpoint_dir/$tag-trainable.pt"
-fi
-if [[ ! -f "$checkpoint" && ! -f "$checkpoint/mp_rank_00_model_states.pt" ]]; then
-    printf 'Training checkpoint not found: %s\n' "$checkpoint" >&2
-    exit 1
-fi
+checkpoint="${ACCERL_CKPT:-$checkpoint_dir}"
 
 legacy_args=()
 if [[ -z "${ACCERL_CONFIG:-}" ]]; then

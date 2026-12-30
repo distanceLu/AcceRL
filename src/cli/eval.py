@@ -21,8 +21,6 @@ for name, value in {
     "NUMBA_CACHE_DIR": ENV_DIR / "cache/numba",
     "MPLCONFIGDIR": ENV_DIR / "cache/matplotlib",
     "XDG_CACHE_HOME": ENV_DIR / "cache",
-    "MUJOCO_GL": "osmesa",
-    "PYOPENGL_PLATFORM": "osmesa",
     "NUMBA_DISABLE_JIT": "1",
     "TOKENIZERS_PARALLELISM": "false",
     "OMP_NUM_THREADS": "4",
@@ -37,6 +35,7 @@ import torch
 
 from accerl.core.config import load_config
 from accerl.core.interfaces import BackendSpec
+from accerl.envs.libero import add_render_arguments
 from accerl.runtime.evaluator import evaluate_task
 from accerl.runtime.checkpoint import metadata_path
 
@@ -49,13 +48,14 @@ def parse_args() -> argparse.Namespace:
     backend = BackendSpec(config["factory"], {}).backend()
     parser = argparse.ArgumentParser(description="Evaluate a policy on LIBERO tasks.")
     parser.add_argument("--config")
+    add_render_arguments(parser)
     parser.add_argument("--libero-repo-dir", type=Path, default=config.get("defaults", {}).get("libero_repo_dir", LIBERO))
     labels = [*getattr(backend, "baseline_labels", ()), "accerl"]
     parser.add_argument("--models", nargs="+", choices=labels, default=labels)
     if hasattr(backend, "add_eval_arguments"):
         backend.add_eval_arguments(parser)
     parser.add_argument("--accerl-ckpt", type=Path, default=None,
-                        help="AcceRL trainable.pt, complete DeepSpeed model-state file, or step directory. Default: latest.")
+                        help="AcceRL weights, DeepSpeed step directory, run directory, or experiment root.")
     parser.add_argument("--benchmark", default="libero_spatial",
                         choices=["libero_spatial", "libero_object", "libero_goal", "libero_10", "libero_90"])
     parser.add_argument("--task-ids", type=int, nargs="+", default=[0])
@@ -75,12 +75,21 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def resolve_accerl_checkpoint(path: Path | None) -> Path:
-    if path is None:
-        tag = json.loads((CKPT_ROOT / "latest.json").read_text())["tag"]
-        path = CKPT_ROOT / f"{tag}-trainable.pt"
+def resolve_accerl_checkpoint(path: Path | None, benchmark: str = "libero_spatial", task_id: int = 0) -> Path:
+    path = CKPT_ROOT if path is None else path
     if path.is_dir():
-        path = path / "mp_rank_00_model_states.pt"
+        task_dir = path / benchmark / f"task_{task_id}"
+        manifest = max(task_dir.glob("*/latest.json"), default=None)
+        if manifest is None and (path / "latest.json").is_file() and not (path / benchmark).is_dir():
+            # A specific run directory or a legacy experiment root.
+            manifest = path / "latest.json"
+        if manifest is not None:
+            tag = json.loads(manifest.read_text())["tag"]
+            path = manifest.parent / f"{tag}-trainable.pt"
+        elif (path / "mp_rank_00_model_states.pt").is_file():
+            path = path / "mp_rank_00_model_states.pt"
+        else:
+            raise FileNotFoundError(f"No saved checkpoint for {benchmark}/task_{task_id} under {path}")
     if not path.is_file():
         raise FileNotFoundError(path)
     return path.resolve()
@@ -111,11 +120,22 @@ def load_policy(args, label, checkpoints):
 
 def main() -> None:
     args = parse_args()
+    if getattr(args, "render_backend", "osmesa") == "egl":
+        from openpi.rl.libero_rendering import prepare_evaluation
+
+        prepare_evaluation(args.render_backend, args.render_gpu, args.device)
+    else:
+        os.environ.update(ACCERL_RENDER_BACKEND="osmesa", MUJOCO_GL="osmesa", PYOPENGL_PLATFORM="osmesa")
+        os.environ.pop("MUJOCO_EGL_DEVICE_ID", None)
     backend = BackendSpec(load_config(args.config)["factory"], {}).backend()
     checkpoints = {}
     for label in args.models:
-        path = (resolve_accerl_checkpoint(args.accerl_ckpt) if label == "accerl"
-                else backend.baseline_path(args, label))
+        if label == "accerl":
+            path = args.accerl_ckpt
+            if path is None or path.is_dir():
+                path = resolve_accerl_checkpoint(path, args.benchmark, args.task_ids[0])
+        else:
+            path = backend.baseline_path(args, label)
         if not path.is_file():
             raise FileNotFoundError(f"{label}: {path}. Download/convert the model or specify its checkpoint path.")
         checkpoints[label] = str(path.resolve())

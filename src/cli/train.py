@@ -3,6 +3,7 @@ import sys
 
 from accerl.core.config import load_config
 from accerl.core.interfaces import BackendSpec
+from accerl.envs.libero import add_render_arguments
 
 
 def main(argv=None):
@@ -14,6 +15,7 @@ def main(argv=None):
     backend = BackendSpec(config["factory"], {}).backend()
     parser = argparse.ArgumentParser(description="AcceRL asynchronous PPO")
     parser.add_argument("--libero-repo-dir", required=True)
+    add_render_arguments(parser)
     parser.add_argument(
         "--benchmark",
         default="libero_spatial",
@@ -76,7 +78,8 @@ def main(argv=None):
 
     parser.add_argument("--exp-name", default="pi05_accerl_v1")
     parser.add_argument("--log-dir", default="runs/AcceRL_pi05")
-    parser.add_argument("--ckpt-dir", default="checkpoints/AcceRL_pi05")
+    parser.add_argument("--ckpt-dir", default="checkpoints/AcceRL_pi05",
+                        help="Checkpoint root. Each run saves under <benchmark>/task_<id>/<timestamp>.")
     parser.add_argument("--ckpt-every-steps", type=int, default=50)
     parser.add_argument("--log-every-steps", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")

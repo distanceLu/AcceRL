@@ -53,6 +53,9 @@ class RolloutWorkerActor:
             hard_reset=libero_hard_reset,
         )
 
+    def get_renderer_info(self) -> dict:
+        return self.env.renderer_info
+
     def run(self) -> None:
         try:
             self._run_rollouts()
